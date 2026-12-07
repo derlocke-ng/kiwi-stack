@@ -593,4 +593,14 @@ rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
 grep -qx "Endpoint = 198.51.100.4:51820" "$d/wg0.resolved.conf"
 vpn_endpoint                                    # the same: nothing written, 0
 '
+# no VPN client any more (the machine's own WireGuard): a route of the mesh into a stack network goes, another stays
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+eval "$(sed -n "/^mesh_route() {/,/^}/p" kiwi-stack)"
+mkdir -p "$KS_TMP/mr"; log=$KS_TMP/mr/log
+ip() { if [[ $1 == route && $2 == show ]]; then printf "10.8.0.0/16 via 172.128.0.2 dev podman1\n10.8.0.0/16 dev kiwi-mesh-a proto static scope link src 10.8.0.3\n"; else echo "ip $*" >> "$log"; fi; }
+STACK_MESH_SUBNET=10.8.0.0/16; STACK_MESH_VIA=
+mesh_route
+[[ $(cat "$log") == "ip route del 10.8.0.0/16 via 172.128.0.2 dev podman1" ]]
+'
 echo "kiwi-stack checks: ok"

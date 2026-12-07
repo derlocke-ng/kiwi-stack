@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.49 — the mesh without a VPN client
+
+- **A route of the mesh into a VPN client that is gone goes.** A machine whose stack lost its VPN
+  client (kiwi-modules' mesh part: the machine's own WireGuard) kept its route into that container's
+  network until the next restart, and it won over the machine's own interface.
+
 ## 0.9.48 — a named master with a standby
 
 - **`kiwi-stack endpoint` follows an address the switch wrote.** With a master reached by name the
