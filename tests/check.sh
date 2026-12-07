@@ -551,4 +551,38 @@ firewall-cmd -q --zone=trusted --add-source=10.9.0.0/16
 firewall-cmd -q --permanent --add-port=443/tcp
 -- without it" ]] || { echo "firewall:"; echo "$out"; exit 1; }
 # (without busctl, firewall-cmd's own lists: everything is there, nothing is added)
+# restarts that wait (KS_HOLD_RESTARTS, kiwi-server's engine): what would restart is noted, sorted, once,
+# and the caller is told it is held; without the wish, or with nothing to restart, nothing is held
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }
+KS_PENDING=$KS_TMP/hold/restart-pending; mkdir -p "$KS_TMP/hold"
+if ks_stack_hold kn-b kn-a; then echo "held without being asked to"; exit 1; fi
+[[ ! -e $KS_PENDING ]]
+KS_HOLD_RESTARTS=1
+if ks_stack_hold; then echo "held nothing"; exit 1; fi
+ks_stack_hold kn-b kn-a kn-b
+[[ $(tr "\n" " " < "$KS_PENDING") == "kn-a kn-b " && ${KS_HELD:-0} == 1 ]]
+'
+# the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+eval "$(sed -n "/^vpn_endpoint() {/,/^}/p" kiwi-stack)"
+STACK_DIR=$KS_TMP/ep; STACK_PREFIX=kn; d=$STACK_DIR/kn-vpn-client; mkdir -p "$d"
+printf "#!/bin/sh\n[ \"\$1\" = master.example ] && echo \"192.0.2.7 STREAM x\" || exit 2\n" > "$KS_TMP/resolver"; chmod 0755 "$KS_TMP/resolver"
+KIWI_STACK_RESOLVER=$KS_TMP/resolver
+printf "[Interface]\nPrivateKey = k\n[Peer]\nPublicKey = p\nEndpoint = master.example:51820\n" > "$d/wg0.conf"
+rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
+grep -qx "Endpoint = 192.0.2.7:51820" "$d/wg0.resolved.conf" && grep -qx "PrivateKey = k" "$d/wg0.resolved.conf"
+[[ $(stat -c %a "$d/wg0.resolved.conf") == 600 ]]
+vpn_endpoint                                    # the same address: nothing written, 0
+sed -i "s/master.example/gone.example/" "$d/wg0.conf"
+vpn_endpoint                                    # no answer now: the address it had stays
+grep -qx "Endpoint = 192.0.2.7:51820" "$d/wg0.resolved.conf"
+rm "$d/wg0.resolved.conf"
+if vpn_endpoint 2>/dev/null; then echo "an unresolved name and no address before must fail"; exit 1; fi
+sed -i "s/gone.example/203.0.113.9/" "$d/wg0.conf"
+vpn_endpoint; [[ ! -e $d/wg0.resolved.conf ]]   # an address already: nothing to do
+'
 echo "kiwi-stack checks: ok"
