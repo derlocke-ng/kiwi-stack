@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.47 — restarts that wait, and a master that is named
+
+- **`KS_HOLD_RESTARTS=1`: what must restart waits.** For kiwi-server's engine, where a machine
+  fetches a change by itself: when the change came as an effect of something elsewhere, the
+  stack's files are written and what is new starts, but the services that would restart are
+  kept in `restart-pending` and left running (`ks_stack_hold`). A part's own script on the
+  machine waits with them. `kiwi-stack held` restarts them and runs those scripts: the agent
+  calls it in the machine's update window, or at once when a person says so. Without the
+  variable nothing changes.
+- **A master that is named, not numbered.** gluetun takes only an address in its WireGuard
+  config, so with a name for the master (a dynamic DNS name) a node's VPN client ended at once.
+  Where `wg0.conf` names its endpoint, `kiwi-stack start` and `up` resolve the name on the
+  machine first and write `wg0.resolved.conf` with the address, which the VPN client reads
+  (kiwi-modules 0.146.0 mounts it). `kiwi-stack endpoint`, run every minute by the new
+  `kiwi-stack-endpoint.timer`, writes it anew when the name answers with another address and
+  restarts the VPN client and what lives in its network. A name that does not resolve keeps
+  the address it had. Tried on Debian, Fedora CoreOS and Armbian in a lab: nodes were back on
+  the VPN within a minute of the master moving.
+
 ## 0.9.46 — a file a part reads by itself restarts nothing
 
 - A module can mark a file it renders as read again by its running part (`live`, carried in the

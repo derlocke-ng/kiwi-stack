@@ -46,6 +46,16 @@ An apply can be repeated. The same bundle a second time changes nothing. A
 new render of the same machine replaces what changed and restarts only those
 containers.
 
+## Restarts that wait
+
+With `KS_HOLD_RESTARTS=1` in its environment, an apply on a stack that runs writes every file and
+starts what is new, but restarts nothing: the services that would restart are listed in
+`/etc/kiwi-server/restart-pending` and keep running as they were, and the parts' own scripts on
+the machine wait with them. `kiwi-stack held` restarts them later. kiwi-server uses this for a
+change that reached the machine as an effect of something elsewhere: its agent runs
+`kiwi-stack held` in the machine's update window. A first apply, and an apply without the
+variable, restart at once as before.
+
 ## When a step fails
 
 The apply stops at the step that failed and writes
