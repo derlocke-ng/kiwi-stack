@@ -584,5 +584,13 @@ rm "$d/wg0.resolved.conf"
 if vpn_endpoint 2>/dev/null; then echo "an unresolved name and no address before must fail"; exit 1; fi
 sed -i "s/gone.example/203.0.113.9/" "$d/wg0.conf"
 vpn_endpoint; [[ ! -e $d/wg0.resolved.conf ]]   # an address already: nothing to do
+# a named master with a standby: the switch writes the standby address into wg0.conf, and the config the VPN
+# client reads follows it (it kept the master address resolved before)
+sed -i "s/203.0.113.9/master.example/" "$d/wg0.conf"; vpn_endpoint || true
+grep -qx "Endpoint = 192.0.2.7:51820" "$d/wg0.resolved.conf"
+sed -i "s/master.example/198.51.100.4/" "$d/wg0.conf"
+rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
+grep -qx "Endpoint = 198.51.100.4:51820" "$d/wg0.resolved.conf"
+vpn_endpoint                                    # the same: nothing written, 0
 '
 echo "kiwi-stack checks: ok"

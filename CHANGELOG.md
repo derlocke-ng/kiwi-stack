@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.48 — a named master with a standby
+
+- **`kiwi-stack endpoint` follows an address the switch wrote.** With a master reached by name the
+  VPN client reads `wg0.resolved.conf`; the switch to the standby writes the standby's address into
+  `wg0.conf`, and `endpoint` stopped there, as for any address, so the client stayed on the
+  master's address. Now an address in `wg0.conf` is taken into `wg0.resolved.conf` where that file
+  exists, and the timer restarts the client when it changed.
+
 ## 0.9.47 — restarts that wait, and a master that is named
 
 - **`KS_HOLD_RESTARTS=1`: what must restart waits.** For kiwi-server's engine, where a machine
