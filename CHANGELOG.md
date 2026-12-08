@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A restart noted for a part that is gone is dropped.** A restart still due from an earlier run
+  (`/etc/kiwi-server/restart-pending`) for a part taken off the machine since could not run: its unit
+  is gone. The failure kept the whole list, so every later apply restarted the rest again and
+  warned. Seen in the lab on 8 Dec 2026: a VPN client replaced by the mesh part, and the control
+  node's proxy restarted at every apply. `kiwi-stack held` skips such a part too.
 - **A master keeps its route of the mesh when its VPN server restarts alone.** An apply restarts what
   changed after `kiwi-stack up`. A master's VPN server restarted that way takes its stack network with
   it (the proxy and DNS share its network namespace), and the host's route of the mesh went too. The

@@ -1108,10 +1108,16 @@ ks_mesh_route_again() {
     return 0
 }
 ks_stack_restart_due() {        # what changed now, and what an earlier run did not get to
-    # (no file is the usual case: under the role's ERR trap and pipefail nothing here may fail)
-    local due
+    # (no file is the usual case: under the role's ERR trap and pipefail nothing here may fail). Only
+    # what is still in the stack: a part taken off the machine since (its unit is gone) cannot restart,
+    # and kept in the list it failed every apply after, which kept the whole list (8 Dec 2026, lab: a
+    # VPN client replaced by the mesh part, the proxy restarted at every apply)
+    local due svc
     due=$(ks_stack_changed_services; if [[ -f $KS_PENDING ]]; then cat -- "$KS_PENDING"; fi)
-    [[ -n $due ]] && printf '%s\n' "$due" | sort -u | grep -v '^$'
+    [[ -n $due ]] || return 0
+    while IFS= read -r svc; do
+        if [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* ]]; then echo "$svc"; fi
+    done < <(printf '%s\n' "$due" | sort -u)
     return 0
 }
 
