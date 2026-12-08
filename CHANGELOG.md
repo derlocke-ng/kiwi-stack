@@ -7,6 +7,12 @@
   is gone. The failure kept the whole list, so every later apply restarted the rest again and
   warned. Seen in the lab on 8 Dec 2026: a VPN client replaced by the mesh part, and the control
   node's proxy restarted at every apply. `kiwi-stack held` skips such a part too.
+- **A master keeps its route of the mesh when its VPN server restarts alone.** An apply restarts what
+  changed after `kiwi-stack up`. A master's VPN server restarted that way takes its stack network with
+  it (the proxy and DNS share its network namespace), and the host's route of the mesh went too. The
+  master then reached no machine of the mesh, and its own reports to the control node failed until the
+  next start. In the lab on 8 Dec 2026 that lasted three hours on gate. The route is set again after
+  those restarts and after `kiwi-stack held`, as `update` already did.
 
 ## 0.9.49 — the mesh without a VPN client
 

@@ -359,6 +359,7 @@ held() {
         else systemctl restart "$svc.service" || failed=1; fi
         n=$((n + 1))
     done < "$f"
+    if (( n )); then mesh_route; fi      # a VPN server restarted alone takes the host's route of the mesh with it
     if (( failed )); then echo "not all of them restarted: kiwi-stack status"; return 1; fi
     rm -f "$f"
     host_units restart --no-block      # a part's own script on the machine, which waited with its container
