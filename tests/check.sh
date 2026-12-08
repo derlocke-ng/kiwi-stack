@@ -90,6 +90,16 @@ ks_stack_remember; ks_stack_compare                             # the next run: 
 [[ -z $(ks_stack_changed_services) ]]
 [[ $(ks_stack_restart_due | tr "\n" " ") == "kn-pihole kn-portainer kn-vault " ]]
 '
+# after a restart of its own, a master's VPN server has lost the host's route of the mesh: it is set again
+out=$(bash -c '
+set -euo pipefail
+. ./lib.sh
+ip() { echo "ip $*"; }
+KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.59.0.0/16 KS_STACK_MESH_VIA=172.64.0.3 ks_mesh_route_again
+KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.59.0.0/16 KS_STACK_MESH_VIA= ks_mesh_route_again
+KS_STACK_RUNTIME=docker KS_STACK_MESH_SUBNET=10.59.0.0/16 KS_STACK_MESH_VIA=172.64.0.3 ks_mesh_route_again
+echo end')
+[[ $out == "ip route replace 10.59.0.0/16 via 172.64.0.3"$'\n'"end" ]] || { echo "mesh route again: $out"; exit 1; }
 # a file its part reads again by itself (a module's live output: the DNS names in dnsmasq's
 # hostsdir) restarts nothing when it changes; another file in the same mounted folder still does
 KS_TMP=$tmp bash -c '

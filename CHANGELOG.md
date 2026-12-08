@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A master keeps its route of the mesh when its VPN server restarts alone.** An apply restarts what
+  changed after `kiwi-stack up`. A master's VPN server restarted that way takes its stack network with
+  it (the proxy and DNS share its network namespace), and the host's route of the mesh went too. The
+  master then reached no machine of the mesh, and its own reports to the control node failed until the
+  next start. In the lab on 8 Dec 2026 that lasted three hours on gate. The route is set again after
+  those restarts and after `kiwi-stack held`, as `update` already did.
+
 ## 0.9.49 — the mesh without a VPN client
 
 - **A route of the mesh into a VPN client that is gone goes.** A machine whose stack lost its VPN
