@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.50 — a master keeps its route of the mesh
 
 - **A restart noted for a part that is gone is dropped.** A restart still due from an earlier run
   (`/etc/kiwi-server/restart-pending`) for a part taken off the machine since could not run: its unit
@@ -13,6 +13,11 @@
   master then reached no machine of the mesh, and its own reports to the control node failed until the
   next start. In the lab on 8 Dec 2026 that lasted three hours on gate. The route is set again after
   those restarts and after `kiwi-stack held`, as `update` already did.
+- **`kiwi-stack mesh-route`: the route of the mesh, set again.** The same loss came with any other
+  restart of the VPN server alone: by hand, after a crash, by an update of its image. The unit of the
+  container the stack routes the mesh through (the VPN server on a master, the VPN client on a node)
+  runs this after each of its starts (kiwi-modules 0.159.0). Tried in the lab on gate: the VPN server
+  restarted by hand and killed (systemd started it again), the route stayed and its reports went on.
 
 ## 0.9.49 — the mesh without a VPN client
 
