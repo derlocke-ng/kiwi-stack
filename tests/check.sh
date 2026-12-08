@@ -618,4 +618,7 @@ STACK_MESH_SUBNET=10.8.0.0/16; STACK_MESH_VIA=
 mesh_route
 [[ $(cat "$log") == "ip route del 10.8.0.0/16 via 172.128.0.2 dev podman1" ]]
 '
+# `kiwi-stack mesh-route`: the unit of the container the mesh goes through runs it after each start
+# (kiwi-modules 0.159.0), in both runtimes a verb
+[[ $(grep -c '^        mesh-route) mesh_route ;;$' kiwi-stack) == 2 ]] || { echo "mesh-route is not a verb of both runtimes"; exit 1; }
 echo "kiwi-stack checks: ok"
