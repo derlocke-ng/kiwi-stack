@@ -354,6 +354,7 @@ held() {
     [[ $STACK_RUNTIME == podman ]] || { systemctl restart kiwi-stack.service && rm -f "$f"; return; }
     while read -r svc; do
         [[ -n $svc ]] || continue
+        [[ " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
         if [[ " ${STACK_LEASED:-} " == *" $svc "* ]]; then systemctl try-restart "$svc.service" || failed=1
         else systemctl restart "$svc.service" || failed=1; fi
         n=$((n + 1))

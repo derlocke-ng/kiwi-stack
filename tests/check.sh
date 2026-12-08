@@ -89,6 +89,11 @@ ks_stack_note_pending
 ks_stack_remember; ks_stack_compare                             # the next run: the files are the same now
 [[ -z $(ks_stack_changed_services) ]]
 [[ $(ks_stack_restart_due | tr "\n" " ") == "kn-pihole kn-portainer kn-vault " ]]
+# a part taken off the machine since it was noted (its unit is gone): not restarted, not kept
+echo kn-vpn-client >> "$KS_PENDING"
+[[ $(ks_stack_restart_due | tr "\n" " ") == "kn-pihole kn-portainer kn-vault " ]]
+ks_stack_note_pending
+[[ $(tr "\n" " " < "$KS_PENDING") == "kn-pihole kn-portainer kn-vault " ]]
 '
 # a file its part reads again by itself (a module's live output: the DNS names in dnsmasq's
 # hostsdir) restarts nothing when it changes; another file in the same mounted folder still does
