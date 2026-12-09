@@ -56,6 +56,15 @@ change that reached the machine as an effect of something elsewhere: its agent r
 `kiwi-stack held` in the machine's update window. A first apply, and an apply without the
 variable, restart at once as before.
 
+## New certificates
+
+A new TLS certificate chain or private key of the reverse proxy (the `.pem` files in its
+`PREFIX-nginx` folder) restarts nothing. The apply writes the file in place, so the running
+container sees it, and nginx reloads: it checks its configuration with the new files and its
+workers finish their connections. This happens at once, also while other restarts wait. If
+nginx refuses, it restarts instead, or waits with the held restarts. An apply that ends before
+the reload does it at the next run (`/etc/kiwi-server/reload-pending`).
+
 ## When a step fails
 
 The apply stops at the step that failed and writes

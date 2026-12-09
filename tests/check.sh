@@ -580,6 +580,72 @@ if ks_stack_hold; then echo "held nothing"; exit 1; fi
 ks_stack_hold kn-b kn-a kn-b
 [[ $(tr "\n" " " < "$KS_PENDING") == "kn-a kn-b " && ${KS_HELD:-0} == 1 ]]
 '
+# the reverse proxy's certificates and keys: written in place (the container mounts each file by itself), they
+# restart nothing; the proxy that mounts them is due a reload, also at the next run when this one ends before
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }
+d=$KS_TMP/tls; q=$d/quadlets; mkdir -p "$d/stack/kn-nginx" "$q"
+KS_STACK_DIR=$d/stack KS_QUADLET_DIR=$q KS_STACK_PREFIX=kn KS_PENDING=$d/restart-pending
+KS_STACK_SERVICES=(kn-nginx kn-paste)
+KS_STACK_FILES=("kn-nginx/nginx.conf:0644" "kn-nginx/fullchain.pem:0644" "kn-nginx/privkey.pem:0600" "kn-nginx/onion-fullchain.pem:0644")
+KS_STACK_QUADLETS=(kn-nginx.container kn-paste.container)
+for f in nginx.conf fullchain.pem privkey.pem; do echo old > "$d/stack/kn-nginx/$f"; done
+chmod 0600 "$d/stack/kn-nginx/privkey.pem"
+for f in nginx.conf fullchain.pem privkey.pem onion-fullchain.pem; do printf "Volume=%s:/etc/nginx/%s:ro,z\n" "$d/stack/kn-nginx/$f" "$f"; done > "$q/kn-nginx.container"
+printf "Image=paste\n" > "$q/kn-paste.container"
+ks_tls_file "$d/stack/kn-nginx/fullchain.pem"
+if ks_tls_file "$d/stack/kn-nginx/nginx.conf" || ks_tls_file "$d/stack/kn-other/fullchain.pem" \
+   || ks_tls_file "$d/stack/kn-nginx/sub/x.pem"; then echo "not a certificate of the proxy"; exit 1; fi
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+ks_stack_remember
+inode=$(stat -c %i "$d/stack/kn-nginx/fullchain.pem"); conf=$(stat -c %i "$d/stack/kn-nginx/nginx.conf")
+me="$(id -u):$(id -g)"
+echo new > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/fullchain.pem" 0644 "$me"
+echo key > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/privkey.pem" 0600 "$me"
+echo onion > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/onion-fullchain.pem" 0644 "$me"     # new: a new mount
+[[ $(stat -c %i "$d/stack/kn-nginx/fullchain.pem") == "$inode" && $(cat "$d/stack/kn-nginx/fullchain.pem") == new && ! -e $d/t ]]
+[[ $(stat -c %a "$d/stack/kn-nginx/privkey.pem") == 600 && $(cat "$d/stack/kn-nginx/privkey.pem") == key ]]
+ks_stack_compare
+[[ ${KS_TLS_CHANGED[*]##*/} == "fullchain.pem privkey.pem" && ${KS_CHANGED[*]##*/} == onion-fullchain.pem ]]
+KS_STACK_FILES=("${KS_STACK_FILES[@]:0:3}"); ks_stack_remember; echo new2 > "$d/t"
+ks_put "$d/t" "$d/stack/kn-nginx/fullchain.pem" 0644 "$me"; ks_stack_compare
+[[ -z $(ks_stack_changed_services) && $(ks_stack_reload_due) == kn-nginx ]]     # nothing restarts, the proxy reloads
+echo conf > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/nginx.conf" 0644 "$me"     # its config: a rename, and a restart
+[[ $(stat -c %i "$d/stack/kn-nginx/nginx.conf") != "$conf" ]]
+ks_stack_compare; [[ $(ks_stack_changed_services) == kn-nginx ]]
+ks_stack_note_pending
+[[ $(cat "$d/reload-pending") == kn-nginx ]]
+ks_stack_remember; ks_stack_compare                             # the next run, nothing new: the reload is still due
+[[ $(ks_stack_reload_due) == kn-nginx ]]
+'
+# the reload: nginx checks and reloads; a proxy restarted just now is left alone (unless its restart is held);
+# one that refuses restarts, or waits for the update window with the held restarts
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { echo "say: $*" >> "$KS_TMP/rl/log"; }; ks_warn() { echo "warn: $*" >> "$KS_TMP/rl/log"; }
+d=$KS_TMP/rl; mkdir -p "$d"; log=$d/log
+KS_PENDING=$d/restart-pending KS_STACK_SERVICES=(kn-nginx kn-paste)
+REFUSE=0
+podman() { echo "podman $*" >> "$log"; [[ $REFUSE == 0 ]]; }
+systemctl() { echo "systemctl $*" >> "$log"; return 0; }
+ks_stack_reload_due() { echo kn-nginx; }
+again() { : > "$log"; echo kn-nginx > "$d/reload-pending"; }
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E
+again; ks_stack_tls_reload kn-paste
+grep -qx "podman exec kn-nginx nginx -t" "$log" && grep -qx "podman exec kn-nginx nginx -s reload" "$log"
+! grep -q "systemctl restart" "$log" && [[ ! -e $d/reload-pending ]]
+again; ks_stack_tls_reload kn-nginx kn-paste                    # restarted just now: it read them at its start
+! grep -q podman "$log"
+again; KS_HOLD_RESTARTS=1 ks_stack_tls_reload kn-nginx         # its restart waits: the reload is now
+grep -qx "podman exec kn-nginx nginx -s reload" "$log"
+again; REFUSE=1; ks_stack_tls_reload                             # refused: restarted
+grep -qx "systemctl restart kn-nginx.service" "$log"
+again; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload || rc=$?     # refused while restarts are held: it waits with them
+[[ $rc == 1 && $(cat "$KS_PENDING") == kn-nginx && ${KS_HELD:-0} == 1 ]] && ! grep -q "systemctl restart" "$log"
+'
 # the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
 KS_TMP=$tmp bash -c '
 set -euo pipefail
