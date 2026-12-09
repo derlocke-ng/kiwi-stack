@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.51 — new certificates without a restart
+
+- **A new certificate of the reverse proxy is taken with a reload, at once.** Its TLS certificate
+  chains and private keys (`PREFIX-nginx/*.pem`) are written in place, since the container mounts
+  each file by itself, and nginx checks its configuration and reloads: no restart, no connection
+  dropped. Until now a changed certificate restarted nginx, and with `KS_HOLD_RESTARTS` (kiwi-server's
+  engine) that restart waited for the machine's update window. In the lab on 9 Dec 2026 the
+  certificates a CA rotation issued again were served only after *Now* on each machine's page. An
+  nginx that refuses restarts instead, or waits with the held restarts; an apply that ends before the
+  reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts the
+  proxy's certificate (Kanidm serves its sign-in with it) restarts for it as before: it reads it at its start.
+
 ## 0.9.50 — a master keeps its route of the mesh
 
 - **A restart noted for a part that is gone is dropped.** A restart still due from an earlier run
