@@ -1151,10 +1151,14 @@ ks_stack_restart_due() {        # what changed now, and what an earlier run did 
 }
 
 ks_stack_changed_services() {   # the containers whose quadlet, or a file they mount or read, changed
-    local svc q line src p hit
+    local svc q line src p hit files
     for svc in "${KS_STACK_SERVICES[@]}"; do
         q=$KS_QUADLET_DIR/$svc.container
         hit=0
+        # the proxy's certificates: the proxy reloads (ks_stack_tls_reload); another container that mounts them
+        # (Kanidm serves its sign-in with them) reads them at its start, and restarts as before
+        files=("${KS_CHANGED[@]}")
+        [[ $svc == "${KS_STACK_PREFIX:-}-nginx" ]] || files+=("${KS_TLS_CHANGED[@]}")
         for p in "${KS_CHANGED[@]}"; do
             [[ $p == "$q" ]] && { hit=1; break; }
         done
@@ -1165,7 +1169,7 @@ ks_stack_changed_services() {   # the containers whose quadlet, or a file they m
                     EnvironmentFile=/*) src=${line#EnvironmentFile=} ;;
                     *)                  continue ;;
                 esac
-                for p in "${KS_CHANGED[@]}"; do
+                for p in "${files[@]}"; do
                     [[ $p == "$src" || $p == "$src"/* ]] && { hit=1; break 2; }
                 done
             done < "$q"
@@ -1175,10 +1179,11 @@ ks_stack_changed_services() {   # the containers whose quadlet, or a file they m
     return 0
 }
 
-ks_stack_reload_due() {     # the containers that mount a certificate or key of KS_TLS_CHANGED, and what an earlier run did not get to
+ks_stack_reload_due() {     # the proxy, when it mounts a certificate or key of KS_TLS_CHANGED, or an earlier run did not get to it
     local svc q line src p
     {
         for svc in "${KS_STACK_SERVICES[@]}"; do
+            [[ $svc == "${KS_STACK_PREFIX:-}-nginx" ]] || continue
             q=$KS_QUADLET_DIR/$svc.container
             [[ -f $q ]] || continue
             while IFS= read -r line; do

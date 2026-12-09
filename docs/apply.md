@@ -63,7 +63,8 @@ A new TLS certificate chain or private key of the reverse proxy (the `.pem` file
 container sees it, and nginx reloads: it checks its configuration with the new files and its
 workers finish their connections. This happens at once, also while other restarts wait. If
 nginx refuses, it restarts instead, or waits with the held restarts. An apply that ends before
-the reload does it at the next run (`/etc/kiwi-server/reload-pending`).
+the reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts
+the proxy's certificate, such as Kanidm's, restarts for it as before.
 
 ## When a step fails
 

@@ -9,7 +9,8 @@
   engine) that restart waited for the machine's update window. In the lab on 9 Dec 2026 the
   certificates a CA rotation issued again were served only after *Now* on each machine's page. An
   nginx that refuses restarts instead, or waits with the held restarts; an apply that ends before the
-  reload does it at the next run (`/etc/kiwi-server/reload-pending`).
+  reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts the
+  proxy's certificate (Kanidm serves its sign-in with it) restarts for it as before: it reads it at its start.
 
 ## 0.9.50 — a master keeps its route of the mesh
 

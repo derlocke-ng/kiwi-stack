@@ -588,13 +588,14 @@ set -euo pipefail
 ks_say() { :; }
 d=$KS_TMP/tls; q=$d/quadlets; mkdir -p "$d/stack/kn-nginx" "$q"
 KS_STACK_DIR=$d/stack KS_QUADLET_DIR=$q KS_STACK_PREFIX=kn KS_PENDING=$d/restart-pending
-KS_STACK_SERVICES=(kn-nginx kn-paste)
+KS_STACK_SERVICES=(kn-nginx kn-paste kn-accounts)
 KS_STACK_FILES=("kn-nginx/nginx.conf:0644" "kn-nginx/fullchain.pem:0644" "kn-nginx/privkey.pem:0600" "kn-nginx/onion-fullchain.pem:0644")
-KS_STACK_QUADLETS=(kn-nginx.container kn-paste.container)
+KS_STACK_QUADLETS=(kn-nginx.container kn-paste.container kn-accounts.container)
 for f in nginx.conf fullchain.pem privkey.pem; do echo old > "$d/stack/kn-nginx/$f"; done
 chmod 0600 "$d/stack/kn-nginx/privkey.pem"
 for f in nginx.conf fullchain.pem privkey.pem onion-fullchain.pem; do printf "Volume=%s:/etc/nginx/%s:ro,z\n" "$d/stack/kn-nginx/$f" "$f"; done > "$q/kn-nginx.container"
 printf "Image=paste\n" > "$q/kn-paste.container"
+printf "Volume=%s:/certs/fullchain.pem:ro,z\n" "$d/stack/kn-nginx/fullchain.pem" > "$q/kn-accounts.container"     # Kanidm: its own TLS
 ks_tls_file "$d/stack/kn-nginx/fullchain.pem"
 if ks_tls_file "$d/stack/kn-nginx/nginx.conf" || ks_tls_file "$d/stack/kn-other/fullchain.pem" \
    || ks_tls_file "$d/stack/kn-nginx/sub/x.pem"; then echo "not a certificate of the proxy"; exit 1; fi
@@ -611,10 +612,10 @@ ks_stack_compare
 [[ ${KS_TLS_CHANGED[*]##*/} == "fullchain.pem privkey.pem" && ${KS_CHANGED[*]##*/} == onion-fullchain.pem ]]
 KS_STACK_FILES=("${KS_STACK_FILES[@]:0:3}"); ks_stack_remember; echo new2 > "$d/t"
 ks_put "$d/t" "$d/stack/kn-nginx/fullchain.pem" 0644 "$me"; ks_stack_compare
-[[ -z $(ks_stack_changed_services) && $(ks_stack_reload_due) == kn-nginx ]]     # nothing restarts, the proxy reloads
+[[ $(ks_stack_changed_services) == kn-accounts && $(ks_stack_reload_due) == kn-nginx ]]     # the proxy reloads; Kanidm restarts
 echo conf > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/nginx.conf" 0644 "$me"     # its config: a rename, and a restart
 [[ $(stat -c %i "$d/stack/kn-nginx/nginx.conf") != "$conf" ]]
-ks_stack_compare; [[ $(ks_stack_changed_services) == kn-nginx ]]
+ks_stack_compare; [[ $(ks_stack_changed_services | tr "\n" " ") == "kn-nginx kn-accounts " ]]
 ks_stack_note_pending
 [[ $(cat "$d/reload-pending") == kn-nginx ]]
 ks_stack_remember; ks_stack_compare                             # the next run, nothing new: the reload is still due
