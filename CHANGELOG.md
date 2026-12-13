@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.59 — the weekly update spread out
+
+- **Each machine updates its apps at its own fixed time within two hours of the set one** (`RandomizedDelaySec=2h`,
+  `FixedRandomDelay=true`), not every machine in the same ten minutes: a master and the nodes behind it restarted
+  their VPN at once (the research of 13 Dec 2026; the owner's yes).
+
 ## 0.9.58 — a retry that retries, marks that clear
 
 - **A postponed or half done update is tried again every 6 hours until it goes through** (the review of 13 Dec 2026):
