@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.56 — system files written so that a power cut leaves the old one or the new one
+
+- **The home's group rules (`lan.nft`), podman's DNS port, systemd-resolved's drop-in and `chrony.conf`** are written
+  beside the file and put in its place on the disk, as the stack's own files are; `chrony.conf` was rewritten in
+  place, so a power cut in the middle could leave it empty, and the others came back empty after a power cut in
+  the next minute (the research of 13 Dec 2026).
+
 ## 0.9.55 — kiwi-stack address works again
 
 - **`kiwi-stack address` works again**: it called a function only the library has, which is not loaded for this verb,
