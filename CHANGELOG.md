@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`kiwi-stack names` writes a master's or a site gateway's view of the network's zone** (kiwi-server's engine step
+  3, docs/design/names.md there): from the zone kiwi-server's agent keeps, with awk, into `names/zone.hosts` of the
+  Pi-hole's names folder (read again within a second, nothing restarts). A master answers with the addresses in its
+  master's range, a gateway with its site's LAN addresses. Only when the bundle says so (`KS_STACK_NAMES_VIEW`, in
+  stack.env as `STACK_NAMES_VIEW`); nothing sets it yet, so nothing changes on any machine.
+
 ## 0.9.61 — one missing image no longer stops the rest
 
 - **An image that cannot be pulled, with no copy on the machine, no longer stops the whole stack** (backlog 72,
