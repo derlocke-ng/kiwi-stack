@@ -157,17 +157,43 @@ podman() { return 0; }
 # a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
 bash -c '
 set -euo pipefail
-eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^}/p" kiwi-stack)"
-KS_UPDATE_WAITS="0 0" POSTPONED='"$tmp"'/postponed; c='"$tmp"'/count
+eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+KS_UPDATE_WAITS="0 0" POSTPONED='"$tmp"'/postponed; c='"$tmp"'/count; again='"$tmp"'/again
 sleep() { :; }
+systemd-run() { echo "$*" >> "$again"; }
 away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
 out=$(tries away)
 [[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
+# and tried again in a few hours, not at the next weekly window (the research of 13 Dec 2026)
+grep -q -- "--on-active=6h --unit=kiwi-stack-update-again /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
+rm -f "$again"
 rm -f "$c" "$POSTPONED"
 flaky() { echo x >> "$c"; (( $(wc -l < "$c") > 1 )) && return 0; echo "dial tcp: connection refused"; return 125; }
 tries flaky >/dev/null && [[ $(wc -l < "$c") == 2 && ! -f $POSTPONED ]] || { echo "a registry back at the second try"; exit 1; }
 broken() { echo "Error: no space left on device"; return 125; }
 if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
+'
+# a full disk, one image at a time: one whose pull fails is named and marked, and tried again in a few hours
+bash -c '
+set -euo pipefail
+eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^update_one_by_one() {/,/^}/p" kiwi-stack)"
+NOT_UPDATED='"$tmp"'/not-updated; again='"$tmp"'/again2
+systemd-run() { echo "$*" >> "$again"; }
+systemctl() { :; }
+podman() {
+    case "$1 ${2:-}" in
+        "auto-update --dry-run") printf "kn-tor.service docker.io/dockurr/tor pending\nkn-dns.service docker.io/pihole/pihole pending\nkn-ok.service x false\n" ;;
+        "pull -q") [[ $3 != *tor* ]] ;;
+        *) return 0 ;;
+    esac
+}
+out=$(update_one_by_one)
+[[ $(cat "$NOT_UPDATED") == "docker.io/dockurr/tor" && $out == *"dockurr/tor not updated: its pull failed"* ]] || { echo "one by one: $out"; exit 1; }
+[[ -s $again ]] || { echo "one by one: no retry"; exit 1; }
+podman() { case "$1 ${2:-}" in "auto-update --dry-run") printf "kn-dns.service docker.io/pihole/pihole pending\n" ;; *) return 0 ;; esac; }
+update_one_by_one >/dev/null
+[[ ! -e $NOT_UPDATED ]] || { echo "the mark stays after all came"; exit 1; }
 '
 # several mirrors of one registry: each asked in order (the LAN's cache, then the network's copy), signatures at each
 bash -c '
