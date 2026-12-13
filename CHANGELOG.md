@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.53 — several mirrors per registry
+
+- **A registry may have several mirrors, asked in order** (`KS_ROLE_REGISTRY_MIRRORS[reg]` space-separated): the LAN's
+  cache, then the network's copy of the image elsewhere (kiwi-modules' GHCR copies of Docker Hub's core images), the
+  registry itself last; signatures are read at each.
+
 ## 0.9.52 — a registry away postpones the update, it does not fail it
 
 - **`kiwi-stack update` asks a registry that does not answer again** (after 1 and 3 minutes); still away, the update is
