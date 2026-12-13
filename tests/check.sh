@@ -767,4 +767,17 @@ block=$(sed -n '/^if \[\[ ${1:-} == address \]\]; then/,/^fi$/p' kiwi-stack)
 for f in $(grep -o 'ks_[a-z_]*' <<<"$block" | sort -u); do
     grep -q "^$f()" kiwi-stack || { echo "the address verb calls $f, which only lib.sh has"; exit 1; }
 done
+# the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/vr; mkdir -p "$d/units"; log=$d/log
+touch "$d/units/kiwi-stack-vpn-restart.timer" "$d/units/kiwi-stack-vpn-restart.service"
+ks_unit() { cat >/dev/null; }; ks_enable() { echo "enable $*" >> "$log"; }; ks_disable() { echo "disable $*" >> "$log"; }
+KS_SYSTEMD_DIR=$d/units KS_ROLE_DAILY_VPN_RESTART="" KS_ROLE_WEEKLY_UPDATE="" KS_STACK_RUNTIME=podman KS_ROLE=node
+KS_STACK_MODULES=(vpn-client) KS_STACK_VPN_CONTAINER=km-vpn-client KS_STACK_DIR=$d KS_STACK_PREFIX=km
+ks_stack_units
+grep -qx "disable --now kiwi-stack-vpn-restart.timer" "$log"
+[[ ! -e $d/units/kiwi-stack-vpn-restart.timer && ! -e $d/units/kiwi-stack-vpn-restart.service ]]
+'
 echo "kiwi-stack checks: ok"
