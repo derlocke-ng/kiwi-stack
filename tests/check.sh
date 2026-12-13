@@ -742,4 +742,11 @@ mesh_route
 # `kiwi-stack mesh-route`: the unit of the container the mesh goes through runs it after each start
 # (kiwi-modules 0.159.0), in both runtimes a verb
 [[ $(grep -c '^        mesh-route) mesh_route ;;$' kiwi-stack) == 2 ]] || { echo "mesh-route is not a verb of both runtimes"; exit 1; }
+# the verbs that run without lib.sh (address, standalone) call no function only lib.sh has (address called
+# ks_replace and failed from 0.9.9 on: the research of 13 Dec 2026)
+block=$(sed -n '/^if \[\[ ${1:-} == address \]\]; then/,/^fi$/p' kiwi-stack)
+[[ -n $block ]] || { echo "the address verb was not found"; exit 1; }
+for f in $(grep -o 'ks_[a-z_]*' <<<"$block" | sort -u); do
+    grep -q "^$f()" kiwi-stack || { echo "the address verb calls $f, which only lib.sh has"; exit 1; }
+done
 echo "kiwi-stack checks: ok"
