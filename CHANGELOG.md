@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.61 — one missing image no longer stops the rest
+
+- **An image that cannot be pulled, with no copy on the machine, no longer stops the whole stack** (backlog 72,
+  the research of 13 Dec 2026, C1): a RAM master has no copy of anything at every boot, and one registry away
+  (Tor was on Docker Hub only) kept every part of it down. Now the rest is pulled and started, what needs the
+  missing image waits, and the apply still fails at its end, naming the image, so the next apply tries again.
+
 ## 0.9.60 — the daily VPN restart goes when emptied
 
 - **The daily VPN restart goes when its setting is emptied** (backlog 76): its timer and service are disabled and
