@@ -780,4 +780,17 @@ ks_stack_units
 grep -qx "disable --now kiwi-stack-vpn-restart.timer" "$log"
 [[ ! -e $d/units/kiwi-stack-vpn-restart.timer && ! -e $d/units/kiwi-stack-vpn-restart.service ]]
 '
+# one image that cannot be pulled (and no copy here): the rest goes on, the apply fails at its end (C1)
+bash -c '
+set -euo pipefail
+. ./lib.sh
+podman() { if [[ $1 == pull ]]; then [[ $3 != bad:* ]]; else return 1; fi; }
+ks_image_here() { return 1; }; ks_stack_make_room() { :; }; sleep() { :; }
+KS_STACK_RUNTIME=podman KS_STACK_AUTO_UPDATE=registry KS_STACK_IMAGES=(good:1 bad:1 also:2)
+ks_stack_pull 2>/dev/null
+[[ ${KS_PULL_MISSING[*]} == "bad:1" ]]
+ks_or_missing "a step failed" 2>/dev/null           # with a missing image: noted, and on
+KS_PULL_MISSING=()
+if (ks_or_missing "a step failed" 2>/dev/null); then echo "ks_or_missing must end the apply without a missing image"; exit 1; fi
+'
 echo "kiwi-stack checks: ok"
