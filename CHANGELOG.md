@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.57 — the role log keeps its last lines
+
+- **The role log no longer grows for ever** (the research of 13 Dec 2026; a master in RAM keeps it in memory): once
+  `/var/log/kiwi-server-role.log` passes 5 MB, an apply keeps its last 5,000 lines, root's alone from the first byte
+  and put in its place as the stack's files are.
+
 ## 0.9.56 — system files written so that a power cut leaves the old one or the new one
 
 - **The home's group rules (`lan.nft`), podman's DNS port, systemd-resolved's drop-in and `chrony.conf`** are written
