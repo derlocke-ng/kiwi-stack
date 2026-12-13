@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.54 — an update that did not finish is tried again soon, and said
+
+- **A postponed update is tried again in six hours** (`KS_UPDATE_AGAIN`, a transient timer), not at the next weekly
+  window (the research of 13 Dec 2026).
+- **A full disk's one-by-one update names what it did not get**: an image whose pull failed is said, written to
+  `/run/kiwi-stack/update-not-done` (kiwi-server reports it), and tried again in six hours; the rest goes on.
+
 ## 0.9.53 — several mirrors per registry
 
 - **A registry may have several mirrors, asked in order** (`KS_ROLE_REGISTRY_MIRRORS[reg]` space-separated): the LAN's
