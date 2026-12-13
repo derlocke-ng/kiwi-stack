@@ -781,7 +781,7 @@ ks_local_cache() {
             echo "docker:"
             while IFS= read -r reg; do
                 printf '  %s:\n    use-sigstore-attachments: true\n' "$reg"
-            done < <(for reg in ${KS_ROLE_REGISTRY_MIRRORS[@]}; do printf '%s\n' "${reg%%/*}"; done | sort -u)
+            done < <(for reg in "${KS_ROLE_REGISTRY_MIRRORS[@]}"; do for m in $reg; do printf '%s\n' "${m%%/*}"; done; done | sort -u)
         } | ks_write "$sigs" 0644
         if systemctl is-failed --quiet rpm-ostreed-automatic.service 2>/dev/null; then
             systemctl reset-failed rpm-ostreed-automatic.service     # it failed on the cache; the timer asks again
