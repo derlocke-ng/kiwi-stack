@@ -169,6 +169,19 @@ tries flaky >/dev/null && [[ $(wc -l < "$c") == 2 && ! -f $POSTPONED ]] || { ech
 broken() { echo "Error: no space left on device"; return 125; }
 if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
 '
+# several mirrors of one registry: each asked in order (the LAN's cache, then the network's copy), signatures at each
+bash -c '
+set -euo pipefail
+. ./lib.sh
+out='"$tmp"'/mirrors; : > "$out"
+ks_write() { cat >> "$out"; }; ks_say() { :; }; install() { :; }; systemctl() { return 1; }; ks_apt_proxy() { :; }
+KS_STACK_RUNTIME=podman
+declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]="cache.a.home/docker.io ghcr.io/o/mirror")
+ks_local_cache
+grep -q "location = \"cache.a.home/docker.io\"" "$out" && grep -q "location = \"ghcr.io/o/mirror\"" "$out" || { cat "$out"; exit 1; }
+(( $(grep -n "cache.a.home/docker.io" "$out" | head -1 | cut -d: -f1) < $(grep -n "ghcr.io/o/mirror" "$out" | head -1 | cut -d: -f1) ))
+grep -q "^  ghcr.io:" "$out" && grep -q "^  cache.a.home:" "$out"
+'
 # install into a prefix
 KIWI_PREFIX=$tmp/p bash install.sh install >/dev/null
 test -x "$tmp/p/bin/kiwi-stack" && test -f "$tmp/p/lib/kiwi-stack/lib.sh"
