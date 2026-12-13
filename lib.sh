@@ -1770,6 +1770,11 @@ Persistent=false
 WantedBy=timers.target
 UNIT
         ks_enable --now kiwi-stack-vpn-restart.timer
+    elif [[ -f ${KS_SYSTEMD_DIR:-/etc/systemd/system}/kiwi-stack-vpn-restart.timer ]]; then
+        # the setting emptied (a node whose VPN client goes to the network's own master): the timer goes too
+        ks_disable --now kiwi-stack-vpn-restart.timer
+        rm -f "${KS_SYSTEMD_DIR:-/etc/systemd/system}"/kiwi-stack-vpn-restart.{timer,service}
+        KS_RELOAD_DUE=1
     fi
     # the master by name: kiwi-stack resolves it before the VPN client starts (kiwi-stack start), and looks
     # every minute whether the name answers with another address (kiwi-stack endpoint)

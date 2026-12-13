@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The daily VPN restart goes when its setting is emptied** (backlog 76): its timer and service are disabled and
+  removed. Before, an empty `daily_vpn_restart` only wrote no new timer, and the old one kept restarting the VPN
+  client every morning.
+
 ## 0.9.59 — the weekly update spread out
 
 - **Each machine updates its apps at its own fixed time within two hours of the set one** (`RandomizedDelaySec=2h`,
