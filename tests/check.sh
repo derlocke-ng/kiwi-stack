@@ -172,12 +172,19 @@ eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 KS_UPDATE_WAITS="0 0" POSTPONED='"$tmp"'/postponed; c='"$tmp"'/count; again='"$tmp"'/again
 sleep() { :; }
 systemd-run() { echo "$*" >> "$again"; }
+stopped='"$tmp"'/stopped
+systemctl() { case $1 in list-units) echo "kiwi-stack-update-again-1700000000.timer loaded active waiting x" ;; stop) echo "$2" >> "$stopped" ;; esac; }
 away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
 out=$(tries away)
 [[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
 # and tried again in a few hours, not at the next weekly window (the research of 13 Dec 2026)
-grep -q -- "--on-active=6h --unit=kiwi-stack-update-again /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
-rm -f "$again"
+grep -qE -- "--on-active=6h --unit=kiwi-stack-update-again-[0-9]+ /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
+# a name of its own each time, and the one that waited gives way (a retry that runs holds its own name: the review)
+[[ $(cat "$stopped") == kiwi-stack-update-again-1700000000.timer ]] || { echo "the waiting retry was not stopped"; exit 1; }
+# an update that went through clears a full disk'"'"'s mark too; a postponed one keeps it
+NOT_UPDATED='"$tmp"'/nu; echo x > "$NOT_UPDATED"; update_done; [[ -e $NOT_UPDATED ]] || { echo "postponed: the mark went"; exit 1; }
+rm -f "$POSTPONED"; update_done; [[ ! -e $NOT_UPDATED ]] || { echo "done: the full disk mark stayed"; exit 1; }
+rm -f "$again" "$stopped"
 rm -f "$c" "$POSTPONED"
 flaky() { echo x >> "$c"; (( $(wc -l < "$c") > 1 )) && return 0; echo "dial tcp: connection refused"; return 125; }
 tries flaky >/dev/null && [[ $(wc -l < "$c") == 2 && ! -f $POSTPONED ]] || { echo "a registry back at the second try"; exit 1; }
