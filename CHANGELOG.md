@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.58 — a retry that retries, marks that clear
+
+- **A postponed or half done update is tried again every 6 hours until it goes through** (the review of 13 Dec 2026):
+  the retry ran as `kiwi-stack-update-again`, and a second one under that name could not start while the first still
+  ran, without a word. Each retry has a name of its own, and one that waits gives way to the newer one.
+- **An update that went through clears both marks**: "postponed" (a registry away) and "not updated" (a full disk's
+  images) were each cleared only by their own path, so a warning stayed until a reboot; with `auto_update` off both go.
+
 ## 0.9.57 — the role log keeps its last lines
 
 - **The role log no longer grows for ever** (the research of 13 Dec 2026; a master in RAM keeps it in memory): once
