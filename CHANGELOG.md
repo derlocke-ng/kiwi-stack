@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.55 — kiwi-stack address works again
+
+- **`kiwi-stack address` works again**: it called a function only the library has, which is not loaded for this verb,
+  and failed since 0.9.9 (the research of 13 Dec 2026). A check keeps such verbs from calling the library.
+
 ## 0.9.54 — an update that did not finish is tried again soon, and said
 
 - **A postponed update is tried again in six hours** (`KS_UPDATE_AGAIN`, a transient timer), not at the next weekly
