@@ -154,6 +154,21 @@ said=$(verify 2>&1 >/dev/null)
 podman() { return 0; }
 [[ -z $(verify 2>&1 >/dev/null) ]]
 '
+# a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
+bash -c '
+set -euo pipefail
+eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^}/p" kiwi-stack)"
+KS_UPDATE_WAITS="0 0" POSTPONED='"$tmp"'/postponed; c='"$tmp"'/count
+sleep() { :; }
+away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
+out=$(tries away)
+[[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
+rm -f "$c" "$POSTPONED"
+flaky() { echo x >> "$c"; (( $(wc -l < "$c") > 1 )) && return 0; echo "dial tcp: connection refused"; return 125; }
+tries flaky >/dev/null && [[ $(wc -l < "$c") == 2 && ! -f $POSTPONED ]] || { echo "a registry back at the second try"; exit 1; }
+broken() { echo "Error: no space left on device"; return 125; }
+if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
+'
 # install into a prefix
 KIWI_PREFIX=$tmp/p bash install.sh install >/dev/null
 test -x "$tmp/p/bin/kiwi-stack" && test -f "$tmp/p/lib/kiwi-stack/lib.sh"
