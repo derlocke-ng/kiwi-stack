@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.60 — the daily VPN restart goes when emptied
 
 - **The daily VPN restart goes when its setting is emptied** (backlog 76): its timer and service are disabled and
   removed. Before, an empty `daily_vpn_restart` only wrote no new timer, and the old one kept restarting the VPN
