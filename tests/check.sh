@@ -43,6 +43,17 @@ echo new | ks_write "$d/f" 0640 "$(id -u):$(id -g)"
 [[ $(cat "$d/f") == new && $(stat -c %a "$d/f") == 640 && ! -e $d/f.tmp ]]
 printf x > "$d/t"; ks_replace "$d/t" "$d/f"; [[ $(cat "$d/f") == x && ! -e $d/t ]]
 '
+# the role log keeps its last KS_LOG_KEEP lines once it passes 5 MB, root's alone (it grew for ever: the research of
+# 13 Dec 2026); a small one is left as it is
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+KS_LOG=$KS_TMP/role.log; KS_LOG_KEEP=100
+seq 1 50 > "$KS_LOG"; ks_log_open; [[ $(wc -l < "$KS_LOG") == 50 ]]
+(yes "a line of the role log, long enough to fill five megabytes soon" || true) | head -n 90000 > "$KS_LOG"; echo last >> "$KS_LOG"
+ks_log_open
+[[ $(wc -l < "$KS_LOG") == 100 && $(tail -n 1 "$KS_LOG") == last && $(stat -c %a "$KS_LOG") == 600 && ! -e $KS_LOG.tmp ]]
+'
 # a rendered file whose module left goes; a kept one, data and a moved stack stay
 KS_TMP=$tmp bash -c '
 set -euo pipefail
