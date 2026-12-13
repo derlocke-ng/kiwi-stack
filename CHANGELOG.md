@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.52 — a registry away postpones the update, it does not fail it
+
+- **`kiwi-stack update` asks a registry that does not answer again** (after 1 and 3 minutes); still away, the update is
+  postponed to the next window (`/run/kiwi-stack/update-postponed`) and the unit does not fail. The running containers
+  stay as they are. A failure of any other kind fails as before (kiwi2, 13 Dec 2026: Docker Hub away for a minute
+  turned a machine's update into a failed unit and a warning).
+
 ## 0.9.51 — new certificates without a restart
 
 - **A new certificate of the reverse proxy is taken with a reload, at once.** Its TLS certificate
