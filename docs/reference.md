@@ -42,6 +42,7 @@ Host units are in `host-units/`, the unit files of the containers in
 | `/etc/hosts` | The network's names, in a block between two marker lines that every apply replaces. The host resolves the other machines without asking a DNS server. |
 | `kiwi-stack.service` | The unit that starts the stack. |
 | `/var/lib/kiwi-server/role.done`, `role.failed`, `stack.applied` | Marks of the last apply: that the first setup finished, where an apply failed, and when a bundle was last applied. |
+| `/var/lib/kiwi-server/update-went-back` | One line for each container an update [went back](usage.md#when-a-new-image-does-not-work) for: `NAME IMAGE NEW OLD WHEN WHY`, with the image name the stack uses, the IDs of the new and the old image, the time in UTC and why. A line goes when the registry has a newer image, which the next update then tries, or when the stack no longer has that container or that image name. |
 | `/var/log/kiwi-server-role.log` | The log of every apply. |
 
 The names say `kiwi-server` because a machine installed by kiwi-server and a

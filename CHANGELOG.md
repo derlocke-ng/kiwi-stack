@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **`kiwi-stack verify` waits for healthy** (backlog 11): a container with a health check of its own must say healthy.
+  "starting" is waited for as long as its own check may take (start period + interval × retries + 10 s), 300 s at most
+  (`KS_HEALTH_WAIT`); "unhealthy" fails verify, and so the apply, naming the container and the last line its check
+  wrote. One whose own time is longer than the limit is named as still starting, no failure. Before, an unhealthy
+  container was only named. A container without a check only has to run, as before. `status` looks once and waits for
+  nothing.
+- **An update goes back when a new image is not well**: each container that got a new image is checked as verify does
+  (one without a check must stay up 30 s without a restart, `KS_UPDATE_SETTLE`). One that is not well goes back: the
+  image name the stack uses points at the image it had again (a tag on the machine, so a restart, a reboot and the
+  next apply start that one), it restarts, and the update says `went back: NAME NEW unhealthy, OLD restored`. The same
+  facts go to `/var/lib/kiwi-server/update-went-back`, for kiwi-server to read, and `status` shows them. The next
+  updates keep the container there while the registry still has that image, and try a newer one when it comes; an
+  apply that pulls it (auto_update off) puts the old one back too. podman and docker; on podman, while a container has
+  gone back, the update pulls image by image instead of `podman auto-update` (which would bring it again), and on a
+  nearly full disk each container is checked before its old copy is dropped. Not covered: images named by digest, and
+  a machine without a copy of the old image (a master in RAM after a boot).
+
 ## 0.9.62 — the network's names as a view, when asked
 
 - **`kiwi-stack names` writes a master's or a site gateway's view of the network's zone** (kiwi-server's engine step

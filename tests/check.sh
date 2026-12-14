@@ -145,6 +145,7 @@ ks_stack_remember; echo "10.9.0.8 new.home" > "$d/stack/kn-pihole/names/kiwi.hos
 # a service asleep (a game server nobody plays on) is not down; a stopped one without the mark is
 bash -c '
 set -euo pipefail
+eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
 eval "$(sed -n "/^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^misrouted() {/,/^}/p" kiwi-stack)"
 podman() { return 125; }            # a container asleep does not exist: inspect fails
@@ -158,11 +159,11 @@ touch "$KS_SLEEPING/kn-game-a"
 # as `kiwi-stack verify` runs it: set -e alive (inside `x || y` bash switches it off, and the bug hid)
 set +e; (set -e; verify >/dev/null); rc=$?; set -e
 (( rc == 0 )) || { echo "verify failed ($rc) with a container asleep (its inspect fails)"; exit 1; }
-# one that runs but fails its own health check is named, and verify still passes; another stack'"'"'s is not
-podman() { [[ $1 == ps ]] && printf "kn-up\nsomeone-elses\n"; return 0; }
-said=$(verify 2>&1 >/dev/null)
-[[ $said == "unhealthy (it runs, and its own check fails): kn-up — kiwi-stack logs <name>" ]] || { echo "verify on an unhealthy one said: $said"; exit 1; }
-podman() { return 0; }
+# one that runs but fails its own health check fails verify now (backlog 11), with what its check said last
+podman() { case $4 in *Health.Log*) printf "%s\n" "\"ok\"" "\"curl: (7) refused\\n\"" "\"\"" ;; *) echo "running|unhealthy|0 0 0|a 1" ;; esac; }
+if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on an unhealthy one"; exit 1; fi
+[[ $said == "unhealthy: kn-up (its check: curl: (7) refused) — kiwi-stack logs kn-up" ]] || { echo "verify on an unhealthy one said: $said"; exit 1; }
+podman() { return 0; }              # (a runtime that shows nothing of it: running, as its unit says)
 [[ -z $(verify 2>&1 >/dev/null) ]]
 '
 # a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
@@ -192,10 +193,12 @@ broken() { echo "Error: no space left on device"; return 125; }
 if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
 '
 # a full disk, one image at a time: one whose pull fails is named and marked, and tried again in a few hours
-bash -c '
+KS_WENT_BACK=$tmp/went-back-none bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
 eval "$(sed -n "/^update_one_by_one() {/,/^}/p" kiwi-stack)"
+STACK_RUNTIME=podman STACK_SERVICES="kn-tor kn-dns kn-ok"
 NOT_UPDATED='"$tmp"'/not-updated; again='"$tmp"'/again2
 systemd-run() { echo "$*" >> "$again"; }
 systemctl() { :; }
@@ -931,4 +934,185 @@ for bad in "master \$(reboot)" "master \`x\`" "master a\"b" "master a;b"; do
 done
 '
 grep -qxF '        echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""' lib.sh || { echo "stack.env does not say STACK_NAMES_VIEW"; exit 1; }
+# Health checks (backlog 11): verify waits for healthy, and an update goes back to the image a container had when it is
+# not well on the new one, and stays there until the registry has a newer image. A stand-in for podman and docker keeps
+# its tags, its registry and its containers in files (the code looks at them in subshells); nothing real is run.
+cat > "$tmp/health.sh" <<'EOF'
+set -euo pipefail
+F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health"
+export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated
+eval "$(sed -n "/^compose() {/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
+key() { printf '%s' "$1" | tr '/:@' '___'; }
+tagged() { cat "$F/tag/$(key "$1")" 2>/dev/null || true; }
+image() { local id=$1; shift; echo "$*" > "$F/health/$id"; }     # ID SAYS...: what its check says at each look (the last
+                                                                  # stays): starting, healthy, unhealthy; - none; again: a restart
+registry() { echo "$2" > "$F/remote/$(key "$1")"; }              # REF ID: what the registry has now
+here() { echo "$2" > "$F/tag/$(key "$1")"; }                      # REF ID: what the name points at on the machine
+create() {                                                         # NAME REF: a new container of what REF points at now
+    local d=$F/c/$1
+    mkdir -p "$d"; echo $(( $(cat "$d/life" 2>/dev/null || echo 0) + 1 )) > "$d/life"
+    echo "$2" > "$d/ref"; tagged "$2" > "$d/img"; echo 0 > "$d/looks"
+}
+runs() { cat "$F/c/$1/img"; }
+life() { cat "$F/c/$1/life"; }
+moved_ones() { local c; for c in "$F"/c/*; do c=${c##*/}; [[ $(tagged "$(cat "$F/c/$c/ref")") == "$(runs "$c")" ]] || create "$c" "$(cat "$F/c/$c/ref")"; done; }
+fake() {
+    local tool=$1 c d n img says=() sha=''; shift
+    [[ $tool == docker ]] && sha=sha256:
+    echo "$tool $*" >> "$F/log"
+    case "$1 ${2:-}" in
+        "container inspect")
+            d=$F/c/$5; [[ -d $d ]] || return 125
+            img=$(runs "$5")
+            case $4 in
+                *Health.Log*) printf '%s\n' '"starting up"' '"curl: (7) Failed to connect to localhost port 8080\n"' ;;
+                *State.Status*)
+                    n=$(( $(cat "$d/looks") + 1 )); echo "$n" > "$d/looks"
+                    read -ra says < "$F/health/$img"
+                    (( n <= ${#says[@]} )) || n=${#says[@]}
+                    case ${says[n-1]} in
+                        -) echo "running|||$5-$(life "$5") t" ;;
+                        again) echo $(( $(life "$5") + 1 )) > "$d/life"; echo "running|||$5-$(life "$5") t" ;;
+                        *) echo "running|${says[n-1]}|10000000000 5000000000 3|$5-$(life "$5") t" ;;     # 10 s, every 5 s, 3 times
+                    esac ;;
+                "{{.Image}}|"*) echo "$sha$img|$(cat "$d/ref")" ;;
+                "{{.Image}}") echo "$sha$img" ;;
+            esac ;;
+        "inspect -f") [[ -d $F/c/$4 ]] && echo running ;;          # (docker, verify's first look)
+        "image inspect") img=$(tagged "$5"); [[ -n $img ]] && echo "$sha$img" ;;
+        "tag "*) here "$3" "${2#sha256:}" ;;
+        "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
+        "auto-update --dry-run")
+            for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
+                if [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
+            done ;;
+        "auto-update ")
+            echo "(pulled)"
+            for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
+            moved_ones ;;
+        "compose --file")
+            case $4 in
+                pull) echo "(pulled)"; for c in "$F"/c/*; do d=$(cat "$c/ref"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done ;;
+                up) moved_ones ;;
+            esac ;;
+    esac
+    return 0
+}
+podman() { fake podman "$@"; }
+docker() { fake docker "$@"; }
+systemctl() {
+    case $1 in
+        restart) create "${2%.service}" "$(cat "$F/c/${2%.service}/ref")" ;;
+        is-active) if [[ -d $F/c/${2%.service} ]]; then echo active; else echo inactive; fi ;;
+    esac
+}
+sleep() { echo "$1" >> "$F/slept"; }
+slept() { if [[ -e $F/slept ]]; then awk '{s += $1} END {print s}' "$F/slept"; rm -f "$F/slept"; else echo 0; fi; }
+logger() { :; }; misrouted() { :; }; tight() { return 1; }; again_later() { :; }
+update() { UNWELL=0; if [[ $STACK_RUNTIME == podman ]]; then update_podman; else update_docker; fi; }
+image w1 starting starting healthy; image w2 starting unhealthy; image w3 starting; image w4 starting healthy
+image d1 -; image d2 - again -; image d3 -
+here web:1 w1; here db:1 d1; registry web:1 w1; registry db:1 d1
+create kn-web web:1; create kn-db db:1
+echo "-- verify: one starts slowly, one has no check"
+verify; echo "waited $(slept)s"
+echo "-- verify: one without a check only"; STACK_SERVICES=kn-db verify; echo "waited $(slept)s"; STACK_SERVICES="kn-web kn-db"
+echo "-- an update to an image its container is unhealthy on"
+registry web:1 w2
+update; echo "waited $(slept)s, runs $(runs kn-web) (web:1 is $(tagged web:1)), unwell $UNWELL"
+cut -d' ' -f1-4,6- "$KS_WENT_BACK"
+echo "-- status"; went_back_said | sed 's/([0-9T:Z-]*)/(WHEN)/'
+echo "-- the next update: the registry still has it"; was=$(life kn-web)
+update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), note: $(wc -l < "$KS_WENT_BACK")"
+echo "-- an apply that pulls it (auto_update off)"; (
+    eval "$(sed -n "/^KS_WENT_BACK=/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
+    ks_say() { echo ":: $*"; }; KS_STACK_RUNTIME=$STACK_RUNTIME
+    podman pull -q web:1; ks_went_back_stays web:1; echo "web:1 is $(tagged web:1)"
+    ks_went_back_stays db:1 )
+echo "-- a newer image comes"; slept >/dev/null
+registry web:1 w4
+update; echo "waited $(slept)s, runs $(runs kn-web), note: $([[ -e $KS_WENT_BACK ]] && echo kept || echo gone)"
+echo "-- one without a check that restarts on its new image, one that stays up"
+registry db:1 d2
+update; echo "waited $(slept)s, runs $(runs kn-db)"
+registry db:1 d3
+update; echo "waited $(slept)s, runs $(runs kn-db), notes left: $(cat "$KS_WENT_BACK" 2>/dev/null | wc -l)"
+echo "-- verify: unhealthy"; image w4 unhealthy; echo 0 > "$F/c/kn-web/looks"
+verify 2>&1 || echo "failed ($?)"
+echo "-- verify: never healthy"; image w4 starting; echo 0 > "$F/c/kn-web/looks"
+verify 2>&1 || echo "failed ($?), waited $(slept)s"
+echo "-- status: one look"; verify now 2>&1; echo "waited $(slept)s"
+[[ $STACK_RUNTIME == podman ]] || exit 0
+echo "-- a full disk, one image at a time: each is checked before its old copy goes"
+image w4 healthy; image w5 starting unhealthy; registry web:1 w5; tight() { return 0; }; : > "$F/log"
+update; echo "waited $(slept)s, runs $(runs kn-web)"
+grep -E "^podman (tag|image prune)" "$F/log"
+EOF
+expect_health() {
+    local rt=$1 dp=''
+    [[ $rt == podman ]] || dp=$'(pulled)\n'
+    cat <<EOF
+-- verify: one starts slowly, one has no check
+all kn-web, kn-db running
+waited 10s
+-- verify: one without a check only
+all kn-db running
+waited 0s
+-- an update to an image its container is unhealthy on
+(pulled)
+update: new images for kn-web: waiting until they are well
+went back: kn-web w2 unhealthy, w1 restored
+waited 15s, runs w1 (web:1 is w1), unwell 0
+kn-web web:1 w2 w1 unhealthy
+-- status
+went back: kn-web w2 unhealthy, w1 restored (WHEN)
+-- the next update: the registry still has it
+${dp}update: kn-web stays on w1: the registry still has w2, which went back (WHEN)
+restarted: no, runs w1, note: 1
+-- an apply that pulls it (auto_update off)
+::   web:1 stays at w1: w2 went back when kn-web was updated (kiwi-stack status)
+web:1 is w1
+-- a newer image comes
+${dp}update: kn-web: a newer image than w2 came; it is tried
+update: new images for kn-web: waiting until they are well
+waited 5s, runs w4, note: gone
+-- one without a check that restarts on its new image, one that stays up
+(pulled)
+update: new images for kn-db: waiting until they are well
+went back: kn-db d2 restarting, d1 restored
+waited 5s, runs d1
+${dp}update: kn-db: a newer image than d2 came; it is tried
+update: new images for kn-db: waiting until they are well
+waited 30s, runs d3, notes left: 0
+-- verify: unhealthy
+unhealthy: kn-web (its check: curl: (7) Failed to connect to localhost port 8080) — kiwi-stack logs kn-web
+failed (1)
+-- verify: never healthy
+not healthy after 35s: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+failed (1), waited 35s
+-- status: one look
+still starting: kn-web (its health check has not said healthy yet)
+all kn-web, kn-db running
+waited 0s
+EOF
+    [[ $rt == podman ]] || return 0
+    cat <<EOF
+-- a full disk, one image at a time: each is checked before its old copy goes
+update: web:1 (for kn-web.service), one at a time: the disk is nearly full
+update: new images for kn-web: waiting until they are well
+went back: kn-web w5 unhealthy, w4 restored
+waited 5s, runs w4
+podman image prune -f
+podman tag w4 web:1
+podman image prune -f
+EOF
+}
+for rt in podman docker; do
+    out=$(bash "$tmp/health.sh" "$tmp/fake-$rt" "$rt" 2>&1) || { echo "health ($rt) ended early:"; echo "$out"; exit 1; }
+    out=$(sed 's/went back ([0-9T:Z-]*)/went back (WHEN)/' <<<"$out")
+    [[ $out == "$(expect_health "$rt")" ]] || { echo "health ($rt):"; diff <(expect_health "$rt") <(echo "$out") || true; exit 1; }
+done
 echo "kiwi-stack checks: ok"
