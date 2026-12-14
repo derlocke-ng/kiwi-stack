@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.63 — verify waits for healthy; a new image that fails goes back
 
 - **`kiwi-stack verify` waits for healthy** (backlog 11): a container with a health check of its own must say healthy.
   "starting" is waited for as long as its own check may take (start period + interval × retries + 10 s), 300 s at most
