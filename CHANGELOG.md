@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.62 — the network's names as a view, when asked
 
 - **`kiwi-stack names` writes a master's or a site gateway's view of the network's zone** (kiwi-server's engine step
   3, docs/design/names.md there): from the zone kiwi-server's agent keeps, with awk, into `names/zone.hosts` of the
