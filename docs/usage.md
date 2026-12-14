@@ -53,9 +53,12 @@ that `kiwi-stack verify` cannot find at all counts as not running once its
 time is over.
 
 An apply runs `kiwi-stack verify` after it has started the stack. There, verify
-judges only the containers that this apply started. A container that was
-already unhealthy before the apply is named, but the apply does not fail for
-it, so a part that has been failing since yesterday does not stop every apply
+judges what this apply did. The apply notes each container at its start, and
+verify fails only for a container that the apply made, started or restarted,
+or that was restarted with one of those. A container the apply did not touch,
+and one that was not well already when the apply began (for example one that
+restarts itself every few minutes), is named, but the apply does not fail for
+it. So a part that has been failing since yesterday does not stop every apply
 of the machine. When verify fails, the apply still runs its remaining steps
 and fails at its end.
 
@@ -68,8 +71,10 @@ runs this command.
 
 An update waits while an apply runs on the machine. Both take the lock
 `/run/kiwi-apply.lock`, which kiwi-server's apply and its machine agent use too.
-After 15 minutes the update gives up, exits with 75 and is tried again six
-hours later.
+The update makes its backup first and then waits for the lock. After 15 minutes
+it gives up, exits with 75 and is tried again six hours later; the update timer
+does not count that as a failure. `--go-back` and `--forget` wait the same way,
+but nothing is tried again for them.
 
 ### When a new image does not work
 
@@ -80,8 +85,16 @@ another number of seconds). A container that shares the network of another
 container is restarted with that one; such a restart does not count against
 it.
 
-What happens to a container that is not well on its new image depends on the
-container:
+A container that never ran on its new image goes back to the image it had,
+whatever its label: its restart failed, or the runtime could not start it.
+Nothing of it can have changed its data, and a machine is never left with its
+VPN, its names or its proxy down on an image that does not start. The update
+says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`.
+With podman, `podman auto-update` puts the old image back itself in that case;
+the update then says that the container did not start on its new image.
+
+What happens to a container that ran on its new image but is not well depends
+on the container:
 
 - **A container that may go back by itself.** Its module marks it with the
   label `kiwi.update.go-back=true`, as a part without data of its own can be.
@@ -106,7 +119,8 @@ container:
   `kiwi-stack update --go-back kn-db` to go back, or
   `kiwi-stack update --forget kn-db` to keep the new image and let the old one
   go. The note goes by itself when the container is healthy on the new image
-  later.
+  later, or, without a health check, has been running for longer than 30
+  seconds without a restart.
 
 A container whose health check never said healthy in the time its check allows
 does not go back by itself either, even with the label: it may still be busy,
@@ -136,9 +150,8 @@ Known gaps:
   `podman auto-update`, because that would bring the image that went back
   again. It pulls each newer image itself, compares it with the one that went
   back, and restarts only the containers that got another one.
-- podman's own way back (`podman auto-update` restores the old image when a
-  container does not start on the new one) is switched off, so that only the
-  rules above decide.
+- When podman's own way back has put the old image back, the next update tries
+  the same new image again.
 
 ## Backups
 

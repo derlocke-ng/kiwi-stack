@@ -8,12 +8,17 @@
   check wrote. One whose own time is longer than the limit is named as still starting, no failure. A check that runs
   seldom (Tang's, every 5 minutes) is asked once at once on podman. A container without a check only has to run; one
   that cannot be found counts as not running. `status` looks once and waits for nothing.
-- **An apply judges only what it started**: its check (`KS_VERIFY_SINCE`, the time it began) names a container that
-  was unhealthy before it and goes on. When the check fails, the apply still runs its later steps (the parts kept
-  ready, the units, the parts' own scripts) and fails at its end, as for an image it could not pull.
+- **An apply judges what it did**: it notes each container at its start (`/run/kiwi-stack/apply-snapshot`), and its
+  check fails only for a container it made, started or restarted, or that was restarted with one of those. One it did
+  not touch, or that was not well already at its start (a part that restarts itself every few minutes), is named and
+  the apply goes on. When the check fails, the apply still runs its later steps (the parts kept ready, the units, the
+  parts' own scripts) and fails at its end, as for an image it could not pull.
 - **An update checks each container that got a new image** (as verify waits; one without a check must stay up 30 s
   without a restart, `KS_UPDATE_SETTLE`; a restart that comes from the container whose network it shares does not
-  count). One that is not well:
+  count). One that never ran on its new image (its restart failed, the runtime could not start it) goes back whatever
+  its label: nothing can have changed its data, and no machine is left with its VPN, names or proxy down on an image
+  that does not start (with podman, `podman auto-update` does that itself, and the update says so). One that ran and
+  is not well:
   - goes back when that is its own choice (the label `kiwi.update.go-back=true`, for parts without data of their own,
     and only when every container on the machine that uses that image name, running or not, has it): the image name the stack uses points at the image it had
     again (a tag on the machine, so a restart, a reboot and the next apply start that one), it restarts, and the update
@@ -23,16 +28,17 @@
   - else stays on the new image (no part with data moves by itself), the old image is kept on the machine, and the
     update exits 1: `kiwi-stack update --go-back NAME` goes back by hand, `--forget NAME` drops the note. A container
     whose check never said healthy in its time, or that was unhealthy before the update and is no worse, never goes
-    back by itself.
+    back by itself. A kept note goes once the container is healthy, or without a check up longer than 30 s.
   The notes are in `/var/lib/kiwi-server/update-went-back` (`NAME REF NEW OLD WHEN back|kept WHY`, for kiwi-server to
   read); `status` shows them. A new image that does not start no longer ends the update early: it is judged, the old
-  copies are dropped after the check, and the update exits non-zero. podman's own way back (`auto-update --rollback`)
-  is switched off. podman and docker; on podman, while a container has gone back, the update pulls image by image
+  copies are dropped after the check, and the update exits non-zero. podman and docker; on podman, while a container has gone back, the update pulls image by image
   instead of `podman auto-update` (with the same handling of a registry that does not answer), and on a nearly full
   disk each container is checked before its old copy goes. Not covered: images named by digest, and a machine without
   a copy of the old image (a master in RAM after a boot).
-- **An update and an apply never run at the same time**: the update takes the apply's lock (`/run/kiwi-apply.lock`,
-  as kiwi-server's apply and machine agent do), waits up to 15 minutes, else exits 75 and is tried again in 6 hours.
+- **An update and an apply never run at the same time**: after its backup the update takes the apply's lock
+  (`/run/kiwi-apply.lock`, as kiwi-server's apply and machine agent do), waits up to 15 minutes, else exits 75 and is
+  tried again in 6 hours; `kiwi-stack-update.service` takes 75 as done (`SuccessExitStatus=75`). `--go-back` and
+  `--forget` wait the same way and schedule nothing.
 
 ## 0.9.62 — the network's names as a view, when asked
 
