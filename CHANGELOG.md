@@ -15,10 +15,14 @@
   parts' own scripts) and fails at its end, as for an image it could not pull.
 - **An update checks each container that got a new image** (as verify waits; one without a check must stay up 30 s
   without a restart, `KS_UPDATE_SETTLE`; a restart that comes from the container whose network it shares does not
-  count). One that never ran on its new image (its restart failed, the runtime could not start it) goes back whatever
-  its label: nothing can have changed its data, and no machine is left with its VPN, names or proxy down on an image
-  that does not start (with podman, `podman auto-update` does that itself, and the update says so). One that ran and
-  is not well:
+  count). One that never ran on its new image (its restart failed, the runtime says why it could not start it; not one
+  that is only gone, as podman removes one that ran and stopped) goes back whatever its label: nothing can have changed
+  its data, and no machine is left with its VPN, names or proxy down on an image that does not start. Unless another
+  container of that image name ran on the new image without the label: then the name stays, the container stays down
+  with a note, the update exits 1, and `status` names it first. With podman, `podman auto-update` puts the old image
+  back itself; the update reads its report (`--format`, "rolled back"), exits 1, notes the new image as one that
+  container went back from (not tried again while the registry has it), and notes each other container of that name
+  that runs the new image and starts the old one at its next start. One that ran and is not well:
   - goes back when that is its own choice (the label `kiwi.update.go-back=true`, for parts without data of their own,
     and only when every container on the machine that uses that image name, running or not, has it): the image name the stack uses points at the image it had
     again (a tag on the machine, so a restart, a reboot and the next apply start that one), it restarts, and the update

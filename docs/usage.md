@@ -89,9 +89,23 @@ A container that never ran on its new image goes back to the image it had,
 whatever its label: its restart failed, or the runtime could not start it.
 Nothing of it can have changed its data, and a machine is never left with its
 VPN, its names or its proxy down on an image that does not start. The update
-says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`.
-With podman, `podman auto-update` puts the old image back itself in that case;
-the update then says that the container did not start on its new image.
+says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`. A
+container that started and stopped again a moment later did run; podman
+removes such a container, but that alone does not count as "never ran".
+
+Going back changes where the image name points. When another container uses
+the same image name, ran on the new image and does not have the label, the
+name stays on the new image: the container that never started stays down, the
+update says so and exits with 1, and `kiwi-stack status` names it first. Go
+back by hand with `kiwi-stack update --go-back NAME` once you have checked the
+other container.
+
+With podman, `podman auto-update` puts the old image back itself when a
+container does not start on its new image. The update says so, exits with 1,
+and notes the new image as one that container went back from, so the next
+update does not try it again. Another container of the same image name that
+already runs the new image starts the old one at its next start; the update
+says that too, and `kiwi-stack status` shows it.
 
 What happens to a container that ran on its new image but is not well depends
 on the container:
@@ -150,8 +164,6 @@ Known gaps:
   `podman auto-update`, because that would bring the image that went back
   again. It pulls each newer image itself, compares it with the one that went
   back, and restarts only the containers that got another one.
-- When podman's own way back has put the old image back, the next update tries
-  the same new image again.
 
 ## Backups
 
