@@ -38,10 +38,12 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    starts the host units and the timers the bundle asks for: a daily restart
    of the VPN client and a weekly update.
 8. **The check.** It runs `kiwi-stack verify`. Every container must be
-   running, and healthy where it has a health check of its own. verify waits
-   for containers whose check has not passed yet, as
-   [Using kiwi-stack](usage.md#how-verify-waits) describes. If a container is
-   not running or not healthy, the apply fails and names it.
+   running, and the containers this apply started must be healthy where they
+   have a health check of their own. verify waits for containers whose check has
+   not passed yet, as [Using kiwi-stack](usage.md#how-verify-waits) describes.
+   A container that was already unhealthy before this apply is named, and the
+   apply goes on. If the check fails, the apply still runs the steps after it
+   and fails at its end, naming the containers.
 
 ## Applying again
 

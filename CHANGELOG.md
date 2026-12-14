@@ -4,20 +4,35 @@
 
 - **`kiwi-stack verify` waits for healthy** (backlog 11): a container with a health check of its own must say healthy.
   "starting" is waited for as long as its own check may take (start period + interval × retries + 10 s), 300 s at most
-  (`KS_HEALTH_WAIT`); "unhealthy" fails verify, and so the apply, naming the container and the last line its check
-  wrote. One whose own time is longer than the limit is named as still starting, no failure. Before, an unhealthy
-  container was only named. A container without a check only has to run, as before. `status` looks once and waits for
-  nothing.
-- **An update goes back when a new image is not well**: each container that got a new image is checked as verify does
-  (one without a check must stay up 30 s without a restart, `KS_UPDATE_SETTLE`). One that is not well goes back: the
-  image name the stack uses points at the image it had again (a tag on the machine, so a restart, a reboot and the
-  next apply start that one), it restarts, and the update says `went back: NAME NEW unhealthy, OLD restored`. The same
-  facts go to `/var/lib/kiwi-server/update-went-back`, for kiwi-server to read, and `status` shows them. The next
-  updates keep the container there while the registry still has that image, and try a newer one when it comes; an
-  apply that pulls it (auto_update off) puts the old one back too. podman and docker; on podman, while a container has
-  gone back, the update pulls image by image instead of `podman auto-update` (which would bring it again), and on a
-  nearly full disk each container is checked before its old copy is dropped. Not covered: images named by digest, and
-  a machine without a copy of the old image (a master in RAM after a boot).
+  (`KS_HEALTH_WAIT`), never longer for one container; "unhealthy" fails, naming the container and the last line its
+  check wrote. One whose own time is longer than the limit is named as still starting, no failure. A check that runs
+  seldom (Tang's, every 5 minutes) is asked once at once on podman. A container without a check only has to run; one
+  that cannot be found counts as not running. `status` looks once and waits for nothing.
+- **An apply judges only what it started**: its check (`KS_VERIFY_SINCE`, the time it began) names a container that
+  was unhealthy before it and goes on. When the check fails, the apply still runs its later steps (the parts kept
+  ready, the units, the parts' own scripts) and fails at its end, as for an image it could not pull.
+- **An update checks each container that got a new image** (as verify waits; one without a check must stay up 30 s
+  without a restart, `KS_UPDATE_SETTLE`; a restart that comes from the container whose network it shares does not
+  count). One that is not well:
+  - goes back when that is its own choice (the label `kiwi.update.go-back=true`, for parts without data of their own,
+    and only when every container of that image name has it): the image name the stack uses points at the image it had
+    again (a tag on the machine, so a restart, a reboot and the next apply start that one), it restarts, and the update
+    says `went back: NAME NEW unhealthy, OLD restored`. Later updates keep it there while the registry still has that
+    image (matched by image name, so containers sharing it stay together), try a newer one when it comes, and drop the
+    note when the registry has the old one again; an apply that pulls it puts the old one back too.
+  - else stays on the new image (no part with data moves by itself), the old image is kept on the machine, and the
+    update exits 1: `kiwi-stack update --go-back NAME` goes back by hand, `--forget NAME` drops the note. A container
+    whose check never said healthy in its time, or that was unhealthy before the update and is no worse, never goes
+    back by itself.
+  The notes are in `/var/lib/kiwi-server/update-went-back` (`NAME REF NEW OLD WHEN back|kept WHY`, for kiwi-server to
+  read); `status` shows them. A new image that does not start no longer ends the update early: it is judged, the old
+  copies are dropped after the check, and the update exits non-zero. podman's own way back (`auto-update --rollback`)
+  is switched off. podman and docker; on podman, while a container has gone back, the update pulls image by image
+  instead of `podman auto-update` (with the same handling of a registry that does not answer), and on a nearly full
+  disk each container is checked before its old copy goes. Not covered: images named by digest, and a machine without
+  a copy of the old image (a master in RAM after a boot).
+- **An update and an apply never run at the same time**: the update takes the apply's lock (`/run/kiwi-apply.lock`,
+  as kiwi-server's apply and machine agent do), waits up to 15 minutes, else exits 75 and is tried again in 6 hours.
 
 ## 0.9.62 — the network's names as a view, when asked
 

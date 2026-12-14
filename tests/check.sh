@@ -148,7 +148,7 @@ set -euo pipefail
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
 eval "$(sed -n "/^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^misrouted() {/,/^}/p" kiwi-stack)"
-podman() { return 125; }            # a container asleep does not exist: inspect fails
+podman() { if [[ $1 == container && ${5:-} == kn-up ]]; then echo "running|||a|1|"; else return 125; fi; }   # one asleep does not exist
 ip() { :; }
 systemctl() { [[ $2 == kn-up.service ]] && echo active || echo inactive; }
 STACK_RUNTIME=podman STACK_SERVICES="kn-up kn-game-a" KS_VERIFY_TRIES=0 KS_SLEEPING='"$tmp"'/sleeping
@@ -160,11 +160,13 @@ touch "$KS_SLEEPING/kn-game-a"
 set +e; (set -e; verify >/dev/null); rc=$?; set -e
 (( rc == 0 )) || { echo "verify failed ($rc) with a container asleep (its inspect fails)"; exit 1; }
 # one that runs but fails its own health check fails verify now (backlog 11), with what its check said last
-podman() { case $4 in *Health.Log*) printf "%s\n" "\"ok\"" "\"curl: (7) refused\\n\"" "\"\"" ;; *) echo "running|unhealthy|0 0 0|a 1" ;; esac; }
+podman() { case $4 in *Health.Log*) printf "%s\n" "\"ok\"" "\"curl: (7) refused\\n\"" "\"\"" ;; *) echo "running|unhealthy|0 0 0|a|1|" ;; esac; }
 if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on an unhealthy one"; exit 1; fi
 [[ $said == "unhealthy: kn-up (its check: curl: (7) refused) — kiwi-stack logs kn-up" ]] || { echo "verify on an unhealthy one said: $said"; exit 1; }
-podman() { return 0; }              # (a runtime that shows nothing of it: running, as its unit says)
-[[ -z $(verify 2>&1 >/dev/null) ]]
+# one its runtime cannot show (gone at the look) is not running, once its time is over (the review of #84)
+sleep() { :; }; podman() { return 0; }
+if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on a container that is gone"; exit 1; fi
+[[ $said == "not running: kn-up (gone)" ]] || { echo "verify on a gone one said: $said"; exit 1; }
 '
 # a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
 bash -c '
@@ -193,11 +195,11 @@ broken() { echo "Error: no space left on device"; return 125; }
 if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
 '
 # a full disk, one image at a time: one whose pull fails is named and marked, and tried again in a few hours
-KS_WENT_BACK=$tmp/went-back-none bash -c '
+KS_WENT_BACK=$tmp/went-back-none KS_POSTPONED=$tmp/postponed-none bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
-eval "$(sed -n "/^update_one_by_one() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=podman STACK_SERVICES="kn-tor kn-dns kn-ok"
 NOT_UPDATED='"$tmp"'/not-updated; again='"$tmp"'/again2
 systemd-run() { echo "$*" >> "$again"; }
@@ -796,6 +798,25 @@ ks_or_missing "a step failed" 2>/dev/null           # with a missing image: note
 KS_PULL_MISSING=()
 if (ks_or_missing "a step failed" 2>/dev/null); then echo "ks_or_missing must end the apply without a missing image"; exit 1; fi
 '
+# the check after an apply's start judges only what that apply started (KS_VERIFY_SINCE, the time it began); when it
+# fails, the apply says so, runs its later steps (the parts kept ready, the units) and fails at its end (the review of #84)
+out=$(bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+/usr/local/bin/kiwi-stack() { echo "kiwi-stack $* since $KS_VERIFY_SINCE"; return 1; }
+ks_warn() { echo "warning: ${1%%;*}"; }
+ks_stack_verify 1700000000; echo "goes on"
+(ks_stack_verified) 2>&1 || echo "failed at its end ($?)"
+KS_VERIFY_FAILED=0; ks_stack_verified; echo "passes when it passed"' 2>&1)
+[[ $out == "kiwi-stack verify since 1700000000
+warning: the stack is not up — the containers above are not running, or not healthy (kiwi-stack logs <name>)
+goes on
+error: the stack is not up: the containers named above are not running, or not healthy since this apply (kiwi-stack logs <name>)
+failed at its end (1)
+passes when it passed" ]] || { echo "verify in an apply:"; echo "$out"; exit 1; }
+grep -c '^    ks_stack_verify "$since"$' lib.sh | grep -qx 2 && grep -c '^    ks_stack_verified$' lib.sh | grep -qx 2 \
+    || { echo "the apply and the stack-only apply must both check with their start, and fail at their end"; exit 1; }
 # `kiwi-stack names`: a server's view of the network's zone (kiwi-server's zone.py has its format). The expected views
 # are what kiwi-server's tests/test_zone.py view() gives for this zone (its test_kiwi_stack_works_out_the_same_view runs
 # this awk against view() on the zones kiwi-server makes)
@@ -934,33 +955,297 @@ for bad in "master \$(reboot)" "master \`x\`" "master a\"b" "master a;b"; do
 done
 '
 grep -qxF '        echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""' lib.sh || { echo "stack.env does not say STACK_NAMES_VIEW"; exit 1; }
-# Health checks (backlog 11): verify waits for healthy, and an update goes back to the image a container had when it is
-# not well on the new one, and stays there until the registry has a newer image. A stand-in for podman and docker keeps
-# its tags, its registry and its containers in files (the code looks at them in subshells); nothing real is run.
+# what the stand-in runs below says, line by line (times as (WHEN))
+expect_podman() { cat <<'EOF'
+-- verify: one starts slowly, one has no check
+all kn-web, kn-db running
+waited 10s
+-- verify: one without a check only
+all kn-db running
+waited 0s
+-- an update to an image its container is unhealthy on (it may go back)
+(pulled)
+update: new images for kn-web: waiting until they are well
+went back: kn-web w2 unhealthy, w1 restored
+waited 15s, runs w1 (web:1 is w1), exit 0
+kn-web web:1 w2 w1 back unhealthy
+-- status
+went back: kn-web w2 unhealthy, w1 restored (WHEN)
+-- the next update: the registry still has it
+update: kn-web stays on w1: the registry still has w2, which went back (WHEN)
+restarted: no, runs w1, notes: 1
+-- an apply that pulls it (auto_update off)
+::   web:1 stays at w1: w2 went back when kn-web was updated (kiwi-stack status)
+web:1 is w1
+-- a newer image comes
+update: kn-web: a newer image than w2 came; it is tried
+update: new images for kn-web: waiting until they are well
+waited 5s, runs w4, (no notes)
+-- one without a check that restarts on its new image, one that stays up
+(pulled)
+update: new images for kn-db: waiting until they are well
+went back: kn-db d2 restarting, d1 restored
+waited 5s, runs d1
+update: kn-db: a newer image than d2 came; it is tried
+update: new images for kn-db: waiting until they are well
+waited 30s, runs d3, (no notes)
+-- verify: unhealthy
+unhealthy: kn-web (its check: curl: (7) Failed to connect to localhost port 8080) — kiwi-stack logs kn-web
+failed (1)
+-- verify: never healthy
+not healthy after 35s: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+failed (1), waited 35s
+-- status: one look
+still starting: kn-web (its health check has not said healthy yet)
+all kn-web, kn-db running
+waited 0s
+-- verify for an apply: one it did not start is named, and the apply goes on; one it started fails it
+not healthy after Ns, from before this apply: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+all kn-web, kn-db running
+not healthy after Ns: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+failed (1)
+-- one that may not go back by itself (data): it stays on its new image, the old one is kept
+(pulled)
+update: new images for kn-db: waiting until they are well
+update: kn-db is restarting on its new image d4; old image d3 kept for a manual go-back (kiwi-stack update --go-back kn-db)
+exit 1, runs d4, kept: d3
+kn-db db:1 d4 d3 kept restarting
+not well after its update: kn-db d4 restarting (WHEN); old image d3 kept for kiwi-stack update --go-back kn-db
+-- the same image the next week: nothing to do
+(pulled)
+restarted: no, exit 0, kn-db db:1 d4 d3 kept restarting
+-- back by hand, then forgotten
+went back: kn-db d4 restarting, d3 restored
+exit 0, runs d3, kept tag: 
+kn-db db:1 d4 d3 back restarting
+the note for kn-db is gone: the next update takes the newest image for it
+(no notes)
+kiwi-stack: there is no note of an update for kn-db
+exit 1
+kiwi-stack: no update kept kn-web on a new image (kiwi-stack status names those)
+exit 1
+-- a check that never says healthy in its time does not go back by itself (and kn-db, forgotten, is tried again)
+(pulled)
+update: new images for kn-db kn-web: waiting until they are well
+update: kn-db is restarting on its new image d4; old image d3 kept for a manual go-back (kiwi-stack update --go-back kn-db)
+update: kn-web is still starting after 35s on its new image w5; old image w4 kept for a manual go-back (kiwi-stack update --go-back kn-web)
+exit 1, runs w5
+kn-db db:1 d4 d3 kept restarting
+kn-web web:1 w5 w4 kept still starting after 35s
+-- unhealthy before the update already (a check that fails in every image): it takes each new image
+(pulled)
+update: new images for kn-web: waiting until they are well
+update: kn-web was unhealthy before its update and still is: it keeps the new image
+exit 0, runs w7, (no notes)
+-- a new image that does not start: the update goes on to its end, judges it, and it goes back
+(pulled)
+Error: restarting unit kn-db.service: job failed
+update: new images for kn-db: waiting until they are well
+went back: kn-db d9 not running, d4 restored
+exit 125, runs d4
+kn-db db:1 d9 d4 back not running
+-- the same with a note there already (podman: image by image)
+update: kn-web: the registry has the image it went back to again: its note goes
+went back: kn-db d10 not running, d1 restored
+exit 1, runs d1
+-- a registry away while a container has gone back
+update: a registry did not answer; again in 0s
+update: a registry did not answer; again in 0s
+(tried again later)
+update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
+exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+-- two containers of one image name; one went back from the image the registry still has
+update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
+kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
+-- the registry has the image it went back to again: the note goes
+update: kn-a: the registry has the image it went back to again: its note goes
+(no notes)
+-- one in another's network restarts with it: that one is judged, not this restart
+(pulled)
+update: new images for kn-dl kn-vpn: waiting until they are well
+went back: kn-vpn v2 restarting, v1 restored
+kn-vpn runs v1, kn-dl runs l2, exit 0
+-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for
+all kn-tang running
+waited 0s
+-- an apply holds the lock: the update waits for it, and is tried again later
+kiwi-stack: something has applied on this machine for 15 minutes: the update is tried again later
+(tried again later)
+exit 75
+-- a full disk, one image at a time: each is checked before its old copy goes
+update: web:1 (for kn-web.service), one at a time: the disk is nearly full
+update: new images for kn-web: waiting until they are well
+went back: kn-web w10 unhealthy, w9 restored
+waited 5s, runs w9
+podman image prune -f
+podman tag w9 web:1
+podman image prune -f
+EOF
+}
+expect_docker() { cat <<'EOF'
+-- verify: one starts slowly, one has no check
+all kn-web, kn-db running
+waited 10s
+-- verify: one without a check only
+all kn-db running
+waited 0s
+-- an update to an image its container is unhealthy on (it may go back)
+(pulled)
+update: new images for kn-web: waiting until they are well
+went back: kn-web w2 unhealthy, w1 restored
+waited 15s, runs w1 (web:1 is w1), exit 0
+kn-web web:1 w2 w1 back unhealthy
+-- status
+went back: kn-web w2 unhealthy, w1 restored (WHEN)
+-- the next update: the registry still has it
+(pulled)
+update: kn-web stays on w1: the registry still has w2, which went back (WHEN)
+restarted: no, runs w1, notes: 1
+-- an apply that pulls it (auto_update off)
+::   web:1 stays at w1: w2 went back when kn-web was updated (kiwi-stack status)
+web:1 is w1
+-- a newer image comes
+(pulled)
+update: kn-web: a newer image than w2 came; it is tried
+update: new images for kn-web: waiting until they are well
+waited 5s, runs w4, (no notes)
+-- one without a check that restarts on its new image, one that stays up
+(pulled)
+update: new images for kn-db: waiting until they are well
+went back: kn-db d2 restarting, d1 restored
+waited 5s, runs d1
+(pulled)
+update: kn-db: a newer image than d2 came; it is tried
+update: new images for kn-db: waiting until they are well
+waited 30s, runs d3, (no notes)
+-- verify: unhealthy
+unhealthy: kn-web (its check: curl: (7) Failed to connect to localhost port 8080) — kiwi-stack logs kn-web
+failed (1)
+-- verify: never healthy
+not healthy after 35s: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+failed (1), waited 35s
+-- status: one look
+still starting: kn-web (its health check has not said healthy yet)
+all kn-web, kn-db running
+waited 0s
+-- verify for an apply: one it did not start is named, and the apply goes on; one it started fails it
+not healthy after Ns, from before this apply: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+all kn-web, kn-db running
+not healthy after Ns: kn-web (its check never said healthy) — kiwi-stack logs kn-web
+failed (1)
+-- one that may not go back by itself (data): it stays on its new image, the old one is kept
+(pulled)
+update: new images for kn-db: waiting until they are well
+update: kn-db is restarting on its new image d4; old image d3 kept for a manual go-back (kiwi-stack update --go-back kn-db)
+exit 1, runs d4, kept: d3
+kn-db db:1 d4 d3 kept restarting
+not well after its update: kn-db d4 restarting (WHEN); old image d3 kept for kiwi-stack update --go-back kn-db
+-- the same image the next week: nothing to do
+(pulled)
+restarted: no, exit 0, kn-db db:1 d4 d3 kept restarting
+-- back by hand, then forgotten
+went back: kn-db d4 restarting, d3 restored
+exit 0, runs d3, kept tag: 
+kn-db db:1 d4 d3 back restarting
+the note for kn-db is gone: the next update takes the newest image for it
+(no notes)
+kiwi-stack: there is no note of an update for kn-db
+exit 1
+kiwi-stack: no update kept kn-web on a new image (kiwi-stack status names those)
+exit 1
+-- a check that never says healthy in its time does not go back by itself (and kn-db, forgotten, is tried again)
+(pulled)
+update: new images for kn-db kn-web: waiting until they are well
+update: kn-db is restarting on its new image d4; old image d3 kept for a manual go-back (kiwi-stack update --go-back kn-db)
+update: kn-web is still starting after 35s on its new image w5; old image w4 kept for a manual go-back (kiwi-stack update --go-back kn-web)
+exit 1, runs w5
+kn-db db:1 d4 d3 kept restarting
+kn-web web:1 w5 w4 kept still starting after 35s
+-- unhealthy before the update already (a check that fails in every image): it takes each new image
+(pulled)
+update: new images for kn-web: waiting until they are well
+update: kn-web was unhealthy before its update and still is: it keeps the new image
+exit 0, runs w7, (no notes)
+-- a new image that does not start: the update goes on to its end, judges it, and it goes back
+(pulled)
+update: not every container started: each is checked
+update: new images for kn-db: waiting until they are well
+went back: kn-db d9 not running, d4 restored
+exit 1, runs d4
+kn-db db:1 d9 d4 back not running
+-- the same with a note there already (podman: image by image)
+update: kn-web: the registry no longer has w2, which it went back from: its note goes
+went back: kn-db d10 not running, d1 restored
+exit 1, runs d1
+-- a registry away while a container has gone back
+update: a registry did not answer; again in 0s
+update: a registry did not answer; again in 0s
+(tried again later)
+update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
+exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+-- two containers of one image name; one went back from the image the registry still has
+(pulled)
+update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
+kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
+-- the registry has the image it went back to again: the note goes
+(pulled)
+update: kn-a: the registry no longer has p2, which it went back from: its note goes
+(no notes)
+-- one in another's network restarts with it: that one is judged, not this restart
+(pulled)
+update: new images for kn-dl kn-vpn: waiting until they are well
+went back: kn-vpn v2 restarting, v1 restored
+kn-vpn runs v1, kn-dl runs l2, exit 0
+-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for
+still starting: kn-tang (its health check has not said healthy yet)
+all kn-tang running
+waited 60s
+-- an apply holds the lock: the update waits for it, and is tried again later
+kiwi-stack: something has applied on this machine for 15 minutes: the update is tried again later
+(tried again later)
+exit 75
+EOF
+}
+# Health checks (backlog 11): verify waits for healthy, and an update checks each container that got a new image: one
+# that is not well goes back to the image it had when that is its choice (kiwi.update.go-back=true), else it stays and
+# the old image is kept for a go-back by hand. A stand-in for podman and docker keeps its tags, its registry and its
+# containers in files (the code looks at them in subshells); nothing real is run.
 cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
-F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health"
-export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated
+F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label"
+export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock
 eval "$(sed -n "/^compose() {/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
-eval "$(sed -n "/^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
 key() { printf '%s' "$1" | tr '/:@' '___'; }
 tagged() { cat "$F/tag/$(key "$1")" 2>/dev/null || true; }
-image() { local id=$1; shift; echo "$*" > "$F/health/$id"; }     # ID SAYS...: what its check says at each look (the last
-                                                                  # stays): starting, healthy, unhealthy; - none; again: a restart
+# ID SAYS...: what its check says at each look (the last one stays): starting, healthy, unhealthy; - no check; again: it
+# restarts (and what is in its network with it); dead: it does not start; lazy: starting until its check is asked
+image() { local id=$1; shift; echo "$*" > "$F/health/$id"; }
 registry() { echo "$2" > "$F/remote/$(key "$1")"; }              # REF ID: what the registry has now
 here() { echo "$2" > "$F/tag/$(key "$1")"; }                      # REF ID: what the name points at on the machine
+label() { echo true > "$F/label/$1"; }                            # NAME: it may go back by itself
+unlabel() { rm -f "$F/label/$1"; }
+tick() { echo $(( $(cat "$F/clock" 2>/dev/null || echo 100) + 1 )) > "$F/clock"; cat "$F/clock"; }
 create() {                                                         # NAME REF: a new container of what REF points at now
-    local d=$F/c/$1
+    local d=$F/c/$1 c
     mkdir -p "$d"; echo $(( $(cat "$d/life" 2>/dev/null || echo 0) + 1 )) > "$d/life"
-    echo "$2" > "$d/ref"; tagged "$2" > "$d/img"; echo 0 > "$d/looks"
+    echo "$2" > "$d/ref"; tagged "$2" > "$d/img"; echo 0 > "$d/looks"; tick > "$d/started"; rm -f "$d/asked"
+    for c in "$F"/net/*; do [[ -e $c && $(cat "$c") == "$1" ]] && create "${c##*/}" "$(cat "$F/c/${c##*/}/ref")"; done
+    [[ $(says1 "$(runs "$1")") != dead ]]
 }
+says1() { read -r w _ < "$F/health/$1"; echo "$w"; }
 runs() { cat "$F/c/$1/img"; }
 life() { cat "$F/c/$1/life"; }
-moved_ones() { local c; for c in "$F"/c/*; do c=${c##*/}; [[ $(tagged "$(cat "$F/c/$c/ref")") == "$(runs "$c")" ]] || create "$c" "$(cat "$F/c/$c/ref")"; done; }
+moved_ones() {    # (compose up, podman auto-update): each container whose name points elsewhere now is made anew
+    local c ok=0
+    for c in "$F"/c/*; do c=${c##*/}; [[ $(tagged "$(cat "$F/c/$c/ref")") == "$(runs "$c")" ]] || create "$c" "$(cat "$F/c/$c/ref")" || ok=1; done
+    return $ok
+}
 fake() {
-    local tool=$1 c d n img says=() sha=''; shift
+    local tool=$1 c d n img says=() sha='' w st net; shift
     [[ $tool == docker ]] && sha=sha256:
     echo "$tool $*" >> "$F/log"
     case "$1 ${2:-}" in
@@ -973,31 +1258,40 @@ fake() {
                     n=$(( $(cat "$d/looks") + 1 )); echo "$n" > "$d/looks"
                     read -ra says < "$F/health/$img"
                     (( n <= ${#says[@]} )) || n=${#says[@]}
-                    case ${says[n-1]} in
-                        -) echo "running|||$5-$(life "$5") t" ;;
-                        again) echo $(( $(life "$5") + 1 )) > "$d/life"; echo "running|||$5-$(life "$5") t" ;;
-                        *) echo "running|${says[n-1]}|10000000000 5000000000 3|$5-$(life "$5") t" ;;     # 10 s, every 5 s, 3 times
-                    esac ;;
-                "{{.Image}}|"*) echo "$sha$img|$(cat "$d/ref")" ;;
+                    w=${says[n-1]} st=running net=bridge
+                    [[ ! -e $F/net/$5 ]] || net="container:$(cat "$F/net/$5")-$(life "$(cat "$F/net/$5")")"
+                    case $w in
+                        again) echo $(( $(life "$5") + 1 )) > "$d/life"; tick > "$d/started"; w=-
+                               for c in "$F"/net/*; do [[ -e $c && $(cat "$c") == "$5" ]] && create "${c##*/}" "$(cat "$F/c/${c##*/}/ref")"; done ;;
+                        dead) st=exited w=- ;;
+                        lazy) if [[ -e $d/asked ]]; then w=healthy; else w=starting; fi ;;
+                    esac
+                    if [[ $w == - ]]; then w=''; fi
+                    echo "$st|$w|$([[ -z $w ]] || cat "$F/cfg/$img" 2>/dev/null || echo "10000000000 5000000000 3")|$5-$(life "$5")|$(cat "$d/started")|$net" ;;
+                "{{.Image}}|"*) echo "$sha$img|$(cat "$d/ref")|$(cat "$F/label/$5" 2>/dev/null || true)" ;;
                 "{{.Image}}") echo "$sha$img" ;;
             esac ;;
-        "inspect -f") [[ -d $F/c/$4 ]] && echo running ;;          # (docker, verify's first look)
+        "inspect -f") [[ -d $F/c/$4 && $(says1 "$(runs "$4")") != dead ]] && echo running || echo exited ;;   # (docker, verify)
         "image inspect") img=$(tagged "$5"); [[ -n $img ]] && echo "$sha$img" ;;
         "tag "*) here "$3" "${2#sha256:}" ;;
+        "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
+        "healthcheck run") touch "$F/c/$3/asked" ;;
+        "auto-update --help") echo "      --rollback   roll back to the previous image if the update fails (default true)" ;;
         "auto-update --dry-run")
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
                 if [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
             done ;;
-        "auto-update ")
+        "auto-update --rollback=false")
             echo "(pulled)"
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
-            moved_ones ;;
+            moved_ones || { echo "Error: restarting unit kn-db.service: job failed" >&2; return 125; } ;;
         "compose --file")
             case $4 in
                 pull) echo "(pulled)"; for c in "$F"/c/*; do d=$(cat "$c/ref"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done ;;
-                up) moved_ones ;;
+                up) moved_ones || return 1 ;;
             esac ;;
+        *) echo "the stand-in does not know: $tool $*" >&2; return 99 ;;
     esac
     return 0
 }
@@ -1006,27 +1300,29 @@ docker() { fake docker "$@"; }
 systemctl() {
     case $1 in
         restart) create "${2%.service}" "$(cat "$F/c/${2%.service}/ref")" ;;
-        is-active) if [[ -d $F/c/${2%.service} ]]; then echo active; else echo inactive; fi ;;
+        is-active) if [[ -d $F/c/${2%.service} && $(says1 "$(runs "${2%.service}")") != dead ]]; then echo active; else echo failed; fi ;;
     esac
 }
 sleep() { echo "$1" >> "$F/slept"; }
 slept() { if [[ -e $F/slept ]]; then awk '{s += $1} END {print s}' "$F/slept"; rm -f "$F/slept"; else echo 0; fi; }
-logger() { :; }; misrouted() { :; }; tight() { return 1; }; again_later() { :; }
-update() { UNWELL=0; if [[ $STACK_RUNTIME == podman ]]; then update_podman; else update_docker; fi; }
+logger() { :; }; misrouted() { :; }; tight() { return 1; }; again_later() { echo "(tried again later)"; }
+backup_first() { :; }; mesh_route() { :; }
+update() { UPDATE_RC=0; update_verb "$@"; exec 8>&-; }      # (the lock goes with each run, as with each process)
+notes() { if [[ -s $KS_WENT_BACK ]]; then cut -d' ' -f1-4,6- "$KS_WENT_BACK"; else echo "(no notes)"; fi; }
 image w1 starting starting healthy; image w2 starting unhealthy; image w3 starting; image w4 starting healthy
 image d1 -; image d2 - again -; image d3 -
 here web:1 w1; here db:1 d1; registry web:1 w1; registry db:1 d1
-create kn-web web:1; create kn-db db:1
+create kn-web web:1; create kn-db db:1; label kn-web; label kn-db
 echo "-- verify: one starts slowly, one has no check"
 verify; echo "waited $(slept)s"
 echo "-- verify: one without a check only"; STACK_SERVICES=kn-db verify; echo "waited $(slept)s"; STACK_SERVICES="kn-web kn-db"
-echo "-- an update to an image its container is unhealthy on"
+echo "-- an update to an image its container is unhealthy on (it may go back)"
 registry web:1 w2
-update; echo "waited $(slept)s, runs $(runs kn-web) (web:1 is $(tagged web:1)), unwell $UNWELL"
-cut -d' ' -f1-4,6- "$KS_WENT_BACK"
+update; echo "waited $(slept)s, runs $(runs kn-web) (web:1 is $(tagged web:1)), exit $UPDATE_RC"
+notes
 echo "-- status"; went_back_said | sed 's/([0-9T:Z-]*)/(WHEN)/'
 echo "-- the next update: the registry still has it"; was=$(life kn-web)
-update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), note: $(wc -l < "$KS_WENT_BACK")"
+update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), notes: $(notes | wc -l)"
 echo "-- an apply that pulls it (auto_update off)"; (
     eval "$(sed -n "/^KS_WENT_BACK=/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
     ks_say() { echo ":: $*"; }; KS_STACK_RUNTIME=$STACK_RUNTIME
@@ -1034,85 +1330,86 @@ echo "-- an apply that pulls it (auto_update off)"; (
     ks_went_back_stays db:1 )
 echo "-- a newer image comes"; slept >/dev/null
 registry web:1 w4
-update; echo "waited $(slept)s, runs $(runs kn-web), note: $([[ -e $KS_WENT_BACK ]] && echo kept || echo gone)"
+update; echo "waited $(slept)s, runs $(runs kn-web), $(notes)"
 echo "-- one without a check that restarts on its new image, one that stays up"
 registry db:1 d2
 update; echo "waited $(slept)s, runs $(runs kn-db)"
 registry db:1 d3
-update; echo "waited $(slept)s, runs $(runs kn-db), notes left: $(cat "$KS_WENT_BACK" 2>/dev/null | wc -l)"
+update; echo "waited $(slept)s, runs $(runs kn-db), $(notes)"
 echo "-- verify: unhealthy"; image w4 unhealthy; echo 0 > "$F/c/kn-web/looks"
 verify 2>&1 || echo "failed ($?)"
 echo "-- verify: never healthy"; image w4 starting; echo 0 > "$F/c/kn-web/looks"
 verify 2>&1 || echo "failed ($?), waited $(slept)s"
 echo "-- status: one look"; verify now 2>&1; echo "waited $(slept)s"
+echo "-- verify for an apply: one it did not start is named, and the apply goes on; one it started fails it"
+{ KS_VERIFY_SINCE=$(( $(cat "$F/c/kn-web/started") + 1 )) verify 2>&1 || echo "failed ($?)"; } | sed 's/after [0-9]*s/after Ns/'; slept >/dev/null
+{ KS_VERIFY_SINCE=$(cat "$F/c/kn-web/started") verify 2>&1 || echo "failed ($?)"; } | sed 's/after [0-9]*s/after Ns/'; slept >/dev/null
+image w4 healthy
+echo "-- one that may not go back by itself (data): it stays on its new image, the old one is kept"
+unlabel kn-db; image d4 - again -; registry db:1 d4
+update 2>&1; echo "exit $UPDATE_RC, runs $(runs kn-db), kept: $(tagged localhost/kiwi-stack-before:kn-db)"; notes; slept >/dev/null
+went_back_said | sed 's/([0-9T:Z-]*)/(WHEN)/'
+echo "-- the same image the next week: nothing to do"; was=$(life kn-db)
+update 2>&1; echo "restarted: $([[ $(life kn-db) != "$was" ]] && echo yes || echo no), exit $UPDATE_RC, $(notes)"
+echo "-- back by hand, then forgotten"
+update --go-back kn-db 2>&1; echo "exit $UPDATE_RC, runs $(runs kn-db), kept tag: $(tagged localhost/kiwi-stack-before:kn-db)"; notes
+( update --forget kn-db ); notes
+( update --forget kn-db ) 2>&1 || echo "exit $?"
+update --go-back kn-web 2>&1; echo "exit $UPDATE_RC"
+echo "-- a check that never says healthy in its time does not go back by itself (and kn-db, forgotten, is tried again)"
+image w5 starting; registry web:1 w5
+update 2>&1; echo "exit $UPDATE_RC, runs $(runs kn-web)"; notes; slept >/dev/null
+echo "-- unhealthy before the update already (a check that fails in every image): it takes each new image"
+image w6 unhealthy; image w7 unhealthy; here web:1 w6; create kn-web web:1; rm -f "$KS_WENT_BACK"
+registry web:1 w7
+update 2>&1; echo "exit $UPDATE_RC, runs $(runs kn-web), $(notes)"; slept >/dev/null
+echo "-- a new image that does not start: the update goes on to its end, judges it, and it goes back"
+image w8 healthy; here web:1 w8; registry web:1 w8; create kn-web web:1; label kn-db; image d9 dead; registry db:1 d9
+update 2>&1; echo "exit $UPDATE_RC, runs $(runs kn-db)"; notes; slept >/dev/null
+echo "-- the same with a note there already (podman: image by image)"
+registry db:1 d1; update >/dev/null 2>&1; image d10 dead; registry db:1 d10
+rm -f "$KS_WENT_BACK"; echo "kn-web web:1 w2 w8 2026-12-01T00:00:00Z back unhealthy" > "$KS_WENT_BACK"
+update > "$F/out" 2>&1; grep -E '^(went back|update: kn-)' "$F/out"; echo "exit $UPDATE_RC, runs $(runs kn-db)"; slept >/dev/null
+echo "-- a registry away while a container has gone back"
+rm -f "$KS_WENT_BACK"; echo "kn-web web:1 w2 w8 2026-12-01T00:00:00Z back unhealthy" > "$KS_WENT_BACK"
+registry db:1 d3; date > "$KS_POSTPONED"
+( KS_UPDATE_WAITS="0 0"
+  podman() { if [[ "$1 ${2:-}" == "auto-update --dry-run" ]]; then echo "Error: pinging container registry docker.io: dial tcp: i/o timeout" >&2; return 125; fi; fake podman "$@"; }
+  docker() { if [[ "$1 ${2:-} ${4:-}" == "compose --file pull" ]]; then echo "Error: dial tcp: i/o timeout" >&2; return 1; fi; fake docker "$@"; }
+  update > "$F/out" 2>&1; grep -v '^Error' "$F/out"; echo "exit $UPDATE_RC, runs $(runs kn-db), postponed: $([[ -e $KS_POSTPONED ]] && echo yes || echo no), $(notes)" )
+rm -f "$KS_POSTPONED"; slept >/dev/null
+echo "-- two containers of one image name; one went back from the image the registry still has"
+STACK_SERVICES="kn-a kn-b"; image p1 healthy; image p2 healthy; here pg:16 p1; registry pg:16 p1; rm -rf "$F/c"/*
+create kn-a pg:16; create kn-b pg:16
+echo "kn-a pg:16 p2 p1 2026-12-01T00:00:00Z back unhealthy" > "$KS_WENT_BACK"
+registry pg:16 p2
+update 2>&1; echo "kn-a runs $(runs kn-a), kn-b runs $(runs kn-b), pg:16 is $(tagged pg:16), exit $UPDATE_RC"
+echo "-- the registry has the image it went back to again: the note goes"
+registry pg:16 p1; update 2>&1; echo "$(notes)"
+echo "-- one in another's network restarts with it: that one is judged, not this restart"
+STACK_SERVICES="kn-vpn kn-dl"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"
+image v1 healthy; image v2 starting again healthy; image l1 -; image l2 -
+here vpn:1 v1; here dl:1 l1; registry vpn:1 v1; registry dl:1 l1; create kn-vpn vpn:1; create kn-dl dl:1; echo kn-vpn > "$F/net/kn-dl"
+label kn-vpn; label kn-dl; registry vpn:1 v2; registry dl:1 l2
+update 2>&1; echo "kn-vpn runs $(runs kn-vpn), kn-dl runs $(runs kn-dl), exit $UPDATE_RC"; slept >/dev/null; rm -f "$F/net/kn-dl"
+echo "-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for"
+STACK_SERVICES=kn-tang; rm -rf "$F/c"/*; image t1 lazy; echo "0 300000000000 3" > "$F/cfg/t1"; here tang:1 t1; create kn-tang tang:1
+KS_HEALTH_WAIT=60 verify 2>&1; echo "waited $(slept)s"
+echo "-- an apply holds the lock: the update waits for it, and is tried again later"
+exec 9>"$KS_APPLY_LOCK"; flock 9
+( KS_APPLY_LOCK_WAIT=0; update ) 2>&1 || echo "exit $?"
+exec 9>&-
 [[ $STACK_RUNTIME == podman ]] || exit 0
 echo "-- a full disk, one image at a time: each is checked before its old copy goes"
-image w4 healthy; image w5 starting unhealthy; registry web:1 w5; tight() { return 0; }; : > "$F/log"
+STACK_SERVICES="kn-web"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w9 healthy; image w10 starting unhealthy
+here web:1 w9; registry web:1 w10; create kn-web web:1; label kn-web; tight() { return 0; }; : > "$F/log"
 update; echo "waited $(slept)s, runs $(runs kn-web)"
 grep -E "^podman (tag|image prune)" "$F/log"
 EOF
-expect_health() {
-    local rt=$1 dp=''
-    [[ $rt == podman ]] || dp=$'(pulled)\n'
-    cat <<EOF
--- verify: one starts slowly, one has no check
-all kn-web, kn-db running
-waited 10s
--- verify: one without a check only
-all kn-db running
-waited 0s
--- an update to an image its container is unhealthy on
-(pulled)
-update: new images for kn-web: waiting until they are well
-went back: kn-web w2 unhealthy, w1 restored
-waited 15s, runs w1 (web:1 is w1), unwell 0
-kn-web web:1 w2 w1 unhealthy
--- status
-went back: kn-web w2 unhealthy, w1 restored (WHEN)
--- the next update: the registry still has it
-${dp}update: kn-web stays on w1: the registry still has w2, which went back (WHEN)
-restarted: no, runs w1, note: 1
--- an apply that pulls it (auto_update off)
-::   web:1 stays at w1: w2 went back when kn-web was updated (kiwi-stack status)
-web:1 is w1
--- a newer image comes
-${dp}update: kn-web: a newer image than w2 came; it is tried
-update: new images for kn-web: waiting until they are well
-waited 5s, runs w4, note: gone
--- one without a check that restarts on its new image, one that stays up
-(pulled)
-update: new images for kn-db: waiting until they are well
-went back: kn-db d2 restarting, d1 restored
-waited 5s, runs d1
-${dp}update: kn-db: a newer image than d2 came; it is tried
-update: new images for kn-db: waiting until they are well
-waited 30s, runs d3, notes left: 0
--- verify: unhealthy
-unhealthy: kn-web (its check: curl: (7) Failed to connect to localhost port 8080) — kiwi-stack logs kn-web
-failed (1)
--- verify: never healthy
-not healthy after 35s: kn-web (its check never said healthy) — kiwi-stack logs kn-web
-failed (1), waited 35s
--- status: one look
-still starting: kn-web (its health check has not said healthy yet)
-all kn-web, kn-db running
-waited 0s
-EOF
-    [[ $rt == podman ]] || return 0
-    cat <<EOF
--- a full disk, one image at a time: each is checked before its old copy goes
-update: web:1 (for kn-web.service), one at a time: the disk is nearly full
-update: new images for kn-web: waiting until they are well
-went back: kn-web w5 unhealthy, w4 restored
-waited 5s, runs w4
-podman image prune -f
-podman tag w4 web:1
-podman image prune -f
-EOF
-}
 for rt in podman docker; do
     out=$(bash "$tmp/health.sh" "$tmp/fake-$rt" "$rt" 2>&1) || { echo "health ($rt) ended early:"; echo "$out"; exit 1; }
     out=$(sed 's/went back ([0-9T:Z-]*)/went back (WHEN)/' <<<"$out")
-    [[ $out == "$(expect_health "$rt")" ]] || { echo "health ($rt):"; diff <(expect_health "$rt") <(echo "$out") || true; exit 1; }
+    want=$("expect_$rt")
+    [[ $out == "$want" ]] || { echo "health ($rt):"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 done
 echo "kiwi-stack checks: ok"
