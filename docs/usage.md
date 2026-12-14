@@ -85,8 +85,10 @@ container:
 
 - **A container that may go back by itself.** Its module marks it with the
   label `kiwi.update.go-back=true`, as a part without data of its own can be.
-  When it is unhealthy, not running or restarting on its new image, it goes
-  back:
+  Going back changes where the image name points, so every container on the
+  machine that uses the same image name, running or not, must have the label
+  too. When it is unhealthy, not running or restarting on its new image, it
+  goes back:
   1. The image name the stack uses (for example
      `docker.io/library/nginx:1-alpine`) points at the image the container had
      before the update again. This is a tag on the machine. A restart, a reboot

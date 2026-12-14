@@ -540,19 +540,29 @@ keep_back() {   # [complete]: after a pull of every image, each image name a not
     for r in "${refs[@]}"; do held_back "$r" "${1:-}" || true; done
     return 0
 }
-may_go_back() {   # NAME: its own choice (kiwi.update.go-back=true), and the choice of every container of its image name
-    local s
+# NAME: its own choice (kiwi.update.go-back=true), and the choice of every container on the machine that uses its image
+# name, running or not: going back re-tags the name, and each of them starts the old image from then on
+may_go_back() {
+    local s ref gb field='{{.Config.Image}}' all=()
     [[ ${WAS_GOBACK[$1]:-} == true ]] || return 1
+    [[ $STACK_RUNTIME == podman ]] && field='{{.ImageName}}'
     for s in "${!WAS_REF[@]}"; do
         if [[ ${WAS_REF[$s]} == "${WAS_REF[$1]}" && ${WAS_GOBACK[$s]:-} != true ]]; then return 1; fi
+    done
+    mapfile -t all < <(ctr ps -a --format '{{.Names}}' 2>/dev/null || true)
+    for s in "${all[@]}"; do
+        [[ -n $s ]] || continue
+        ref='' gb=''
+        IFS='|' read -r ref gb <<<"$(ctr container inspect -f "$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
+        if [[ $ref == "${WAS_REF[$1]}" && $gb != true ]]; then return 1; fi
     done
     return 0
 }
 # Back to the image NAME had (WAS_GOOD): its image name points at it again, and on podman the containers of that image
 # that run the new one restart (docker: compose up, once for all of them)
-go_back() {   # NAME WHY
-    local name=$1 why=$2 ref=${WAS_REF[$1]:-} good=${WAS_GOOD[$1]:-} new s
-    new=$(image_id "$ref" || true)
+go_back() {   # NAME WHY [NEW]   (NEW: the image it was not well on; else the one its image name points at)
+    local name=$1 why=$2 ref=${WAS_REF[$1]:-} good=${WAS_GOOD[$1]:-} new=${3:-} s
+    [[ -n $new ]] || new=$(image_id "$ref" || true)
     if [[ -z $ref || -z $good || $ref == *@* ]] || ! ctr tag "$good" "$ref" >/dev/null 2>&1; then
         echo "update: $name is $why on its new image, and the one it had cannot be put back — kiwi-stack logs $name" >&2
         return 1
@@ -563,15 +573,15 @@ go_back() {   # NAME WHY
     logger -t kiwi-stack "went back: $name ${new:0:12} $why, ${good:0:12} restored" 2>/dev/null || true
     [[ $STACK_RUNTIME == podman ]] || return 0
     for s in "${!WAS_REF[@]}"; do
-        if [[ $s == "$name" || ( ${WAS_REF[$s]} == "$ref" && $(runs_image "$s") == "$new" ) ]]; then
+        if [[ ( $s == "$name" || ${WAS_REF[$s]} == "$ref" ) && $(runs_image "$s") != "$good" ]]; then
             systemctl restart "$s.service" </dev/null || true
         fi
     done
     return 0
 }
-keep_new() {   # NAME WHY: not well on its new image, and it stays on it; the image it had is kept for a go-back by hand
-    local name=$1 why=$2 ref=${WAS_REF[$1]:-} good=${WAS_GOOD[$1]:-} new said
-    new=$(runs_image "$name"); [[ -n $new ]] || new=$(image_id "$ref" || true)
+keep_new() {   # NAME WHY [NEW]: not well on its new image, and it stays on it; the one it had is kept for a go-back by hand
+    local name=$1 why=$2 ref=${WAS_REF[$1]:-} good=${WAS_GOOD[$1]:-} new=${3:-} said
+    [[ -n $new ]] || new=$(runs_image "$name"); [[ -n $new ]] || new=$(image_id "$ref" || true)
     said="update: $name is $why on its new image ${new:0:12}"
     if [[ -n $good && $good != "$new" ]] && ctr tag "$good" "$KEEP_TAG:$name" >/dev/null 2>&1; then
         note_write "$name" "$ref" "$new" "$good" kept "$why"
@@ -584,13 +594,17 @@ keep_new() {   # NAME WHY: not well on its new image, and it stays on it; the im
 }
 check_updated() {   # NAME...: the containers an update moved to a new image are well, or go back (their choice), or stay
     local name why started detail line lines=() back=() new=()
-    local -A sick=()
+    local -A sick=() now=()
     for name in "$@"; do      # (one not remembered before the update, its image unknown: not judged, as before)
         if [[ -n ${WAS_IMAGE[$name]:-} ]]; then new+=("$name"); fi
     done
     (( ${#new[@]} )) || return 0
     echo "update: new images for ${new[*]}: waiting until they are well"
     mapfile -t lines < <(wait_well update "${new[@]}")
+    for line in "${lines[@]}"; do      # (the image each runs, before one going back re-tags a name others share)
+        read -r name _ <<<"$line" || continue
+        now[$name]=$(runs_image "$name"); [[ -n ${now[$name]} ]] || now[$name]=$(image_id "${WAS_REF[$name]}" || true)
+    done
     for line in "${lines[@]}"; do
         read -r name why started detail <<<"$line" || continue
         sick[$name]=1
@@ -609,9 +623,9 @@ check_updated() {   # NAME...: the containers an update moved to a new image are
         esac
         # one whose check never said healthy in its time (a database that still migrates) never goes back by itself
         if [[ $why != still* ]] && may_go_back "$name"; then
-            if go_back "$name" "$why" </dev/null; then back+=("$name"); else UPDATE_RC=1; fi
+            if go_back "$name" "$why" "${now[$name]:-}" </dev/null; then back+=("$name"); else UPDATE_RC=1; fi
         else
-            keep_new "$name" "$why"
+            keep_new "$name" "$why" "${now[$name]:-}"
             UPDATE_RC=1
         fi
     done

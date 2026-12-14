@@ -1060,6 +1060,30 @@ kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
 -- the registry has the image it went back to again: the note goes
 update: kn-a: the registry has the image it went back to again: its note goes
 (no notes)
+-- two containers of one image name, one without the label: neither goes back (going back re-tags the name)
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+update: kn-a is unhealthy on its new image p3; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-a)
+update: kn-b is unhealthy on its new image p3; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-b)
+kn-a runs p3, kn-b runs p3, exit 1
+kn-a pg:16 p3 p1 kept unhealthy
+kn-b pg:16 p3 p1 kept unhealthy
+-- both with it, and a stopped container of that name elsewhere on the machine without it: neither
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+update: kn-a is unhealthy on its new image p4; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-a)
+update: kn-b is unhealthy on its new image p4; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-b)
+kn-a runs p4, kn-b runs p4, exit 1
+kn-a pg:16 p4 p1 kept unhealthy
+kn-b pg:16 p4 p1 kept unhealthy
+-- every container of that name with it: both go back, each from the image it was not well on
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+went back: kn-a p5 unhealthy, p1 restored
+went back: kn-b p5 unhealthy, p1 restored
+kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
+kn-a pg:16 p5 p1 back unhealthy
+kn-b pg:16 p5 p1 back unhealthy
 -- one in another's network restarts with it: that one is judged, not this restart
 (pulled)
 update: new images for kn-dl kn-vpn: waiting until they are well
@@ -1191,6 +1215,30 @@ kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
 (pulled)
 update: kn-a: the registry no longer has p2, which it went back from: its note goes
 (no notes)
+-- two containers of one image name, one without the label: neither goes back (going back re-tags the name)
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+update: kn-a is unhealthy on its new image p3; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-a)
+update: kn-b is unhealthy on its new image p3; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-b)
+kn-a runs p3, kn-b runs p3, exit 1
+kn-a pg:16 p3 p1 kept unhealthy
+kn-b pg:16 p3 p1 kept unhealthy
+-- both with it, and a stopped container of that name elsewhere on the machine without it: neither
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+update: kn-a is unhealthy on its new image p4; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-a)
+update: kn-b is unhealthy on its new image p4; old image p1 kept for a manual go-back (kiwi-stack update --go-back kn-b)
+kn-a runs p4, kn-b runs p4, exit 1
+kn-a pg:16 p4 p1 kept unhealthy
+kn-b pg:16 p4 p1 kept unhealthy
+-- every container of that name with it: both go back, each from the image it was not well on
+(pulled)
+update: new images for kn-a kn-b: waiting until they are well
+went back: kn-a p5 unhealthy, p1 restored
+went back: kn-b p5 unhealthy, p1 restored
+kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
+kn-a pg:16 p5 p1 back unhealthy
+kn-b pg:16 p5 p1 back unhealthy
 -- one in another's network restarts with it: that one is judged, not this restart
 (pulled)
 update: new images for kn-dl kn-vpn: waiting until they are well
@@ -1249,7 +1297,11 @@ fake() {
     [[ $tool == docker ]] && sha=sha256:
     echo "$tool $*" >> "$F/log"
     case "$1 ${2:-}" in
+        "ps -a") for c in "$F"/c/*; do echo "${c##*/}"; done; cut -d' ' -f1 "$F/others" 2>/dev/null || true ;;
         "container inspect")
+            if [[ $4 == "{{."*"Image"*"}}|{{index .Config.Labels"* && ! -d $F/c/$5 ]]; then     # one elsewhere on the machine
+                read -r c d n < <(awk -v n="$5" '$1 == n' "$F/others" 2>/dev/null) || return 125; echo "$d|${n:-}"; return 0
+            fi
             d=$F/c/$5; [[ -d $d ]] || return 125
             img=$(runs "$5")
             case $4 in
@@ -1269,6 +1321,7 @@ fake() {
                     if [[ $w == - ]]; then w=''; fi
                     echo "$st|$w|$([[ -z $w ]] || cat "$F/cfg/$img" 2>/dev/null || echo "10000000000 5000000000 3")|$5-$(life "$5")|$(cat "$d/started")|$net" ;;
                 "{{.Image}}|"*) echo "$sha$img|$(cat "$d/ref")|$(cat "$F/label/$5" 2>/dev/null || true)" ;;
+                "{{."*"Image"*"}}|"*) echo "$(cat "$d/ref")|$(cat "$F/label/$5" 2>/dev/null || true)" ;;
                 "{{.Image}}") echo "$sha$img" ;;
             esac ;;
         "inspect -f") [[ -d $F/c/$4 && $(says1 "$(runs "$4")") != dead ]] && echo running || echo exited ;;   # (docker, verify)
@@ -1386,6 +1439,16 @@ registry pg:16 p2
 update 2>&1; echo "kn-a runs $(runs kn-a), kn-b runs $(runs kn-b), pg:16 is $(tagged pg:16), exit $UPDATE_RC"
 echo "-- the registry has the image it went back to again: the note goes"
 registry pg:16 p1; update 2>&1; echo "$(notes)"
+echo "-- two containers of one image name, one without the label: neither goes back (going back re-tags the name)"
+image p3 starting unhealthy; image p4 starting unhealthy; image p5 starting unhealthy; label kn-a; unlabel kn-b; registry pg:16 p3
+update 2>&1; echo "kn-a runs $(runs kn-a), kn-b runs $(runs kn-b), exit $UPDATE_RC"; notes; slept >/dev/null
+echo "-- both with it, and a stopped container of that name elsewhere on the machine without it: neither"
+here pg:16 p1; create kn-a pg:16; create kn-b pg:16; rm -f "$KS_WENT_BACK"     # (both well on p1 again)
+label kn-b; echo "kn-c pg:16" > "$F/others"; registry pg:16 p4
+update 2>&1; echo "kn-a runs $(runs kn-a), kn-b runs $(runs kn-b), exit $UPDATE_RC"; notes; slept >/dev/null
+echo "-- every container of that name with it: both go back, each from the image it was not well on"
+here pg:16 p1; create kn-a pg:16; create kn-b pg:16; rm -f "$KS_WENT_BACK" "$F/others"; registry pg:16 p5
+update 2>&1; echo "kn-a runs $(runs kn-a), kn-b runs $(runs kn-b), pg:16 is $(tagged pg:16), exit $UPDATE_RC"; notes; slept >/dev/null
 echo "-- one in another's network restarts with it: that one is judged, not this restart"
 STACK_SERVICES="kn-vpn kn-dl"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"
 image v1 healthy; image v2 starting again healthy; image l1 -; image l2 -

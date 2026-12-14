@@ -15,7 +15,7 @@
   without a restart, `KS_UPDATE_SETTLE`; a restart that comes from the container whose network it shares does not
   count). One that is not well:
   - goes back when that is its own choice (the label `kiwi.update.go-back=true`, for parts without data of their own,
-    and only when every container of that image name has it): the image name the stack uses points at the image it had
+    and only when every container on the machine that uses that image name, running or not, has it): the image name the stack uses points at the image it had
     again (a tag on the machine, so a restart, a reboot and the next apply start that one), it restarts, and the update
     says `went back: NAME NEW unhealthy, OLD restored`. Later updates keep it there while the registry still has that
     image (matched by image name, so containers sharing it stay together), try a newer one when it comes, and drop the
