@@ -793,4 +793,142 @@ ks_or_missing "a step failed" 2>/dev/null           # with a missing image: note
 KS_PULL_MISSING=()
 if (ks_or_missing "a step failed" 2>/dev/null); then echo "ks_or_missing must end the apply without a missing image"; exit 1; fi
 '
+# `kiwi-stack names`: a server's view of the network's zone (kiwi-server's zone.py has its format). The expected views
+# are what kiwi-server's tests/test_zone.py view() gives for this zone (its test_kiwi_stack_works_out_the_same_view runs
+# this awk against view() on the zones kiwi-server makes)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+eval "$(sed -n "/^NAMES_ZONE=/p; /^names_view() {/,/^}/p; /^names() {/,/^}/p" kiwi-stack)"
+d=$KS_TMP/names; mkdir -p "$d/stack/km-pihole/names"; z=$d/zone.tsv
+tr "|" "\t" > "$z" <<EOF
+kiwi-zone|1|kiwi|gate|gate-b
+A|chat.quince.kiwi|192.168.1.40|home|mesh-only,moving|10.8.0.40|10.9.0.40
+A|far.kiwi|192.168.7.9|home|-|10.8.0.70|10.9.0.70
+A|gate-b.kiwi|-|-|-|10.9.0.1|10.9.0.1
+A|gate.kiwi|-|-|-|10.8.0.1|10.8.0.1
+A|jabber.quince.kiwi|192.168.1.40|home|mesh-only|10.8.0.40|10.9.0.40
+A|lychee.kiwi|-|-|-|10.8.0.61|10.8.0.61
+A|m1.kiwi|192.168.1.6|home|-|10.8.0.6|10.9.0.6
+A|nas.kiwi|-|-|extra|192.168.1.50|192.168.1.50
+A|papaya.kiwi|192.168.2.30|office|-|10.8.0.30|10.9.0.30
+A|pihole.m1.kiwi|192.168.1.6|home|-|10.8.0.6|10.9.0.6
+A|quince.kiwi|192.168.1.40|home|-|10.8.0.40|10.9.0.40
+A|v6.kiwi|-|-|extra|fd00::5|fd00::5
+A|vault.papaya.kiwi|192.168.2.30|office|moving|10.8.0.30|10.9.0.30
+TXT|10-10-0-0-16._kiwi-share.kiwi|-|-|-|"cloud.sh3"|-
+TXT|_kiwi-master.kiwi|-|-|-|"gate.kiwi"|"gate-b.kiwi"
+EOF
+# master gate: its own column
+[[ $(names_view "$z" gate "" "") == "$(cat <<EOF
+10.8.0.1 gate.kiwi
+10.8.0.30 papaya.kiwi
+10.8.0.30 vault.papaya.kiwi
+10.8.0.40 chat.quince.kiwi
+10.8.0.40 jabber.quince.kiwi
+10.8.0.40 quince.kiwi
+10.8.0.6 m1.kiwi
+10.8.0.6 pihole.m1.kiwi
+10.8.0.61 lychee.kiwi
+10.8.0.70 far.kiwi
+10.9.0.1 gate-b.kiwi
+192.168.1.50 nas.kiwi
+fd00::5 v6.kiwi
+EOF
+)" ]] || { echo "the view of master gate is wrong"; exit 1; }
+# the standby of gate-b: gate-b'"'"'s column (its bundle names the master it stands by for)
+[[ $(names_view "$z" gate-b "" "") == "$(cat <<EOF
+10.8.0.1 gate.kiwi
+10.8.0.61 lychee.kiwi
+10.9.0.1 gate-b.kiwi
+10.9.0.30 papaya.kiwi
+10.9.0.30 vault.papaya.kiwi
+10.9.0.40 chat.quince.kiwi
+10.9.0.40 jabber.quince.kiwi
+10.9.0.40 quince.kiwi
+10.9.0.6 m1.kiwi
+10.9.0.6 pihole.m1.kiwi
+10.9.0.70 far.kiwi
+192.168.1.50 nas.kiwi
+fd00::5 v6.kiwi
+EOF
+)" ]] || { echo "the view of the standby of gate-b is wrong"; exit 1; }
+# the gateway at home on 192.168.1.0/24: LAN addresses of its site inside its LAN, not for a name on the mesh only, not
+# for one at home outside its LAN (far), not for another site (papaya); else the first master'"'"'s
+home=$(cat <<EOF
+10.8.0.1 gate.kiwi
+10.8.0.30 papaya.kiwi
+10.8.0.30 vault.papaya.kiwi
+10.8.0.40 chat.quince.kiwi
+10.8.0.40 jabber.quince.kiwi
+10.8.0.61 lychee.kiwi
+10.8.0.70 far.kiwi
+10.9.0.1 gate-b.kiwi
+192.168.1.40 quince.kiwi
+192.168.1.50 nas.kiwi
+192.168.1.6 m1.kiwi
+192.168.1.6 pihole.m1.kiwi
+fd00::5 v6.kiwi
+EOF
+)
+[[ $(names_view "$z" "" home 192.168.1.6/24) == "$home" ]] || { echo "the view of the gateway at home is wrong"; exit 1; }
+# the gateway at the office: its site'"'"'s machines at their LAN address (a moving name too)
+[[ $(names_view "$z" "" office 192.168.2.1/24) == "$(cat <<EOF
+10.8.0.1 gate.kiwi
+10.8.0.40 chat.quince.kiwi
+10.8.0.40 jabber.quince.kiwi
+10.8.0.40 quince.kiwi
+10.8.0.6 m1.kiwi
+10.8.0.6 pihole.m1.kiwi
+10.8.0.61 lychee.kiwi
+10.8.0.70 far.kiwi
+10.9.0.1 gate-b.kiwi
+192.168.1.50 nas.kiwi
+192.168.2.30 papaya.kiwi
+192.168.2.30 vault.papaya.kiwi
+fd00::5 v6.kiwi
+EOF
+)" ]] || { echo "the view of the gateway at the office is wrong"; exit 1; }
+# a zone of another format, or no zone: no view
+sed "1s/^kiwi-zone\t1/kiwi-zone\t2/" "$z" > "$d/other.tsv"; : > "$d/empty.tsv"
+if names_view "$d/other.tsv" gate "" "" >/dev/null; then echo "a zone of another format must fail"; exit 1; fi
+if names_view "$d/empty.tsv" gate "" "" >/dev/null; then echo "an empty zone must fail"; exit 1; fi
+# the verb: into the names folder dnsmasq reads, only when the bundle says how this machine answers
+STACK_DIR=$d/stack STACK_PREFIX=km; out=$d/stack/km-pihole/names/zone.hosts
+STACK_NAMES_VIEW= names "$z"; [[ ! -e $out ]]                                  # nothing sets it yet: nothing
+STACK_NAMES_VIEW="gateway home 192.168.1.6/24" names "$z" >/dev/null
+[[ $(head -n 1 "$out") == "# kiwi-stack names: "* && $(tail -n +2 "$out") == "$home" && $(stat -c %a "$out") == 644 ]]
+[[ $(ls -A "$d/stack/km-pihole/names") == zone.hosts ]]                         # (no file of its own left beside it)
+inode=$(stat -c %i "$out")
+[[ -z $(STACK_NAMES_VIEW="gateway home 192.168.1.6/24" names "$z") && $(stat -c %i "$out") == "$inode" ]]   # the same: left alone
+STACK_NAMES_VIEW="master gate" NAMES_ZONE=$z names >/dev/null                   # (the agent'"'"'s copy, by default)
+[[ $(tail -n +2 "$out") == "$(names_view "$z" gate "" "")" ]]
+# not one it knows, another format, no zone, no names folder: it fails, and the view there stays
+for bad in "gateway home" "gateway home 192.168.1.6" "gateway h\$x 192.168.1.6/24" "master" "master ../x" "standby gate" 1; do
+    if STACK_NAMES_VIEW=$bad names "$z" 2>/dev/null; then echo "STACK_NAMES_VIEW=$bad must fail"; exit 1; fi
+done
+if STACK_NAMES_VIEW="master gate" names "$d/other.tsv" 2>/dev/null; then echo "a zone of another format must fail"; exit 1; fi
+if STACK_NAMES_VIEW="master gate" names "$d/none.tsv" 2>/dev/null; then echo "no zone must fail"; exit 1; fi
+if STACK_NAMES_VIEW="master gate" STACK_PREFIX=kn names "$z" 2>/dev/null; then echo "no names folder must fail"; exit 1; fi
+[[ $(tail -n +2 "$out") == "$(names_view "$z" gate "" "")" && $(ls -A "$d/stack/km-pihole/names") == zone.hosts ]]
+# switched off again: the view goes (dnsmasq never has both an address from the zone and another)
+[[ $(STACK_NAMES_VIEW= names "$z") == *"no longer answers from the zone" && ! -e $out ]]
+'
+# `kiwi-stack names` is a verb, and runs without lib.sh: it calls no function only lib.sh has
+grep -q '^if \[\[ ${1:-} == names \]\]; then$' kiwi-stack || { echo "names is not a verb"; exit 1; }
+block=$(sed -n '/^names_view() {/,/^}/p; /^names() {/,/^}/p' kiwi-stack)
+for f in $(grep -o 'ks_[a-z_]*' <<<"$block" | sort -u); do
+    grep -q "^$f()" kiwi-stack || { echo "the names verb calls $f, which only lib.sh has"; exit 1; }
+done
+# its setting reaches the command's stack.env, as it was; one that is more than words is left out
+bash -c '
+set -euo pipefail
+. ./lib.sh
+[[ -z $(ks_stack_names_view) ]]
+eval "STACK_NAMES_VIEW=\"$(KS_STACK_NAMES_VIEW="gateway home 192.168.1.6/24" ks_stack_names_view)\""
+[[ $STACK_NAMES_VIEW == "gateway home 192.168.1.6/24" ]]
+for bad in "master \$(reboot)" "master \`x\`" "master a\"b" "master a;b"; do
+    [[ -z $(KS_STACK_NAMES_VIEW=$bad ks_stack_names_view 2>/dev/null) ]] || { echo "KS_STACK_NAMES_VIEW=$bad must be left out"; exit 1; }
+done
+'
+grep -qxF '        echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""' lib.sh || { echo "stack.env does not say STACK_NAMES_VIEW"; exit 1; }
 echo "kiwi-stack checks: ok"

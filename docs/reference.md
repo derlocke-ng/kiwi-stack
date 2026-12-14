@@ -24,6 +24,7 @@ start with `KS_`.
 | `KS_STACK_URLS` | The addresses to print after the start. |
 | `KS_STACK_CHECKS` | Questions asked before the stack is written (`container|command`, podman only): the command runs with `sh -c` (written as `exec PROGRAM ARGS`, the program itself: for an image without a shell) in a throwaway container made like the named one will be (its image, its mounts, its names), without a network, with the new files mounted from a copy. A command that fails stops the apply while every file and container is still as before. Not asked when the image is not on the machine yet or nothing of that container changes. `KS_NO_PREFLIGHT=1` leaves the questions out. |
 | `KS_STACK_AUTO_UPDATE` | Whether images are updated from the registry. |
+| `KS_STACK_NAMES_VIEW` | How the machine answers the network's names from kiwi-server's zone (`kiwi-stack names`): `master NAME` (the addresses in master NAME's range; a standby names its master) or `gateway SITE LAN` (the LAN address of a machine at SITE inside LAN, else the first master's). Empty: not from the zone. Nothing sets it yet. |
 | `KS_SEED_ID`, `KS_SEED_FROM` | The short name of the seed, and of the seed it replaced when there is one. |
 
 The files are at the paths named in `KS_STACK_FILES`, relative to the bundle.
@@ -35,7 +36,7 @@ Host units are in `host-units/`, the unit files of the containers in
 | Path | What it is |
 |---|---|
 | `/usr/local/bin/kiwi-stack`, `/usr/local/lib/kiwi-stack/lib.sh` | The command and its library. |
-| `/etc/kiwi-server/stack.env` | What the command needs to know about the stack: `STACK_DIR`, `STACK_USER`, `STACK_RUNTIME`, `STACK_SERVICES`, `STACK_PREFIX`, `STACK_VPN_CONTAINER`, `STACK_VPN_DEPENDENTS`, `STACK_MESH_SUBNET`, `STACK_MESH_VIA`, `STACK_UNITS`, `STACK_MODULES`, `STACK_SEED_ID`, `STACK_AUTO_UPDATE`. |
+| `/etc/kiwi-server/stack.env` | What the command needs to know about the stack: `STACK_DIR`, `STACK_USER`, `STACK_RUNTIME`, `STACK_SERVICES`, `STACK_PREFIX`, `STACK_VPN_CONTAINER`, `STACK_VPN_DEPENDENTS`, `STACK_MESH_SUBNET`, `STACK_MESH_VIA`, `STACK_UNITS`, `STACK_MODULES`, `STACK_SEED_ID`, `STACK_AUTO_UPDATE`, `STACK_NAMES_VIEW`. |
 | `/etc/containers/systemd/` | The unit files of the containers on podman. Each begins with the line `# kiwi-server stack` and has the mode `0600`. |
 | `/etc/sysctl.d/90-kiwi-stack.conf` | The kernel settings. It begins with the same line. |
 | `/etc/hosts` | The network's names, in a block between two marker lines that every apply replaces. The host resolves the other machines without asking a DNS server. |
