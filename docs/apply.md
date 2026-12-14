@@ -30,15 +30,21 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 5. **Itself.** It installs the `kiwi-stack` command and its library, and
    writes `/etc/kiwi-server/stack.env`, which the command reads later.
 6. **The firewall.** It opens the stack's ports in firewalld or ufw.
-7. **The start.** It fetches every image, with retries. On a first apply it
+7. **The start.** It fetches every image, with retries. An image that an
+   update [went back](usage.md#when-a-new-image-does-not-work) from is not
+   taken: the image name points at the old image again. On a first apply it
    starts the whole stack. On a machine whose stack already runs, it starts
    what is new and restarts only the containers whose files changed. Then it
    starts the host units and the timers the bundle asks for: a daily restart
    of the VPN client and a weekly update.
 8. **The check.** It runs `kiwi-stack verify`. Every container must be
-   running. If one is not, the apply fails and names it. A container that
-   runs but fails its own health check is named as unhealthy; the apply does
-   not fail for that.
+   running, and the containers this apply made, started or restarted must be
+   healthy where they have a health check of their own. verify waits for
+   containers whose check has not passed yet, as
+   [Using kiwi-stack](usage.md#how-verify-waits) describes. A container the
+   apply did not touch, or that was not well already when the apply began, is
+   named, and the apply goes on. If the check fails, the apply still runs the
+   steps after it and fails at its end, naming the containers.
 
 ## Applying again
 

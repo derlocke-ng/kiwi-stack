@@ -5,13 +5,15 @@ Every command runs on the machine, as root.
 | Command | What it does |
 |---|---|
 | `kiwi-stack apply DIR` | Installs the bundle in `DIR` and starts the stack. [What apply does](apply.md) lists the steps. |
-| `kiwi-stack status` | Shows the containers and the host units, and names every container that is not running. |
-| `kiwi-stack verify` | Checks that every container of the stack is running. It exits with 1 and their names when one is not. A container that runs but fails its own health check is named too ("unhealthy"); that alone is not a failure. |
+| `kiwi-stack status` | Shows the containers and the host units, and names every container that is not running or not healthy. It looks once and does not wait: a container whose health check has not passed yet is named as still starting. It also names every container an update [went back](#when-a-new-image-does-not-work) for, or left on a new image it is not well on. |
+| `kiwi-stack verify` | Checks that every container of the stack is running, and healthy where it has a health check of its own. [How verify waits](#how-verify-waits) says how long it waits. It exits with 1 and names each container that is not running or not healthy; for an unhealthy one it also shows the last line its health check wrote. |
 | `kiwi-stack start` | Starts the whole stack, then the host units. |
 | `kiwi-stack stop` | Stops the host units and the stack. |
 | `kiwi-stack restart` | Stops and starts the stack. |
 | `kiwi-stack logs [service]` | Follows the log of one container, or of all of them. |
-| `kiwi-stack update` | Fetches newer images and restarts the containers that got one. |
+| `kiwi-stack update` | Fetches newer images and restarts the containers that got one. It then checks each of them ([Updates](#updates)). |
+| `kiwi-stack update --go-back NAME` | Puts the container `NAME` back on the image it had before an update that left it on a new image it was not well on, and checks it there. |
+| `kiwi-stack update --forget NAME` | Forgets what an update noted for the container `NAME`. The next update takes the newest image for it again. |
 | `kiwi-stack vpn-restart` | Restarts the VPN client and the containers that depend on it. A daily timer runs this when the bundle asks for it. |
 | `kiwi-stack held` | Restarts the services a change left waiting (`/etc/kiwi-server/restart-pending`) and runs the parts' own scripts that waited with them. kiwi-server's agent runs it in the machine's update window, or when a person says so. Says `nothing is held` when nothing waits. |
 | `kiwi-stack endpoint` | For a master that is named, not numbered: resolves the name in `wg0.conf` and, when the address is another than before, writes `wg0.resolved.conf` anew and restarts the VPN client. `kiwi-stack-endpoint.timer` runs it every minute. Does nothing when the config gives an address. |
@@ -27,12 +29,141 @@ Every command runs on the machine, as root.
 A *host unit* is a systemd unit that a module needs on the host itself and
 not in a container, for example the routing of a gateway.
 
+## How verify waits
+
+A *health check* is a command that a container runs every few seconds to say
+whether it works. Its state is `starting` until the check passes for the first
+time, then `healthy`, or `unhealthy` once it has failed too often.
+
+`kiwi-stack verify` first waits up to about a minute until every container runs. Then
+it waits for the containers that have a health check:
+
+- `healthy` is fine.
+- `unhealthy` fails at once. verify names the container and the last line its
+  check wrote.
+- `starting` is waited for. A container gets as long as its own check may take
+  to decide: its start period, plus its interval times its retries, plus
+  10 seconds. verify never waits longer than 300 seconds in total; set
+  `KS_HEALTH_WAIT` to another number of seconds to change that. A container
+  that is still starting when its own time is over fails. One whose own time is
+  longer than that limit is named as still starting, and that is not a failure.
+
+A container without a health check only has to run, as before. A container
+that `kiwi-stack verify` cannot find at all counts as not running once its
+time is over.
+
+An apply runs `kiwi-stack verify` after it has started the stack. There, verify
+judges what this apply did. The apply notes each container at its start, and
+verify fails only for a container that the apply made, started or restarted,
+or that was restarted with one of those. A container the apply did not touch,
+and one that was not well already when the apply began (for example one that
+restarts itself every few minutes), is named, but the apply does not fail for
+it. So a part that has been failing since yesterday does not stop every apply
+of the machine. When verify fails, the apply still runs its remaining steps
+and fails at its end.
+
 ## Updates
 
 `kiwi-stack update` only fetches images when the bundle allows automatic
 updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
 change with the next apply. When the bundle asks for a weekly update, a timer
 runs this command.
+
+An update waits while an apply runs on the machine. Both take the lock
+`/run/kiwi-apply.lock`, which kiwi-server's apply and its machine agent use too.
+The update makes its backup first and then waits for the lock. After 15 minutes
+it gives up, exits with 75 and is tried again six hours later; the update timer
+does not count that as a failure. `--go-back` and `--forget` wait the same way,
+but nothing is tried again for them.
+
+### When a new image does not work
+
+After an update, kiwi-stack checks every container that got a new image. It
+waits as [verify](#how-verify-waits) does. A container without a health check
+must keep running for 30 seconds without a restart (`KS_UPDATE_SETTLE` sets
+another number of seconds). A container that shares the network of another
+container is restarted with that one; such a restart does not count against
+it.
+
+A container that never ran on its new image goes back to the image it had,
+whatever its label: its restart failed, or the runtime could not start it.
+Nothing of it can have changed its data, and a machine is never left with its
+VPN, its names or its proxy down on an image that does not start. The update
+says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`. A
+container that started and stopped again a moment later did run; podman
+removes such a container, but that alone does not count as "never ran".
+
+Going back changes where the image name points. When another container uses
+the same image name, ran on the new image and does not have the label, the
+name stays on the new image: the container that never started stays down, the
+update says so and exits with 1, and `kiwi-stack status` names it first. Go
+back by hand with `kiwi-stack update --go-back NAME` once you have checked the
+other container.
+
+With podman, `podman auto-update` puts the old image back itself when a
+container does not start on its new image. The update says so, exits with 1,
+and notes the new image as one that container went back from, so the next
+update does not try it again. Another container of the same image name that
+already runs the new image starts the old one at its next start; the update
+says that too, and `kiwi-stack status` shows it.
+
+What happens to a container that ran on its new image but is not well depends
+on the container:
+
+- **A container that may go back by itself.** Its module marks it with the
+  label `kiwi.update.go-back=true`, as a part without data of its own can be.
+  Going back changes where the image name points, so every container on the
+  machine that uses the same image name, running or not, must have the label
+  too. When it is unhealthy, not running or restarting on its new image, it
+  goes back:
+  1. The image name the stack uses (for example
+     `docker.io/library/nginx:1-alpine`) points at the image the container had
+     before the update again. This is a tag on the machine. A restart, a reboot
+     and the next apply all start the old image, because an apply only pulls
+     images that the machine does not have.
+  2. The container restarts on the old image, and kiwi-stack checks that it is
+     well there.
+  3. The update says `went back: kn-nginx 1a2b3c4d5e6f unhealthy, 0f9e8d7c6b5a restored`
+     (the container, the new image, why, the old image).
+- **Every other container** stays on its new image. A part with data, such as a
+  database that has already converted its data for the new version, must not
+  start the old version on that data by itself. The update says
+  `update: kn-db is unhealthy on its new image 1a2b3c4d5e6f; old image 0f9e8d7c6b5a kept for a manual go-back`
+  and keeps the old image on the machine. When you have checked the data, run
+  `kiwi-stack update --go-back kn-db` to go back, or
+  `kiwi-stack update --forget kn-db` to keep the new image and let the old one
+  go. The note goes by itself when the container is healthy on the new image
+  later, or, without a health check, has been running for longer than 30
+  seconds without a restart.
+
+A container whose health check never said healthy in the time its check allows
+does not go back by itself either, even with the label: it may still be busy,
+for example converting a database. A container that was already unhealthy
+before the update keeps each new image as long as it is no worse on it.
+
+The update writes what it found to `/var/lib/kiwi-server/update-went-back`, and
+`kiwi-stack status` shows it. After a container went back, the next updates
+leave it on the old image as long as the registry still has the image it went
+back from. Several containers that use the same image name are kept together.
+When the registry has a newer image, the next update tries it and checks it in
+the same way. When the registry has the old image again, the note goes.
+`kiwi-stack update --forget NAME` makes the next update try the newest image
+again.
+
+`kiwi-stack update` exits with 1 when it leaves a container that is not well,
+and when a new image did not start, even if the container went back. It exits
+with what podman or docker returned when their part of the update failed.
+
+Known gaps:
+
+- An image that the stack names by its digest (`name@sha256:…`) never changes
+  with an update, so it never goes back either.
+- A machine that has no copy of the old image cannot go back. A master that
+  runs in RAM pulls every image again at each boot and keeps no old copies.
+- With podman, while a container has gone back, the update does not run
+  `podman auto-update`, because that would bring the image that went back
+  again. It pulls each newer image itself, compares it with the one that went
+  back, and restarts only the containers that got another one.
 
 ## Backups
 

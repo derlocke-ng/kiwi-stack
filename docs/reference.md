@@ -42,6 +42,9 @@ Host units are in `host-units/`, the unit files of the containers in
 | `/etc/hosts` | The network's names, in a block between two marker lines that every apply replaces. The host resolves the other machines without asking a DNS server. |
 | `kiwi-stack.service` | The unit that starts the stack. |
 | `/var/lib/kiwi-server/role.done`, `role.failed`, `stack.applied` | Marks of the last apply: that the first setup finished, where an apply failed, and when a bundle was last applied. |
+| `/var/lib/kiwi-server/update-went-back` | One line for each container an update found [not well on its new image](usage.md#when-a-new-image-does-not-work): `NAME IMAGE NEW OLD WHEN KIND WHY`, with the image name the stack uses, the IDs of the new and the old image, the time in UTC, `back` (it went back to the old image), `kept` (it stays on the new one) or `moved` (it runs the new image, but its image name points at the old one again, so it starts that one at its next start), and why. A line goes when the registry has another image, with `kiwi-stack update --forget NAME`, when a kept container is healthy later, or when the stack no longer has that container or that image name. |
+| `/run/kiwi-stack/apply-snapshot` | Each container of the stack as an apply found it at its start (`NAME ID STATE HEALTH`), which its check compares with. |
+| `localhost/kiwi-stack-before:NAME` | A tag on the image a container had before an update kept it on a new one, so that the image stays on the machine for `kiwi-stack update --go-back NAME`. |
 | `/var/log/kiwi-server-role.log` | The log of every apply. |
 
 The names say `kiwi-server` because a machine installed by kiwi-server and a
