@@ -54,6 +54,38 @@ seq 1 50 > "$KS_LOG"; ks_log_open; [[ $(wc -l < "$KS_LOG") == 50 ]]
 ks_log_open
 [[ $(wc -l < "$KS_LOG") == 100 && $(tail -n 1 "$KS_LOG") == last && $(stat -c %a "$KS_LOG") == 600 && ! -e $KS_LOG.tmp ]]
 '
+# every machine keeps its time: a service that runs stays as it is; one that is off goes on; a masked one stays off; a
+# Debian without any gets one, waits for the right time, and an apt that fails does not end the role
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+T=$KS_TMP/time; mkdir -p "$T"; KS_TIME_WAIT=2
+systemctl() {       # $T/have, $T/on, $T/masked: the units, one a line
+    local v=$1 u="${*: -1}"; echo "$*" >> "$T/log"
+    case $v in
+        is-active) grep -qx "$u" "$T/on" ;;
+        is-enabled) if grep -qx "$u" "$T/masked"; then echo masked; return 1; fi; grep -qx "$u" "$T/on" ;;
+        cat) grep -qx "$u" "$T/have" ;;
+        enable) ;;
+        start) echo "$u" >> "$T/on" ;;
+    esac
+}
+timedatectl() { cat "$T/synced"; }
+sleep() { echo yes > "$T/synced"; }
+ks_is_debian() { grep -qx debian "$T/os"; }
+ks_apt() { echo "apt $*" >> "$T/log"; [[ ! -e $T/noapt ]] || ks_die "no Internet"; echo "$1.service" >> "$T/have"; }
+new() { : > "$T/have"; : > "$T/on"; : > "$T/masked"; : > "$T/log"; echo debian > "$T/os"; echo no > "$T/synced"; rm -f "$T/noapt"; }
+new; echo chronyd.service > "$T/on"; [[ -z $(ks_time_service) ]]; [[ $(grep -c "^apt\|^start" "$T/log" || true) == 0 ]]
+new; echo systemd-timesyncd.service > "$T/have"; ks_time_service | grep -q "was off: on from now on"; grep -qx systemd-timesyncd.service "$T/on"
+new; echo systemd-timesyncd.service | tee "$T/have" > "$T/masked"; ks_time_service | grep -q "masked on this machine: left as it is"; [[ ! -s $T/on ]]
+new; ks_time_service > "$T/said"; grep -qx "apt systemd-timesyncd" "$T/log"; grep -qx systemd-timesyncd.service "$T/on"; [[ $(cat "$T/synced") == yes ]]
+new; touch "$T/noapt"; ks_time_service > "$T/said" 2>&1; grep -q "could not be installed" "$T/said"
+new; echo ostree > "$T/os"; ks_time_service 2>&1 | grep -q "nothing on this machine keeps its clock right"; [[ $(grep -c "^apt" "$T/log" || true) == 0 ]]
+# chrony on Debian keeps its file in a folder: the network'"'"'s time servers go into that one
+new; echo chrony.service | tee "$T/have" > "$T/on"; KS_CHRONY_CONF=$T/none KS_CHRONY_CONF_DEBIAN=$T/chrony.conf KS_STACK_NTP=(10.8.0.1)
+echo "pool 2.debian.pool.ntp.org iburst" > "$T/chrony.conf"; ks_time_servers | grep -q "asks 10.8.0.1 first (chrony)"
+grep -qx "server 10.8.0.1 iburst prefer" "$T/chrony.conf"; grep -q "^pool 2.debian" "$T/chrony.conf"; grep -qx "restart chrony.service" "$T/log"
+'
 # a rendered file whose module left goes; a kept one, data and a moved stack stay
 KS_TMP=$tmp bash -c '
 set -euo pipefail
