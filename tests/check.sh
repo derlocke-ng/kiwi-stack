@@ -222,6 +222,18 @@ if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on an unhealthy o
 sleep() { :; }; podman() { return 0; }
 if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on a container that is gone"; exit 1; fi
 [[ $said == "not running: kn-up (gone)" ]] || { echo "verify on a gone one said: $said"; exit 1; }
+# an apply, and one that was between two of its restarts when it began: named, and the apply goes on (the first-use walk
+# of 15 December 2026: Nextcloud'"'"'s push service in a loop failed every apply of its machine, and kept every update away)
+podman() { if [[ $1 == container && ${5:-} == kn-up ]]; then echo "running|||a|1|"; else return 125; fi; }
+systemctl() { case $2 in kn-up.service) echo active ;; *) echo activating ;; esac; }
+STACK_SERVICES="kn-up kn-loop"; export KS_VERIFY_SNAPSHOT='"$tmp"'/snap-loop KS_VERIFY_RESTARTED=""
+printf "kn-up a running -\nkn-loop - restarting -\n" > "$KS_VERIFY_SNAPSHOT"
+said=$(verify 2>&1) || { echo "one in a loop from before failed the apply: $said"; exit 1; }
+[[ $said == "not running, from before this apply: kn-loop (activating)
+the others are running" ]] || { echo "verify on a loop from before said: $said"; exit 1; }
+printf "kn-up a running -\nkn-loop b running -\n" > "$KS_VERIFY_SNAPSHOT"
+if said=$(verify 2>&1); then echo "one this apply brought down must fail it"; exit 1; fi
+[[ $said == "not running: kn-loop (activating)" ]] || { echo "verify on one brought down said: $said"; exit 1; }
 '
 # a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
 bash -c '

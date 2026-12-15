@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.68 — a crash loop from before does not fail an apply
+
+- A container that was between two of its restarts, or had failed, when an apply began is named ("not running, from before this
+  apply: …") and the apply goes on, as it already did for one that was running but unhealthy. One such container failed every
+  apply of its machine.
+
 ## 0.9.67 — an exit of its own for "something is not up"
 
 - An apply that did all it had to and finds a container not up, or an image it could not pull, ends with 76 instead of 1.
