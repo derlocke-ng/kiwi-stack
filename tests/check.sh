@@ -43,6 +43,15 @@ echo new | ks_write "$d/f" 0640 "$(id -u):$(id -g)"
 [[ $(cat "$d/f") == new && $(stat -c %a "$d/f") == 640 && ! -e $d/f.tmp ]]
 printf x > "$d/t"; ks_replace "$d/t" "$d/f"; [[ $(cat "$d/f") == x && ! -e $d/t ]]
 '
+# an embedded file that is empty is written; one that nobody provided stops the role
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+declare -A KS_FILES=([stack/a/htpasswd]="" [stack/b]="$(printf hello | base64)"); me=$(id -u):$(id -g)
+ks_file stack/a/htpasswd "$KS_TMP/ef/htpasswd" 0600 "$me"; [[ -f $KS_TMP/ef/htpasswd && ! -s $KS_TMP/ef/htpasswd ]]
+ks_file stack/b "$KS_TMP/ef/b" 0600 "$me"; [[ $(cat "$KS_TMP/ef/b") == hello ]]
+if (ks_file stack/c "$KS_TMP/ef/c" 0600 "$me") 2>"$KS_TMP/ef/err"; then exit 1; fi; grep -q "no file for .stack/c." "$KS_TMP/ef/err"
+'
 # the role log keeps its last KS_LOG_KEEP lines once it passes 5 MB, root's alone (it grew for ever: the research of
 # 13 Dec 2026); a small one is left as it is
 KS_TMP=$tmp bash -c '

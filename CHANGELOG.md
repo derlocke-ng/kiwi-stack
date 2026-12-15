@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.65 — an empty file is a file
+
+- A role that brings an empty file no longer stops with "no file for …": a backup server that keeps nobody's backups yet
+  (a machine added as one) has an empty list of users.
+
 ## 0.9.64 — every machine keeps its time
 
 - **A machine without a time service gets one**: a Debian or Armbian adopted as it runs may have none, and its clock drifts

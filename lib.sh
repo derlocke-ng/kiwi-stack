@@ -148,7 +148,8 @@ ks_put() { # TMP DEST MODE OWNER   — TMP becomes DEST; KS_WROTE: 1 when DEST w
 ks_file() { # KEY DEST [MODE] [OWNER]   — write a file the generator provided
     local key=$1 dest=$2 mode=${3:-0600} owner=${4:-root:root} src
     ks_parent_dir "$dest"
-    if [[ -n ${KS_FILES[$key]:-} ]]; then
+    if [[ -n ${KS_FILES[$key]+there} ]]; then
+        # (an empty file is a file: a backup server without clients yet has an empty htpasswd, and its role stopped here)
         printf '%s' "${KS_FILES[$key]}" | base64 -d > "$dest.tmp"
     elif [[ -n ${KS_BUNDLE_DIR:-} ]] && src=$(ks_bundle_path "$key") && [[ -f $src ]]; then
         [[ $src -ef $dest ]] && { rm -f "$dest.tmp" 2>/dev/null; return 0; }   # installing itself over itself
