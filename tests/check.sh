@@ -878,7 +878,7 @@ kiwi-stack verify (snapshot apply-snapshot, restarted: kn-a kn-e)
 warning: the stack is not up — the containers above are not running, or not healthy (kiwi-stack logs <name>)
 goes on
 error: the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)
-failed at its end (1)
+failed at its end (76)
 passes when it passed" ]] || { echo "verify in an apply:"; echo "$out"; exit 1; }
 for f in ks_stack_apply ks_stack_parts; do
     body=$(sed -n "/^$f() {/,/^}/p" lib.sh)

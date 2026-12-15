@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.67 — an exit of its own for "something is not up"
+
+- An apply that did all it had to and finds a container not up, or an image it could not pull, ends with 76 instead of 1.
+  Whoever asked for an update as well can go on with it: a newer image may be what that container needs.
+
 ## 0.9.66 — new DNS names stay
 
 - **A machine or site added to the network keeps its name.** An apply's temporary file lay in the folder Pi-hole watches: Pi-hole
