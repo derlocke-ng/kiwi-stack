@@ -108,7 +108,7 @@ ks_bundle_path() { # KEY -> path inside $KS_BUNDLE_DIR
     esac
 }
 ks_has_file() { # KEY
-    [[ -n ${KS_FILES[$1]:-} ]] && return 0
+    [[ -n ${KS_FILES[$1]+there} ]] && return 0
     [[ -n ${KS_BUNDLE_DIR:-} && -f $(ks_bundle_path "$1") ]]
 }
 ks_replace() { # TMP DEST   — TMP takes DEST's place, on the disk first: a power cut in the middle of
@@ -1255,7 +1255,7 @@ ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
 # the stack is written: every service goes on as it runs. (An nginx that refuses its config
 # does not start again, and every site of the machine is gone: 15 Nov 2026, a control node.)
 ks_fetch() { # KEY DEST   — the generator's file as a plain copy: nothing replaced, nothing counted
-    if [[ -n ${KS_FILES[$1]:-} ]]; then
+    if [[ -n ${KS_FILES[$1]+there} ]]; then
         printf '%s' "${KS_FILES[$1]}" | base64 -d > "$2"
     else
         cp -- "$(ks_bundle_path "$1")" "$2"
