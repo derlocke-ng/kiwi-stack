@@ -40,8 +40,22 @@ set -euo pipefail
 . ./lib.sh
 d=$KS_TMP/rep; mkdir -p "$d"; echo old > "$d/f"
 echo new | ks_write "$d/f" 0640 "$(id -u):$(id -g)"
-[[ $(cat "$d/f") == new && $(stat -c %a "$d/f") == 640 && ! -e $d/f.tmp ]]
+[[ $(cat "$d/f") == new && $(stat -c %a "$d/f") == 640 && $(ls -A "$d") == f ]]
 printf x > "$d/t"; ks_replace "$d/t" "$d/f"; [[ $(cat "$d/f") == x && ! -e $d/t ]]
+'
+# what becomes a file lies hidden beside it: whoever watches the folder (dnsmasq: a hostsdir) reads whole files only, and
+# loses nothing when it goes; and the DNS names are put in their place once more, so that a running Pi-hole has them all
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/hosts/kn-pihole/names; mkdir -p "$d"; me=$(id -u):$(id -g); KS_STACK_DIR=$KS_TMP/hosts
+ks_put() { ls -A "$d" >> "$KS_TMP/hosts/seen"; mv -f "$1" "$2"; }
+echo "10.0.0.1 a.home" | ks_write "$d/kiwi.hosts" 0644 "$me"
+declare -A KS_FILES=([stack/x]="$(printf y | base64)"); ks_file stack/x "$d/x" 0600 "$me"
+[[ $(grep -vc "^\." "$KS_TMP/hosts/seen" || true) == 1 ]]       # (kiwi.hosts, there when x came)
+a=$(stat -c %i "$d/kiwi.hosts"); ks_names_again; [[ $(cat "$d/kiwi.hosts") == "10.0.0.1 a.home" && $(stat -c %i "$d/kiwi.hosts") != "$a" ]]
+[[ $(ls -A "$d" | grep -c "^\." || true) == 0 ]]
+KS_STACK_DIR=$KS_TMP/nothing; ks_names_again
 '
 # an embedded file that is empty is written; one that nobody provided stops the role
 KS_TMP=$tmp bash -c '

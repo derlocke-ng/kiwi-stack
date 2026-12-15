@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.66 — new DNS names stay
+
+- **A machine or site added to the network keeps its name.** An apply's temporary file lay in the folder Pi-hole watches: Pi-hole
+  read the names from it and forgot them when it went. A new name was "no such name" from the next apply on, until
+  Pi-hole restarted. What becomes a file lies hidden beside it now, and an apply has a running Pi-hole read its names
+  once more, which brings lost ones back.
+
 ## 0.9.65 — an empty file is a file
 
 - A role that brings an empty file no longer stops with "no file for …": a backup server that keeps nobody's backups yet
