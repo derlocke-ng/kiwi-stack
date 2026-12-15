@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.64 — every machine keeps its time
+
+- **A machine without a time service gets one**: a Debian or Armbian adopted as it runs may have none, and its clock drifts
+  (one was 23 minutes ahead after half a year). systemd-timesyncd is installed there, and a service that is there but off is
+  switched on. A masked one stays off. The clock is right before the VPN starts: WireGuard refuses a machine whose clock is
+  set back later.
+- chrony on Debian asks the network's own time servers first too: its settings were looked for in Fedora's place only.
+
 ## 0.9.63 — verify waits for healthy; a new image that fails goes back
 
 - **`kiwi-stack verify` waits for healthy** (backlog 11): a container with a health check of its own must say healthy.
