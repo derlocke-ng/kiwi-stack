@@ -843,6 +843,42 @@ block=$(sed -n '/^if \[\[ ${1:-} == address \]\]; then/,/^fi$/p' kiwi-stack)
 for f in $(grep -o 'ks_[a-z_]*' <<<"$block" | sort -u); do
     grep -q "^$f()" kiwi-stack || { echo "the address verb calls $f, which only lib.sh has"; exit 1; }
 done
+# the address where NetworkManager runs the network (Fedora CoreOS, uCore): the profile is changed and brought up; when the
+# router does not show at the new address, the profile and the connection from before are back (0.9.70)
+mkdir -p "$tmp/nm/bin" "$tmp/nm/etc"
+cat > "$tmp/nm/bin/stub" <<'E'
+#!/bin/bash
+d=${NM:?}; n=${0##*/}
+case "$n $*" in
+    "ip -o -4 route show default") echo "default via 10.79.0.1 dev enp1s0" ;;
+    "ip -o -4 addr show dev enp1s0"*) echo "2: enp1s0    inet $(cat "$d/has") brd x" ;;
+    "ip neigh show"*) [[ -e $d/router ]] && echo "10.79.0.1 lladdr 52:54:00:00:00:01 REACHABLE" ;;
+    "systemctl is-active"*) exit 3 ;;
+    "ping "*) exit 1 ;;
+    "nmcli -g GENERAL.CONNECTION device show enp1s0") cat "$d/up" ;;
+    "nmcli -t -f NAME connection show") cat "$d/profiles" ;;
+    "nmcli connection add"*) echo "$n $*" >> "$d/log"; echo kiwi-static >> "$d/profiles" ;;
+    "nmcli connection delete"*) echo "$n $*" >> "$d/log"; sed -i /kiwi-static/d "$d/profiles" ;;
+    "nmcli connection up kiwi-static"*) echo "$n $*" >> "$d/log"; echo kiwi-static > "$d/up"; echo 10.79.0.119/24 > "$d/has" ;;
+    "nmcli connection up Wired connection 1"*) echo "$n $*" >> "$d/log"; echo "Wired connection 1" > "$d/up"; echo 10.79.0.121/24 > "$d/has" ;;
+    "nmcli "*) echo "$n $*" >> "$d/log" ;;
+esac
+exit 0
+E
+chmod +x "$tmp/nm/bin/stub"
+for n in ip systemctl networkctl ping nmcli sleep; do ln -sf stub "$tmp/nm/bin/$n"; done
+nm_try() { # [ARGS]: the verb with the stand-ins, from a machine on DHCP
+    : > "$tmp/nm/log"; echo "Wired connection 1" > "$tmp/nm/up"; echo "Wired connection 1" > "$tmp/nm/profiles"; echo 10.79.0.121/24 > "$tmp/nm/has"
+    NM=$tmp/nm PATH=$tmp/nm/bin:$PATH bash -euo pipefail -c "${block//\/etc\/NetworkManager/$tmp/nm/etc}" x address "$@"
+}
+[[ $(nm_try) == "enp1s0 10.79.0.121/24 dhcp" ]] || { echo "the address under NetworkManager is not said: $(nm_try)"; exit 1; }
+touch "$tmp/nm/router"
+nm_try 10.79.0.119/24 10.79.0.1 10.79.0.1 | grep -q "enp1s0 has 10.79.0.119/24 now" || { echo "the new address was not taken"; exit 1; }
+grep -q "connection modify kiwi-static ipv4.method manual ipv4.addresses 10.79.0.119/24 ipv4.gateway 10.79.0.1 ipv4.dns 10.79.0.1" "$tmp/nm/log"
+rm "$tmp/nm/router"
+if nm_try 10.79.0.119/24 10.79.0.9 2>/dev/null; then echo "an address without its router must fail"; exit 1; fi
+[[ $(cat "$tmp/nm/up") == "Wired connection 1" && $(cat "$tmp/nm/has") == 10.79.0.121/24 ]] || { echo "the connection from before is not back"; exit 1; }
+if grep -q kiwi-static "$tmp/nm/profiles"; then echo "the profile that did not work is still there"; exit 1; fi
 # the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
 KS_TMP=$tmp bash -c '
 set -euo pipefail

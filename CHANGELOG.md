@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.70 — a fixed address arrives on Fedora CoreOS and uCore too
+
+- `kiwi-stack address` works where NetworkManager runs the network, as it did under systemd-networkd: the new address is taken at
+  once, and when the router is not there with it, the connection from before comes back. Until now a machine of these
+  systems kept the address it had, and a machine that came in place of a lost one had another than its name said.
+
 ## 0.9.69 — a Tang server switched off is not down
 
 - A Tang server stopped on purpose (automated unlocking off for a machine) no longer fails every apply of the machine it
