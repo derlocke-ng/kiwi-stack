@@ -16,6 +16,10 @@ up yourself.
 - Needs: bash, systemd, and podman 4.4 or newer or docker with the compose plugin
 - License: GPL-3.0-or-later
 
+> [!NOTE]
+> Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release.
+> Mistakes can still happen: please [tell us](https://github.com/derlocke-ng/kiwi-stack/issues).
+
 ## Install
 
 ```bash
@@ -48,11 +52,6 @@ and names any that is not running.
 | [Development](docs/development.md) | checks, CI, releases |
 
 The same pages are on [kiwi-network.eu](https://kiwi-network.eu/docs/server/single/).
-
-## Made with AI
-
-Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release. Mistakes can still happen:
-please [tell us](https://github.com/derlocke-ng/kiwi-stack/issues).
 
 ## License
 
