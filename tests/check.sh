@@ -214,6 +214,7 @@ touch "$KS_SLEEPING/kn-game-a"
 # a Tang server switched off on purpose is not down; another that stopped is
 mkdir -p '"$tmp"'/rings; touch '"$tmp"'/rings/away; export KS_RINGS_STOPPED='"$tmp"'/rings
 (STACK_SERVICES="kn-up kn-tang-away"; verify >/dev/null) || { echo "a Tang server switched off failed verify"; exit 1; }
+[[ $(STACK_SERVICES="kn-up kn-tang-away"; verify) == "all kn-up running, switched off: kn-tang-away" ]] || { echo "a Tang server switched off is named among the running ones"; exit 1; }
 if (STACK_SERVICES="kn-up kn-tang-home"; verify >/dev/null 2>&1); then echo "a Tang server that is down passed"; exit 1; fi
 # as `kiwi-stack verify` runs it: set -e alive (inside `x || y` bash switches it off, and the bug hid)
 set +e; (set -e; verify >/dev/null); rc=$?; set -e

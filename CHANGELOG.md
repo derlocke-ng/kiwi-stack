@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.71 — a Tang server switched off is named as switched off
+
+- `kiwi-stack verify` and the end of an apply named it among the running ones ("all kn-nginx, kn-tang-away running"). Now: "all kn-nginx
+  running, switched off: kn-tang-away".
+- Tried on a Fedora CoreOS machine: a stack's first start with an image that cannot be pulled. The rest runs, the apply fails at its end and
+  names the image, and the next apply with the right image brings the missing one (0.9.61).
+
 ## 0.9.70 — a fixed address arrives on Fedora CoreOS and uCore too
 
 - `kiwi-stack address` works where NetworkManager runs the network, as it did under systemd-networkd: the new address is taken at
