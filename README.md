@@ -52,3 +52,6 @@ The same pages are on [kiwi-network.eu](https://kiwi-network.eu/docs/server/sing
 ## License
 
 GPL-3.0-or-later; see [LICENSE](LICENSE).
+
+Made with the help of AI (Anthropic's Claude, GitHub Copilot) and tested before every release. Mistakes can still happen:
+please [tell us](https://github.com/derlocke-ng/kiwi-stack/issues).
