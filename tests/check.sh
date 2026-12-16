@@ -211,6 +211,10 @@ mkdir -p "$KS_SLEEPING"
 if verify 2>/dev/null; then echo "a stopped service without the mark must fail"; exit 1; fi
 touch "$KS_SLEEPING/kn-game-a"
 [[ $(verify) == "all kn-up, kn-game-a running, asleep until someone comes: kn-game-a" ]]
+# a Tang server switched off on purpose is not down; another that stopped is
+mkdir -p '"$tmp"'/rings; touch '"$tmp"'/rings/away; export KS_RINGS_STOPPED='"$tmp"'/rings
+(STACK_SERVICES="kn-up kn-tang-away"; verify >/dev/null) || { echo "a Tang server switched off failed verify"; exit 1; }
+if (STACK_SERVICES="kn-up kn-tang-home"; verify >/dev/null 2>&1); then echo "a Tang server that is down passed"; exit 1; fi
 # as `kiwi-stack verify` runs it: set -e alive (inside `x || y` bash switches it off, and the bug hid)
 set +e; (set -e; verify >/dev/null); rc=$?; set -e
 (( rc == 0 )) || { echo "verify failed ($rc) with a container asleep (its inspect fails)"; exit 1; }

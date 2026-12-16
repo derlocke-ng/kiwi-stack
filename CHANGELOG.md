@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.69 — a Tang server switched off is not down
+
+- A Tang server stopped on purpose (automated unlocking off for a machine) no longer fails every apply of the machine it
+  runs on.
+
 ## 0.9.68 — a crash loop from before does not fail an apply
 
 - A container that was between two of its restarts, or had failed, when an apply began is named ("not running, from before this
