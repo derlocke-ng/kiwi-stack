@@ -108,6 +108,10 @@ new; echo ostree > "$T/os"; ks_time_service 2>&1 | grep -q "nothing on this mach
 new; echo chrony.service | tee "$T/have" > "$T/on"; KS_CHRONY_CONF=$T/none KS_CHRONY_CONF_DEBIAN=$T/chrony.conf KS_STACK_NTP=(10.8.0.1)
 echo "pool 2.debian.pool.ntp.org iburst" > "$T/chrony.conf"; ks_time_servers | grep -q "asks 10.8.0.1 first (chrony)"
 grep -qx "server 10.8.0.1 iburst prefer" "$T/chrony.conf"; grep -q "^pool 2.debian" "$T/chrony.conf"; grep -qx "restart chrony.service" "$T/log"
+# no time server of the network above it (a master): servers that prove who they are first; the pool stays; nothing twice
+: > "$T/log"; KS_STACK_NTP=(); ks_time_servers | grep -q "asks ptbtime1.ptb.de ptbtime2.ptb.de nts.netnod.se first, which prove who they are (NTS)"
+[[ $(grep -c " iburst nts$" "$T/chrony.conf") == 3 ]]; ! grep -q "10.8.0.1" "$T/chrony.conf"; grep -q "^pool 2.debian" "$T/chrony.conf"
+grep -qx "restart chrony.service" "$T/log"; : > "$T/log"; [[ -z $(ks_time_servers) ]]; ! grep -q restart "$T/log"
 '
 # a rendered file whose module left goes; a kept one, data and a moved stack stay
 KS_TMP=$tmp bash -c '

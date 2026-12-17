@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.72 — the network's time from servers that prove who they are
+
+- A machine that asks none of the network's time servers (a master, one that serves the time itself) asks two that prove who they are
+  first, with NTS: Germany's national metrology institute (PTB) and Netnod. chrony prefers them; where their port 4460 is closed, the
+  public pool keeps the clock as before. Debian's systemd-timesyncd cannot do NTS: it stays as it is.
+
 ## 0.9.71 — a Tang server switched off is named as switched off
 
 - `kiwi-stack verify` and the end of an apply named it among the running ones ("all kn-nginx, kn-tang-away running"). Now: "all kn-nginx
