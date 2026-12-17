@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.73 — Debian time servers with NTS too
+
+- A Debian or Armbian machine that no time server of the network is above (a master, one that serves the time itself) gets chrony in
+  place of systemd-timesyncd, so that it asks the servers that prove who they are (NTS) as Fedora CoreOS and uCore do since 0.9.72.
+  Machines that ask the network's time servers keep what they have.
+
 ## 0.9.72 — the network's time from servers that prove who they are
 
 - A machine that asks none of the network's time servers (a master, one that serves the time itself) asks two that prove who they are

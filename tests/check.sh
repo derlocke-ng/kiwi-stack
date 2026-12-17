@@ -104,6 +104,13 @@ new; echo systemd-timesyncd.service | tee "$T/have" > "$T/masked"; ks_time_servi
 new; ks_time_service > "$T/said"; grep -qx "apt systemd-timesyncd" "$T/log"; grep -qx systemd-timesyncd.service "$T/on"; [[ $(cat "$T/synced") == yes ]]
 new; touch "$T/noapt"; ks_time_service > "$T/said" 2>&1; grep -q "could not be installed" "$T/said"
 new; echo ostree > "$T/os"; ks_time_service 2>&1 | grep -q "nothing on this machine keeps its clock right"; [[ $(grep -c "^apt" "$T/log" || true) == 0 ]]
+# a Debian that no time server of the network is above (a master): chrony takes timesyncd'"'"'s place, for NTS; others keep it
+new; echo systemd-timesyncd.service | tee "$T/have" > "$T/on"; KS_STACK_NTP=(); ks_time_service | grep -q "chrony instead of systemd-timesyncd"
+grep -qx "apt chrony" "$T/log"; grep -qx chrony.service "$T/on"
+new; echo systemd-timesyncd.service | tee "$T/have" > "$T/on"; KS_STACK_NTP=(10.8.0.1); [[ -z $(ks_time_service) ]]; ! grep -q "^apt" "$T/log"
+new; echo systemd-timesyncd.service | tee "$T/have" > "$T/on"; touch "$T/noapt"; KS_STACK_NTP=(); ks_time_service 2>&1 | grep -q "keeps the clock, without NTS"
+new; echo systemd-timesyncd.service > "$T/have"; KS_STACK_NTP=(); ks_time_service | grep -q "was off: on from now on"; ! grep -q "^apt" "$T/log"
+new; echo ostree > "$T/os"; echo systemd-timesyncd.service | tee "$T/have" > "$T/on"; KS_STACK_NTP=(); [[ -z $(ks_time_service) ]]
 # chrony on Debian keeps its file in a folder: the network'"'"'s time servers go into that one
 new; echo chrony.service | tee "$T/have" > "$T/on"; KS_CHRONY_CONF=$T/none KS_CHRONY_CONF_DEBIAN=$T/chrony.conf KS_STACK_NTP=(10.8.0.1)
 echo "pool 2.debian.pool.ntp.org iburst" > "$T/chrony.conf"; ks_time_servers | grep -q "asks 10.8.0.1 first (chrony)"
