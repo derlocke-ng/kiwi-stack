@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.80 — an apply waits for a restore
+
+- `kiwi-stack verify` waits while apps are being restored from the backup (15 minutes at most) and looks again when that is done. A machine set up anew restores its apps by itself, and its first apply failed because they were stopped for it, although all went well.
+
 ## 0.9.79 — a postponed update starts nothing
 
 - On a Docker machine, an update that a registry was away for said that the running containers stay, and then ran `compose up`: images that had come before the registry went away were started beside the old others. It ends there now and is tried again in 6 hours.
