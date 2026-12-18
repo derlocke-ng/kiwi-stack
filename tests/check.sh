@@ -120,6 +120,56 @@ grep -qx "server 10.8.0.1 iburst prefer" "$T/chrony.conf"; grep -q "^pool 2.debi
 [[ $(grep -c " iburst nts$" "$T/chrony.conf") == 3 ]]; ! grep -q "10.8.0.1" "$T/chrony.conf"; grep -q "^pool 2.debian" "$T/chrony.conf"
 grep -qx "restart chrony.service" "$T/log"; : > "$T/log"; [[ -z $(ks_time_servers) ]]; ! grep -q restart "$T/log"
 '
+# known noise in the log (the owner, 18 Dec 2026: "silence both, but make that visible"): silenced only while the program
+# itself still says it, listed with its message and since when; once it no longer says it, the silence and the line go.
+# What someone else silenced is left alone and not listed. Under the role's error trap, inherited by subshells
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+N=$KS_TMP/noise; mkdir -p "$N/plugins.d"; me=$(id -u):$(id -g)
+trap "echo \"the error trap fired: \$BASH_COMMAND\" >&2; exit 1" ERR; set -E
+KS_SILENCED=$N/silenced KS_GENERATORS_ETC=$N/generators KS_SSH_GENERATOR=$N/ssh-generator KS_SEDISPATCH_CONF=$N/plugins.d/sedispatch.conf
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }    # (root'"'"'s on a machine)
+auditctl() { echo "auditctl $*" >> "$N/log"; }
+restorecon() { :; }
+MASK=$N/generators/systemd-ssh-generator MSG="Failed to query local AF_VSOCK CID: Cannot assign requested address"
+# the generator: three folders, systemd'"'"'s words on stderr (as systemd runs it, they go to the kernel log); $N/says: the message
+printf "%s\n" "#!/bin/sh" "echo \"\$# \$SYSTEMD_LOG_TARGET \$SYSTEMD_LOG_LEVEL\" > $N/args" "mkdir -p \"\$1\" && touch \"\$1/sshd-unix-local.socket\"" \
+    "[ -e $N/says ] || exit 0" "echo \"$MSG\" >&2" "echo \"Generator failed\" >&2" "exit 1" > "$N/ssh-generator"
+chmod +x "$N/ssh-generator"
+# it says it: masked, and listed with its message and today
+touch "$N/says"; ks_silence > "$N/said"
+[[ $(readlink "$MASK") == /dev/null && $(cat "$N/args") == "3 console info" ]]; grep -q "systemd-ssh-generator masked" "$N/said"
+[[ $(grep -v "^#" "$N/silenced") == "systemd-ssh-generator $(date -u +%F) $MSG" ]]
+# again: nothing said, the date it was first silenced stays
+sed -i "s/ $(date -u +%F) / 2026-12-01 /" "$N/silenced"; [[ -z $(ks_silence) ]]
+[[ $(grep -v "^#" "$N/silenced") == "systemd-ssh-generator 2026-12-01 $MSG" && $(readlink "$MASK") == /dev/null ]]
+# fixed: it no longer says it. The mask goes, and the list with its only line
+rm "$N/says"; ks_silence | grep -q "its mask is gone"; [[ ! -e $MASK && ! -L $MASK && ! -e $N/silenced ]]
+[[ -z $(ks_silence) ]]
+# the generator gone (another system), with a mask from before: the mask goes too
+touch "$N/says"; ks_silence >/dev/null; mv "$N/ssh-generator" "$N/ssh-generator.away"; ks_silence >/dev/null; [[ ! -L $MASK && ! -e $N/silenced ]]
+mv "$N/ssh-generator.away" "$N/ssh-generator"
+# a mask someone else made: left alone, not listed, while it says it and once it does not
+ln -s /dev/null "$MASK"; [[ -z $(ks_silence) && ! -e $N/silenced && -L $MASK ]]; rm "$N/says"; ks_silence >/dev/null; [[ -L $MASK ]]; rm "$MASK"
+# setroubleshoot (uCore): its audit plugin off with its own switch, auditd told; the rest of the file as it was
+printf "%s\n" "active = yes" "direction = out" "path = $N/sedispatch" "type = always" "format = string" > "$KS_SEDISPATCH_CONF"
+chmod 0640 "$KS_SEDISPATCH_CONF"; printf "#!/bin/sh\n" > "$N/sedispatch"; chmod +x "$N/sedispatch"; : > "$N/log"
+ks_silence | grep -q "setroubleshoot.s audit plugin (sedispatch) off"
+[[ $(head -n 1 "$KS_SEDISPATCH_CONF") == "active = no" && $(sed -n 3p "$KS_SEDISPATCH_CONF") == "path = $N/sedispatch" ]]
+[[ $(stat -c %a "$KS_SEDISPATCH_CONF") == 640 && $(cat "$N/log") == "auditctl --signal reload" ]]
+grep -q "^setroubleshoot [0-9-]* SELinux is preventing ... (one analysis per denial; the denials stay in the audit log)$" "$N/silenced"
+# again: nothing changes, auditd is not told again, the line stays
+[[ -z $(ks_silence) && $(cat "$N/log") == "auditctl --signal reload" ]]; grep -q "^setroubleshoot " "$N/silenced"
+# both at once: two lines
+touch "$N/says"; ks_silence >/dev/null; [[ $(grep -vc "^#" "$N/silenced") == 2 ]]; rm "$N/says"; ks_silence >/dev/null
+# setroubleshoot removed: the file it left (switched off by us) goes, and its line
+rm "$N/sedispatch"; ks_silence | grep -q "setroubleshoot is gone"; [[ ! -e $KS_SEDISPATCH_CONF && ! -e $N/silenced ]]
+# switched off by someone else: left alone, not listed; no setroubleshoot at all: nothing
+printf "%s\n" "active = no" "path = $N/sedispatch" > "$KS_SEDISPATCH_CONF"; printf "#!/bin/sh\n" > "$N/sedispatch"; chmod +x "$N/sedispatch"
+[[ -z $(ks_silence) && ! -e $N/silenced && $(head -n 1 "$KS_SEDISPATCH_CONF") == "active = no" ]]
+rm "$KS_SEDISPATCH_CONF"; [[ -z $(ks_silence) && ! -e $N/silenced ]]
+'
 # a rendered file whose module left goes; a kept one, data and a moved stack stay
 KS_TMP=$tmp bash -c '
 set -euo pipefail
