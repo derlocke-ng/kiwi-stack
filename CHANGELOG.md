@@ -2,7 +2,7 @@
 
 ## 0.9.80 — an apply waits for a restore
 
-- `kiwi-stack verify` waits while apps are being restored from the backup (15 minutes at most) and looks again when that is done. A machine set up anew restores its apps by itself, and its first apply failed because they were stopped for it, although all went well.
+- `kiwi-stack verify` waits while apps are being restored from the backup (15 minutes at most) and looks again when that is done. An apply that ran at the same time failed because they were stopped for it.
 
 ## 0.9.79 — a postponed update starts nothing
 
