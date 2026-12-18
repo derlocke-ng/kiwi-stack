@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.77 — shellcheck's array warning
+
+- `ks_names_resolved`: its list of the old name servers is called `upstream`, not `was` (another function's string): newer shellcheck saw one array, and every role script failed its check.
+
 ## 0.9.76 — machines ask for names instead of copying them
 
 - A machine whose agent holds the network's zone (`KS_STACK_NAMES_ASK`, kiwi-server backlog 4, engine step 3 PR 6) asks for the network's names: systemd-resolved gets `Domains=~DOMAIN` and its own Pi-hole, its site's gateway, then the masters in use (`StaleRetentionSec`), and the hosts block shrinks to the control node and its own names. Resolved is set up while the full block is still there; the block shrinks only after, and stays when anything fails. Debian and Armbian without resolved get it, with their old servers kept for the rest of the Internet (`kiwi-names-upstream.service`). Without the ask line, the full block comes back first, then the resolved config goes.
