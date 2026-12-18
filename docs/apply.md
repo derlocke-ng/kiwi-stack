@@ -72,6 +72,32 @@ nginx refuses, it restarts instead, or waits with the held restarts. An apply th
 the reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts
 the proxy's certificate, such as Kanidm's, restarts for it as before.
 
+## Known noise in the log
+
+Two programs write lines into a machine's log that mean nothing for the
+network. An apply silences each of them, but only while the program still
+writes that line. It tests the program itself at every apply, not its
+version, and undoes the change at the first apply after the line is gone.
+
+- **systemd-ssh-generator** (systemd 257, as on Debian 13). In a virtual
+  machine without AF_VSOCK, a socket type for talks between a virtual machine
+  and its host, it logs `Failed to query local AF_VSOCK CID: Cannot assign
+  requested address` at every reload of systemd. The apply runs the generator
+  into three empty folders and reads what it says. While it says that, a link
+  `/etc/systemd/system-generators/systemd-ssh-generator` to `/dev/null` masks
+  it. The network does not use SSH over AF_VSOCK.
+- **setroubleshoot** (uCore). Its audit plugin `sedispatch` hands every SELinux
+  denial to `setroubleshootd`, which writes an analysis of it into the log.
+  While setroubleshoot is installed, the apply sets `active = no` in
+  `/etc/audit/plugins.d/sedispatch.conf` and tells auditd to read its plugins
+  again. The denials themselves stay in the audit log. When setroubleshoot is
+  removed, the apply deletes the file it changed.
+
+What is silenced is listed in `/etc/kiwi-server/silenced`, one line for each:
+the name, the date since when, and the message. kiwi-server shows the list in
+a machine's details. Anything someone else silenced the same way is left as it
+is and is not listed.
+
 ## When a step fails
 
 The apply stops at the step that failed and writes

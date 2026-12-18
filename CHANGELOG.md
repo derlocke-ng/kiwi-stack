@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.74 — known noise in the log silenced, and listed
+
+- At every apply, two known messages are tested on the program that writes them, and silenced only while it still does:
+  systemd-ssh-generator's `Failed to query local AF_VSOCK CID` (systemd 257 in a virtual machine, at every reload of systemd) is
+  masked, and setroubleshoot's analysis of each SELinux denial (uCore) is switched off at its audit plugin; the denials stay in
+  the audit log. Once a program no longer writes its message, the change is undone.
+- The list is in `/etc/kiwi-server/silenced` (name, since when, the message), for kiwi-server to show in a machine's details.
+
 ## 0.9.73 — Debian time servers with NTS too
 
 - A Debian or Armbian machine that no time server of the network is above (a master, one that serves the time itself) gets chrony in
