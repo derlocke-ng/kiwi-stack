@@ -280,6 +280,29 @@ if (STACK_SERVICES="kn-up kn-tang-home"; verify >/dev/null 2>&1); then echo "a T
 # as `kiwi-stack verify` runs it: set -e alive (inside `x || y` bash switches it off, and the bug hid)
 set +e; (set -e; verify >/dev/null); rc=$?; set -e
 (( rc == 0 )) || { echo "verify failed ($rc) with a container asleep (its inspect fails)"; exit 1; }
+# a restore from the backup stops apps while an apply looks: looked at again when it is done, and then judged
+(
+    eval "$(sed -n "/^restoring() {/,/^}/p;/^restored_since() {/,/^}/p;/^verify_settled() {/,/^}/p" kiwi-stack)"
+    T=$(mktemp -d); export KS_RESTORING=$T/restoring KS_RESTORE_POLL=0.1
+    looks=$T/looks
+    verify() { echo look >> "$looks"; (( $(wc -l < "$looks") > ${FAILS:-0} )); }
+    tries() { rm -f "$looks" "$KS_RESTORING"*; "$@" 2>"$T/said"; rc=$?; n=$(wc -l < "$looks" 2>/dev/null || echo 0); }
+    bad() { echo "verify with a restore: $1 (rc $rc, $n looks: $(cat "$T/said"))"; exit 1; }
+    set +e
+    tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
+    FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
+    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
+    FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
+    running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
+    tries running;                              (( rc == 0 && n == 1 )) || bad "one that runs is waited for"
+    grep -q "being restored" "$T/said" || bad "says so"
+    long() { sleep 5 & echo $! > "$KS_RESTORING"; KS_RESTORE_WAIT=0 verify_settled; }
+    tries long;                                 (( rc == 0 && n == 0 )) || bad "a long one does not fail the apply"
+    grep -q "still runs" "$T/said" || bad "a long one is named"
+    dead() { sleep 0 & echo $! > "$KS_RESTORING"; wait $!; verify_settled; }
+    FAILS=9 tries dead;                         (( rc == 1 && n == 1 )) || bad "a mark left behind is no restore"
+) || exit 1
 # one that runs but fails its own health check fails verify now (backlog 11), with what its check said last
 podman() { case $4 in *Health.Log*) printf "%s\n" "\"ok\"" "\"curl: (7) refused\\n\"" "\"\"" ;; *) echo "running|unhealthy|0 0 0|a|1|" ;; esac; }
 if said=$(verify 2>&1 >/dev/null); then echo "verify must fail on an unhealthy one"; exit 1; fi
