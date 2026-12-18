@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.76 — machines ask for names instead of copying them
+
+- A machine whose agent holds the network's zone (`KS_STACK_NAMES_ASK`, kiwi-server backlog 4, engine step 3 PR 6) asks for the network's names: systemd-resolved gets `Domains=~DOMAIN` and its own Pi-hole, its site's gateway, then the masters in use (`StaleRetentionSec`), and the hosts block shrinks to the control node and its own names. Resolved is set up while the full block is still there; the block shrinks only after, and stays when anything fails. Debian and Armbian without resolved get it, with their old servers kept for the rest of the Internet (`kiwi-names-upstream.service`). Without the ask line, the full block comes back first, then the resolved config goes.
+- `own_dns` puts the asked servers after the machine's own Pi-hole. `kiwi-stack names` exits at once when there is no view and no zone.hosts.
+
 ## 0.9.75 — a DNS server answers the network's names from its zone
 
 - `ks_stack_names` (lib.sh): a master's Pi-hole or a gateway's dns part that kiwi-server has moved (`KS_STACK_NAMES_VIEW`) gets the network's names as `names/zone.hosts` from the zone the machine's agent holds: a master its own column, a gateway its site's LAN addresses and the first master that answers. Written before the records go and removed only after they are back: no gap. Duplicate names: the last line wins. `kiwi-stack names` is a thin wrapper around it. kiwi-server backlog 4 (engine step 3, PR 5).
