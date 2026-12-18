@@ -1001,12 +1001,13 @@ for f in ks_stack_apply ks_stack_parts; do
 done
 # an update that waited for an apply in vain (exit 75) is no failed unit: it runs again in 6 hours
 grep -A4 '^ExecStart=/usr/local/bin/kiwi-stack update$' lib.sh | grep -qx 'SuccessExitStatus=75' || { echo "kiwi-stack-update.service must take 75"; exit 1; }
-# `kiwi-stack names`: a server's view of the network's zone (kiwi-server's zone.py has its format). The expected views
-# are what kiwi-server's tests/test_zone.py view() gives for this zone (its test_kiwi_stack_works_out_the_same_view runs
-# this awk against view() on the zones kiwi-server makes)
+# The network's names from its zone (lib.sh: ks_names_view, ks_names_write, ks_names_now, ks_stack_names; kiwi-server's
+# zone.py has the zone's format). The expected views are what kiwi-server's tests/test_zone.py view() gives for this zone
+# (its test_kiwi_stack_works_out_the_same_view runs this awk against view() on the zones kiwi-server makes)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
-eval "$(sed -n "/^NAMES_ZONE=/p; /^names_view() {/,/^}/p; /^names() {/,/^}/p" kiwi-stack)"
+. ./lib.sh
+view() { ks_names_view "$@" | LC_ALL=C sort; }       # (unsorted from awk: ks_names_write sorts what it writes)
 d=$KS_TMP/names; mkdir -p "$d/stack/km-pihole/names"; z=$d/zone.tsv
 tr "|" "\t" > "$z" <<EOF
 kiwi-zone|1|kiwi|gate|gate-b
@@ -1027,7 +1028,7 @@ TXT|10-10-0-0-16._kiwi-share.kiwi|-|-|-|"cloud.sh3"|-
 TXT|_kiwi-master.kiwi|-|-|-|"gate.kiwi"|"gate-b.kiwi"
 EOF
 # master gate: its own column
-[[ $(names_view "$z" gate "" "") == "$(cat <<EOF
+gate=$(cat <<EOF
 10.8.0.1 gate.kiwi
 10.8.0.30 papaya.kiwi
 10.8.0.30 vault.papaya.kiwi
@@ -1042,9 +1043,10 @@ EOF
 192.168.1.50 nas.kiwi
 fd00::5 v6.kiwi
 EOF
-)" ]] || { echo "the view of master gate is wrong"; exit 1; }
+)
+[[ $(view "$z" gate "" "") == "$gate" ]] || { echo "the view of master gate is wrong"; exit 1; }
 # the standby of gate-b: gate-b'"'"'s column (its bundle names the master it stands by for)
-[[ $(names_view "$z" gate-b "" "") == "$(cat <<EOF
+[[ $(view "$z" gate-b "" "") == "$(cat <<EOF
 10.8.0.1 gate.kiwi
 10.8.0.61 lychee.kiwi
 10.9.0.1 gate-b.kiwi
@@ -1061,7 +1063,8 @@ fd00::5 v6.kiwi
 EOF
 )" ]] || { echo "the view of the standby of gate-b is wrong"; exit 1; }
 # the gateway at home on 192.168.1.0/24: LAN addresses of its site inside its LAN, not for a name on the mesh only, not
-# for one at home outside its LAN (far), not for another site (papaya); else the first master'"'"'s
+# for one at home outside its LAN (far), not for another site (papaya); else the master'"'"'s it answers for (the first
+# one without a name)
 home=$(cat <<EOF
 10.8.0.1 gate.kiwi
 10.8.0.30 papaya.kiwi
@@ -1078,9 +1081,27 @@ home=$(cat <<EOF
 fd00::5 v6.kiwi
 EOF
 )
-[[ $(names_view "$z" "" home 192.168.1.6/24) == "$home" ]] || { echo "the view of the gateway at home is wrong"; exit 1; }
+[[ $(view "$z" "" home 192.168.1.6/24) == "$home" ]] || { echo "the view of the gateway at home is wrong"; exit 1; }
+[[ $(view "$z" gate home 192.168.1.0/24) == "$home" ]] || { echo "the view of the gateway at home, in gate'"'"'s range, is wrong"; exit 1; }
+homeb=$(cat <<EOF
+10.8.0.1 gate.kiwi
+10.8.0.61 lychee.kiwi
+10.9.0.1 gate-b.kiwi
+10.9.0.30 papaya.kiwi
+10.9.0.30 vault.papaya.kiwi
+10.9.0.40 chat.quince.kiwi
+10.9.0.40 jabber.quince.kiwi
+10.9.0.70 far.kiwi
+192.168.1.40 quince.kiwi
+192.168.1.50 nas.kiwi
+192.168.1.6 m1.kiwi
+192.168.1.6 pihole.m1.kiwi
+fd00::5 v6.kiwi
+EOF
+)
+[[ $(view "$z" gate-b home 192.168.1.0/24) == "$homeb" ]] || { echo "the view of the gateway at home, in gate-b'"'"'s range, is wrong"; exit 1; }
 # the gateway at the office: its site'"'"'s machines at their LAN address (a moving name too)
-[[ $(names_view "$z" "" office 192.168.2.1/24) == "$(cat <<EOF
+[[ $(view "$z" "" office 192.168.2.1/24) == "$(cat <<EOF
 10.8.0.1 gate.kiwi
 10.8.0.40 chat.quince.kiwi
 10.8.0.40 jabber.quince.kiwi
@@ -1096,37 +1117,99 @@ EOF
 fd00::5 v6.kiwi
 EOF
 )" ]] || { echo "the view of the gateway at the office is wrong"; exit 1; }
+# a name twice (a machine'"'"'s and a dns.extra_records line): one address, the last line'"'"'s
+printf "kiwi-zone\t1\tkiwi\tgate\nA\tnas.kiwi\t-\t-\textra\t192.168.1.50\nA\tnas.kiwi\t192.168.1.9\thome\t-\t10.8.0.9\n" > "$d/twice.tsv"
+[[ $(view "$d/twice.tsv" gate "" "") == "10.8.0.9 nas.kiwi" ]] || { echo "a name twice must answer once, the last line"; exit 1; }
+[[ $(view "$d/twice.tsv" "" home 192.168.1.0/24) == "192.168.1.9 nas.kiwi" ]] || { echo "a name twice at the gateway: the last line"; exit 1; }
 # a zone of another format, or no zone: no view
 sed "1s/^kiwi-zone\t1/kiwi-zone\t2/" "$z" > "$d/other.tsv"; : > "$d/empty.tsv"
-if names_view "$d/other.tsv" gate "" "" >/dev/null; then echo "a zone of another format must fail"; exit 1; fi
-if names_view "$d/empty.tsv" gate "" "" >/dev/null; then echo "an empty zone must fail"; exit 1; fi
-# the verb: into the names folder dnsmasq reads, only when the bundle says how this machine answers
-STACK_DIR=$d/stack STACK_PREFIX=km; out=$d/stack/km-pihole/names/zone.hosts
-STACK_NAMES_VIEW= names "$z"; [[ ! -e $out ]]                                  # nothing sets it yet: nothing
-STACK_NAMES_VIEW="gateway home 192.168.1.6/24" names "$z" >/dev/null
+if ks_names_view "$d/other.tsv" gate "" "" >/dev/null; then echo "a zone of another format must fail"; exit 1; fi
+if ks_names_view "$d/empty.tsv" gate "" "" >/dev/null; then echo "an empty zone must fail"; exit 1; fi
+
+# the master that answers now: a stand-in ping answers for the addresses in $d/answers, and notes whom it was asked for
+ping() { local a; for a; do :; done; echo "$a" >> "$d/pinged"; grep -qxF "$a" "$d/answers"; }
+asked() { : > "$d/pinged"; printf "%s\n" "$@" > "$d/answers"; }
+asked 10.8.0.1 10.9.0.1; [[ $(ks_names_now gate 10.8.0.1 gate-b 10.9.0.1) == gate && $(cat "$d/pinged") == 10.8.0.1 ]]
+asked 10.9.0.1; [[ $(ks_names_now gate 10.8.0.1 gate-b 10.9.0.1) == gate-b && $(paste -sd" " "$d/pinged") == "10.8.0.1 10.9.0.1" ]]
+asked; [[ $(ks_names_now gate 10.8.0.1 gate-b 10.9.0.1) == gate ]]                  # none answers: the first
+asked; [[ $(ks_names_now gate 10.8.0.1) == gate && ! -s $d/pinged ]]                 # one master: no ping at all
+[[ -z $(ks_names_now) ]]
+
+# the view written into the names folder dnsmasq reads (ks_names_write VIEW DIR [ZONE]), only when the bundle says
+# how this machine answers
+dir=$d/stack/km-pihole/names; out=$dir/zone.hosts
+[[ -z $(ks_names_write "" "$dir" "$z") && ! -e $out ]]                               # no view: nothing
+asked
+ks_names_write "gateway home 192.168.1.6/24" "$dir" "$z" >/dev/null                  # (one from before: no masters)
 [[ $(head -n 1 "$out") == "# kiwi-stack names: "* && $(tail -n +2 "$out") == "$home" && $(stat -c %a "$out") == 644 ]]
-[[ $(ls -A "$d/stack/km-pihole/names") == zone.hosts ]]                         # (no file of its own left beside it)
+[[ $(ls -A "$dir") == zone.hosts ]]                                                 # (no file of its own left beside it)
+[[ $(ks_names_write "gateway home 192.168.1.0/24 gate 10.8.0.1" "$dir" "$z") == *"answered here from the zone, in gate'"'"'s range" ]]
+[[ $(tail -n +2 "$out") == "$home" && ! -s $d/pinged ]]                              # one master: asked nothing
 inode=$(stat -c %i "$out")
-[[ -z $(STACK_NAMES_VIEW="gateway home 192.168.1.6/24" names "$z") && $(stat -c %i "$out") == "$inode" ]]   # the same: left alone
-STACK_NAMES_VIEW="master gate" NAMES_ZONE=$z names >/dev/null                   # (the agent'"'"'s copy, by default)
-[[ $(tail -n +2 "$out") == "$(names_view "$z" gate "" "")" ]]
+[[ -z $(ks_names_write "gateway home 192.168.1.0/24 gate 10.8.0.1" "$dir" "$z") && $(stat -c %i "$out") == "$inode" ]]   # the same: left alone
+# two masters: the range of the first that answers now
+asked 10.9.0.1
+[[ $(ks_names_write "gateway home 192.168.1.0/24 gate 10.8.0.1 gate-b 10.9.0.1" "$dir" "$z") == *"in gate-b'"'"'s range" ]]
+[[ $(tail -n +2 "$out") == "$homeb" && $(head -n 1 "$out") == *"in gate-b'"'"'s range" ]]
+asked 10.8.0.1 10.9.0.1; ks_names_write "gateway home 192.168.1.0/24 gate 10.8.0.1 gate-b 10.9.0.1" "$dir" "$z" >/dev/null
+[[ $(tail -n +2 "$out") == "$home" ]]
+KS_NAMES_ZONE=$z ks_names_write "master gate" "$dir" >/dev/null                       # (the agent'"'"'s copy, by default)
+[[ $(tail -n +2 "$out") == "$gate" ]]
 # not one it knows, another format, no zone, no names folder: it fails, and the view there stays
-for bad in "gateway home" "gateway home 192.168.1.6" "gateway h\$x 192.168.1.6/24" "master" "master ../x" "standby gate" 1; do
-    if STACK_NAMES_VIEW=$bad names "$z" 2>/dev/null; then echo "STACK_NAMES_VIEW=$bad must fail"; exit 1; fi
+for bad in "gateway home" "gateway home 192.168.1.6" "gateway h\$x 192.168.1.6/24" "gateway home 192.168.1.0/24 gate" \
+        "gateway home 192.168.1.0/24 gate 10.8.0.1;x" "gateway home 192.168.1.0/24 ../x 10.8.0.1" "master" "master ../x" \
+        "master gate gate-b" "standby gate" 1; do
+    if ks_names_write "$bad" "$dir" "$z" 2>"$d/said"; then echo "the view $bad must fail"; exit 1; fi
+    grep -q "is not one this kiwi-stack knows" "$d/said" || { echo "the view $bad: not said"; exit 1; }
 done
-if STACK_NAMES_VIEW="master gate" names "$d/other.tsv" 2>/dev/null; then echo "a zone of another format must fail"; exit 1; fi
-if STACK_NAMES_VIEW="master gate" names "$d/none.tsv" 2>/dev/null; then echo "no zone must fail"; exit 1; fi
-if STACK_NAMES_VIEW="master gate" STACK_PREFIX=kn names "$z" 2>/dev/null; then echo "no names folder must fail"; exit 1; fi
-[[ $(tail -n +2 "$out") == "$(names_view "$z" gate "" "")" && $(ls -A "$d/stack/km-pihole/names") == zone.hosts ]]
+if ks_names_write "master gate" "$dir" "$d/other.tsv" 2>/dev/null; then echo "a zone of another format must fail"; exit 1; fi
+if ks_names_write "master gate" "$dir" "$d/none.tsv" 2>"$d/said"; then echo "no zone must fail"; exit 1; fi
+grep -q "no zone on this machine yet" "$d/said"
+if ks_names_write "master gate" "$d/stack/kn-pihole/names" "$z" 2>"$d/said"; then echo "no names folder must fail"; exit 1; fi
+grep -q "no names folder of a dns part" "$d/said"
+[[ $(tail -n +2 "$out") == "$gate" && $(ls -A "$dir") == zone.hosts ]]
 # switched off again: the view goes (dnsmasq never has both an address from the zone and another)
-[[ $(STACK_NAMES_VIEW= names "$z") == *"no longer answers from the zone" && ! -e $out ]]
+[[ $(ks_names_write "" "$dir" "$z") == *"no longer answers from the zone" && ! -e $out ]]
+[[ -z $(ks_names_write "" "$dir" "$z") ]]
+
+# an apply (ks_stack_unpack): the view before its files where it answers from the zone, a view it no longer answers
+# from goes after them, never none; and it never stops the apply
+KS_STACK_DIR=$d/stack KS_STACK_PREFIX=km KS_NAMES_ZONE=$z
+ks_say() { echo ":: $*"; }
+KS_STACK_NAMES_VIEW="master gate"; [[ $(ks_stack_names before) == ":: the network'"'"'s names: 13 answered here from the zone, in gate'"'"'s range" ]]
+[[ $(tail -n +2 "$out") == "$gate" && -z $(ks_stack_names after) ]]
+KS_STACK_NAMES_VIEW=; [[ -z $(ks_stack_names before) && -e $out ]]                   # back to the records: kept until
+[[ $(ks_stack_names after) == *"no longer answers from the zone" && ! -e $out ]]    # the files have them again
+[[ -z $(ks_stack_names after) ]]
+KS_STACK_NAMES_VIEW="master gate" KS_NAMES_ZONE=$d/none.tsv
+[[ -z $(ks_stack_names before 2>&1) && ! -e $out ]]                                  # no zone here yet: nothing before,
+ks_stack_names after 2>"$d/said"; grep -q "^warning: kiwi-stack: no zone on this machine yet" "$d/said"   # a warning after
+KS_NAMES_ZONE=$z KS_STACK_PREFIX=kn
+[[ -z $(KS_STACK_NAMES_VIEW= ks_stack_names after 2>&1) ]]                           # a machine without a dns part
 '
-# `kiwi-stack names` is a verb, and runs without lib.sh: it calls no function only lib.sh has
+# `kiwi-stack names [ZONE]`: a verb, a thin wrapper around the library (STACK_NAMES_VIEW of the stack.env its apply wrote)
 grep -q '^if \[\[ ${1:-} == names \]\]; then$' kiwi-stack || { echo "names is not a verb"; exit 1; }
-block=$(sed -n '/^names_view() {/,/^}/p; /^names() {/,/^}/p' kiwi-stack)
+block=$(sed -n '/^if \[\[ ${1:-} == names \]\]; then$/,/^fi$/p' kiwi-stack)
+grep -q 'KIWI_STACK_LIB' <<<"$block" || { echo "the names verb must read the library"; exit 1; }
 for f in $(grep -o 'ks_[a-z_]*' <<<"$block" | sort -u); do
-    grep -q "^$f()" kiwi-stack || { echo "the names verb calls $f, which only lib.sh has"; exit 1; }
+    grep -q "^$f()" lib.sh || { echo "the names verb calls $f, which lib.sh does not have"; exit 1; }
 done
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+d=$KS_TMP/verb; mkdir -p "$d/stack/km-pihole/names"
+printf "kiwi-zone\t1\tkiwi\tgate\nA\tgate.kiwi\t-\t-\t-\t10.8.0.1\nA\tm1.kiwi\t192.168.1.6\thome\t-\t10.8.0.6\n" > "$d/zone.tsv"
+sed "s|/etc/kiwi-server/stack.env|$d/stack.env|g" kiwi-stack > "$d/kiwi-stack"
+on() { printf "STACK_DIR=%s\nSTACK_PREFIX=km\nSTACK_RUNTIME=podman\nSTACK_NAMES_VIEW=\"%s\"\n" "$d/stack" "$1" > "$d/stack.env"; }
+on "gateway home 192.168.1.0/24 gate 10.8.0.1"
+KIWI_STACK_LIB=$PWD/lib.sh bash "$d/kiwi-stack" names "$d/zone.tsv" >/dev/null
+[[ $(tail -n +2 "$d/stack/km-pihole/names/zone.hosts") == "10.8.0.1 gate.kiwi"$'"'"'\n'"'"'"192.168.1.6 m1.kiwi" ]]
+on ""
+[[ $(KIWI_STACK_LIB=$PWD/lib.sh bash "$d/kiwi-stack" names "$d/zone.tsv") == *"no longer answers from the zone" ]]
+[[ ! -e $d/stack/km-pihole/names/zone.hosts ]]
+on "master"
+if KIWI_STACK_LIB=$PWD/lib.sh bash "$d/kiwi-stack" names "$d/zone.tsv" 2>/dev/null; then echo "kiwi-stack names: a bad view must fail"; exit 1; fi
+if KIWI_STACK_LIB=$d/nothing bash "$d/kiwi-stack" names "$d/zone.tsv" 2>/dev/null; then echo "kiwi-stack names without its library must fail"; exit 1; fi
+'
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
 set -euo pipefail
@@ -1134,6 +1217,8 @@ set -euo pipefail
 [[ -z $(ks_stack_names_view) ]]
 eval "STACK_NAMES_VIEW=\"$(KS_STACK_NAMES_VIEW="gateway home 192.168.1.6/24" ks_stack_names_view)\""
 [[ $STACK_NAMES_VIEW == "gateway home 192.168.1.6/24" ]]
+eval "STACK_NAMES_VIEW=\"$(KS_STACK_NAMES_VIEW="gateway home 192.168.1.0/24 gate 10.8.0.1 gate-b 10.9.0.1" ks_stack_names_view)\""
+[[ $STACK_NAMES_VIEW == "gateway home 192.168.1.0/24 gate 10.8.0.1 gate-b 10.9.0.1" ]]
 for bad in "master \$(reboot)" "master \`x\`" "master a\"b" "master a;b"; do
     [[ -z $(KS_STACK_NAMES_VIEW=$bad ks_stack_names_view 2>/dev/null) ]] || { echo "KS_STACK_NAMES_VIEW=$bad must be left out"; exit 1; }
 done

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.75 — a DNS server answers the network's names from its zone
+
+- `ks_stack_names` (lib.sh): a master's Pi-hole or a gateway's dns part that kiwi-server has moved (`KS_STACK_NAMES_VIEW`) gets the network's names as `names/zone.hosts` from the zone the machine's agent holds: a master its own column, a gateway its site's LAN addresses and the first master that answers. Written before the records go and removed only after they are back: no gap. Duplicate names: the last line wins. `kiwi-stack names` is a thin wrapper around it. kiwi-server backlog 4 (engine step 3, PR 5).
+
 ## 0.9.74 — known noise in the log silenced, and listed
 
 - At every apply, two known messages are tested on the program that writes them, and silenced only while it still does:
