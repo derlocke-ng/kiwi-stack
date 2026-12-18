@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.78 — one start after a switchover
+
+- `ks_nameless`: a quadlet that differs only in its `[Install]` lines is the same container. A warm standby's has none; the apply after a switchover added them and restarted every container of the app, which had just started (Nextcloud: uploads refused for 54 s, now 34 s).
+
 ## 0.9.77 — shellcheck's array warning
 
 - `ks_names_resolved`: its list of the old name servers is called `upstream`, not `was` (another function's string): newer shellcheck saw one array, and every role script failed its check.
