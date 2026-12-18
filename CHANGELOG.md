@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.79 — a postponed update starts nothing
+
+- On a Docker machine, an update that a registry was away for said that the running containers stay, and then ran `compose up`: images that had come before the registry went away were started beside the old others. It ends there now and is tried again in 6 hours.
+
 ## 0.9.78 — one start after a switchover
 
 - `ks_nameless`: a quadlet that differs only in its `[Install]` lines is the same container. A warm standby's has none; the apply after a switchover added them and restarted every container of the app, which had just started (Nextcloud: uploads refused for 54 s, now 34 s).

@@ -1813,7 +1813,8 @@ rm -f "$KS_WENT_BACK"; echo "kn-web web:1 w2 w8 2026-12-01T00:00:00Z back unheal
 registry db:1 d3; date > "$KS_POSTPONED"
 ( KS_UPDATE_WAITS="0 0"
   podman() { if [[ "$1 ${2:-}" == "auto-update --dry-run" ]]; then echo "Error: pinging container registry docker.io: dial tcp: i/o timeout" >&2; return 125; fi; fake podman "$@"; }
-  docker() { if [[ "$1 ${2:-} ${4:-}" == "compose --file pull" ]]; then echo "Error: dial tcp: i/o timeout" >&2; return 1; fi; fake docker "$@"; }
+  # (one image had come before the registry went away: nothing starts it, the running containers stay)
+  docker() { if [[ "$1 ${2:-} ${4:-}" == "compose --file pull" ]]; then here db:1 d3; echo "Error: dial tcp: i/o timeout" >&2; return 1; fi; fake docker "$@"; }
   update > "$F/out" 2>&1; grep -v '^Error' "$F/out"; echo "exit $UPDATE_RC, runs $(runs kn-db), postponed: $([[ -e $KS_POSTPONED ]] && echo yes || echo no), $(notes)" )
 rm -f "$KS_POSTPONED"; slept >/dev/null
 echo "-- two containers of one image name; one went back from the image the registry still has"
