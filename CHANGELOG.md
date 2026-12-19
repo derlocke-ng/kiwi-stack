@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.81 — a status looks once
+
+- `kiwi-stack status` asked for a minute whether a stopped service came back. It looks once now and answers within a second or two; `verify` and an apply ask again as before.
+
 ## 0.9.80 — an apply waits for a restore
 
 - `kiwi-stack verify` waits while apps are being restored from the backup (15 minutes at most) and looks again when that is done. An apply that ran at the same time failed because they were stopped for it.
