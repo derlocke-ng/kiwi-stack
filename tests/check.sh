@@ -323,6 +323,10 @@ the others are running" ]] || { echo "verify on a loop from before said: $said";
 printf "kn-up a running -\nkn-loop b running -\n" > "$KS_VERIFY_SNAPSHOT"
 if said=$(verify 2>&1); then echo "one this apply brought down must fail it"; exit 1; fi
 [[ $said == "not running: kn-loop (activating)" ]] || { echo "verify on one brought down said: $said"; exit 1; }
+# a status looks once: nothing waited for
+( sleep() { echo waited; }; KS_VERIFY_TRIES=4
+  said=$(verify now 2>&1 || true); [[ $said != *waited* && $said == *"not running: kn-loop"* ]] || { echo "verify now said: $said"; exit 1; }
+  said=$(verify 2>&1 || true); [[ $(grep -c waited <<<"$said") == 3 ]] || { echo "verify no longer asks again: $said"; exit 1; } ) || exit 1
 '
 # a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
 bash -c '
