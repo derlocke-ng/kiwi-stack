@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- An app whose restore broke off stays down, also through an apply, an update and a restart (kiwi-modules 0.215.0 decides it): `docker compose up` leaves it out, and `status` and `verify` say why it is down.
+
 ## 0.9.81 — a status looks once
 
 - `kiwi-stack status` asked for a minute whether a stopped service came back. It looks once now and answers within a second or two; `verify` and an apply ask again as before.

@@ -1656,7 +1656,7 @@ cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
 F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead"
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock
-eval "$(sed -n "/^compose() {/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
@@ -1905,4 +1905,26 @@ for rt in podman docker; do
     want=$("expect_$rt")
     [[ $out == "$want" ]] || { echo "health ($rt):"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 done
+# an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
+cat > "$tmp/kept.sh" <<'EOF'
+set -euo pipefail
+eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
+from_before() { return 1; }
+wait_well() { :; }
+docker() { case $1 in compose) echo "docker $*" ;; inspect) [[ ${!#} == kn-web ]] && echo running || echo exited ;; esac; }
+up_all
+mkdir -p "$1/kiwi/backup/not-back"; printf 'kn-paperless\nkn-paperless-db\n' > "$1/kiwi/backup/not-back/paperless"
+echo kn-gone > "$1/kiwi/backup/not-back/gone"          # (an app that left meanwhile: compose does not know it)
+up_all
+verify now 2>&1 || echo "exit $?"
+EOF
+out=$(bash "$tmp/kept.sh" "$tmp/kept" 2>&1) || { echo "kept down ended early:"; echo "$out"; exit 1; }
+want="docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans
+docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans --scale=kn-paperless=0 --scale=kn-paperless-db=0
+kept down: kn-paperless, kn-paperless-db: the restore of paperless broke off (kiwi-stack restore paperless)
+not running: kn-paperless (exited)
+not running: kn-paperless-db (exited)
+exit 1"
+[[ $out == "$want" ]] || { echo "kept down:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 echo "kiwi-stack checks: ok"
