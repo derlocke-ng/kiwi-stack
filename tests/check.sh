@@ -495,6 +495,14 @@ STACK_UNITS="km-acme.timer km-broken.service"
 systemctl() { case $1 in is-failed) [[ ${3:-} == km-broken.service ]] ;; status) echo "status ${*:2}" ;; esac; }
 unit_status')
 [[ $out == $'status --no-pager -n 0 km-acme.timer\nstatus --no-pager -n 10 km-broken.service' ]]
+# the stack's stop waits for its own units, but not for one that systemd stops after the stack (kn-mesh): that one waits
+# for this very stop, and a restart took 90 seconds longer
+out=$(bash -c "$(sed -n '/^host_units_stop() {/,/^}/p' kiwi-stack)"'
+STACK_UNITS="kn-backup.timer kn-mesh.service"
+systemctl() { if [[ $1 == show ]]; then if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; else echo shutdown.target; fi; else echo "$*"; fi; }
+host_units_stop')
+[[ $out == $'stop kn-backup.timer\nstop --no-block kn-mesh.service' ]]
+[[ $(grep -c "own_dns off; host_units_stop;" kiwi-stack) == 2 ]]
 # the backup before an update asks the backup module for a backup (its script wants the verb:
 # without it, it prints its usage and every update stopped, 0.9.31)
 backup_first=$(sed -n '/^backup_first() {/,/^}/p' kiwi-stack)
