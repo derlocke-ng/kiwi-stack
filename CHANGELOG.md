@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.82 — an app whose restore broke off stays down
 
 - An app whose restore broke off stays down, also through an apply, an update and a restart (kiwi-modules 0.215.0 decides it): `docker compose up` leaves it out, and `status` and `verify` say why it is down.
 
