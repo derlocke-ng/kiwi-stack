@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.83 — a restart takes 90 seconds less
 
 - **A restart takes 90 seconds less:** on a machine with plain WireGuard the stack's stop waited for the VPN, whose stop waits for the stack, until systemd gave up. `systemctl stop kiwi-stack` hung the same way.
 - **No update without its backup:** a machine that has the backup app and lost `kiwi/backup.sh` updated without a backup and without a word. It stops now and says what brings the script back. When an apply ran between that backup and the update, there is a second one.
