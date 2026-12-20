@@ -1915,6 +1915,7 @@ wait_well() { :; }
 docker() { case $1 in compose) echo "docker $*" ;; inspect) [[ ${!#} == kn-web ]] && echo running || echo exited ;; esac; }
 up_all
 mkdir -p "$1/kiwi/backup/not-back"; printf 'kn-paperless\nkn-paperless-db\n' > "$1/kiwi/backup/not-back/paperless"
+echo kn-gone > "$1/kiwi/backup/not-back/gone"          # (an app that left meanwhile: compose does not know it)
 up_all
 verify now 2>&1 || echo "exit $?"
 EOF

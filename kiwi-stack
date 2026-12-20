@@ -129,8 +129,10 @@ compose() { docker compose --file "$STACK_DIR/docker-compose.yml" "$@"; }
 # backup.sh, keep_down): its services, by the files it leaves. podman: their units are masked; docker: a compose up leaves
 # them out (--scale NAME=0).
 up_all() { # docker: every service of the stack, but those
-    local kept=()
-    mapfile -t kept < <(sed 's/.*/--scale=&=0/' "$STACK_DIR"/kiwi/backup/not-back/* 2>/dev/null)
+    local s kept=()
+    for s in $STACK_SERVICES; do        # (only what is in the stack now: compose refuses a name it does not know, and starts nothing)
+        ! grep -qxF -- "$s" "$STACK_DIR"/kiwi/backup/not-back/* 2>/dev/null || kept+=("--scale=$s=0")
+    done
     compose up --detach --remove-orphans "${kept[@]}"
 }
 units() { local s; for s in $STACK_SERVICES; do printf '%s.service\n' "$s"; done; }
@@ -787,7 +789,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
     # Asked again for a minute: a restarted container's network is followed by the
     # containers sharing it a few seconds later (BindsTo), and the first look caught them
     # stopped (an apply that changed the WireGuard server failed, found with federation)
-    local s down=() was=() asleep=() up=() off=() state tries=${KS_VERIFY_TRIES:-13}
+    local s name down=() was=() asleep=() up=() off=() state tries=${KS_VERIFY_TRIES:-13}
     # (status too looked for a minute when a service was stopped: kiwi-server gave up on the machine's answer before its end,
     # and its page said that no role had been applied there, 19 Dec 2026)
     if [[ ${1:-} == now ]]; then tries=1; fi
@@ -816,7 +818,8 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
     done
     # (kept down after a restore that broke off: said, so that nobody starts it by hand on half of its data)
     for state in "${STACK_DIR:-}"/kiwi/backup/not-back/*; do
-        [[ ! -s $state ]] || echo "kept down: $(tr '\n' ' ' < "$state" | sed 's/ $//; s/ /, /g'): the restore of ${state##*/} broke off (kiwi-stack restore ${state##*/})" >&2
+        name=''; [[ ! -s $state ]] || read -r name < "$state"
+        [[ " $STACK_SERVICES " != *" ${name:-/} "* ]] || echo "kept down: $(tr '\n' ' ' < "$state" | sed 's/ $//; s/ /, /g'): the restore of ${state##*/} broke off (kiwi-stack restore ${state##*/})" >&2
     done
     # one that was between two of its restarts, or failed, when the apply began: named, and the apply goes on
     if (( ${#was[@]} )); then printf 'not running, from before this apply: %s\n' "${was[@]}" >&2; fi
@@ -828,7 +831,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
     # may take (KS_HEALTH_WAIT at most, 300 s); "unhealthy" fails, with the last thing its check said
     # An apply asks with the stack as it was at its start (from_before): one it did not touch, or one not well already
     # then (a part in a loop of restarts), is named and that apply goes on; one it made, started or restarted fails it
-    local line name why id detail said before sick=0 lines=()
+    local line why id detail said before sick=0 lines=()
     if (( ${#up[@]} )); then mapfile -t lines < <(wait_well "${1:-verify}" "${up[@]}"); fi
     for line in "${lines[@]}"; do
         read -r name why id detail <<<"$line" || continue
