@@ -1163,7 +1163,8 @@ update_verb() {   # [--go-back NAME | --forget NAME]
     backup_first || { rm -f "$began"; exit 1; }     # (before the lock: a long backup does not hold an apply back)
     apply_lock again || { rm -f "$began"; exit 75; }     # (75: kiwi-stack-update.service counts it as done; it runs again in 6 h)
     # an apply ran in between: what it changed is not in that backup. Once more, now that none can; it stores only what changed
-    if [[ ${KS_STACK_ENV:-/etc/kiwi-server/stack.env} -nt $began ]]; then
+    # (the mark every apply leaves; stack.env alone is not written when nothing in it changed: a review, 20 Dec 2026)
+    if [[ ${KS_APPLIED:-/run/kiwi-stack/applied} -nt $began || ${KS_STACK_ENV:-/etc/kiwi-server/stack.env} -nt $began ]]; then
         echo "an apply ran during the backup"
         backup_first || { rm -f "$began"; exit 1; }
     fi

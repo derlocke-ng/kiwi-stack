@@ -447,6 +447,8 @@ podman() {
         "pull -q") echo "podman $*" >> "$log"; (( pulls )) || [[ $3 == *@sha256:0ld ]] ;;
         "ps -a") if [[ $4 == *Image}}* ]]; then echo "km-nginx 333333333333 docker.io/library/nginx:1"
                  else printf "%s\n" "km-nginx 333333333333" "km-pihole 222222222222" "other 444444444444"; fi ;;
+        # (the old image is gone, unless another container uses it: tag=1)
+        "tag 333333333333") echo "podman $*" >> "$log"; (( ${tag:-0} )) ;;
         *) echo "podman $*" >> "$log" ;;
     esac
 }
@@ -466,21 +468,33 @@ if grep -q "systemctl\|rmi\|podman rm" "$log"; then echo "stopped with the regis
 grep -q "km-nginx keeps the image it has" "$log.said"
 registry=1; avail=900000000; room            # 94 % full, and room for both all the same: pulled beside it, nothing stops
 [[ ! -s $log ]]
-avail=55000000; pulls=0; room                # the pull broke: the old image again, under the new name its quadlet has
+avail=55000000; pulls=0; tag=0; room         # the pull broke: the old image again, under the new name its quadlet has
 grep -q "podman pull -q docker.io/library/nginx@sha256:0ld" "$log"
 grep -q "podman tag docker.io/library/nginx@sha256:0ld docker.io/library/nginx:1-alpine" "$log"
 grep -q "runs on its earlier image again" "$log.said"
+tag=1; room                                  # ...still here, another container uses it: no registry is asked for it
+grep -q "runs on its earlier image again" "$log.said"
+if grep -q "@sha256:0ld" "$log"; then exit 1; fi
+tag=0
 df() { printf "Use%%\n 50%%\n"; }; pulls=1
 room
 [[ ! -s $log ]]                              # room enough: nothing stops
 # an image that cannot be pulled and is not here: its container goes on with the one it has, if that is the same software
-: > "$log"
+tag=1; : > "$log"
 ks_earlier_image docker.io/library/nginx:1-alpine > "$log.said" 2>&1
 grep -qx "podman tag 333333333333 docker.io/library/nginx:1-alpine" "$log"
 grep -q "km-nginx goes on with the image it has (docker.io/library/nginx:1)" "$log.said"
 : > "$log"
 if ks_earlier_image docker.io/pihole/pihole:latest >/dev/null 2>&1; then exit 1; fi
 [[ ! -s $log ]]
+# two that ran different versions of it: neither gets the other one'"'"'s image
+printf "[Container]\nImage=docker.io/library/redis:8.2\n" | tee "$Q/kn-a.container" > "$Q/kn-b.container"
+KS_STACK_SERVICES=(kn-a kn-b)
+podman() { case "$1 $2" in "ps -a") printf "%s\n" "kn-a 777 docker.io/library/redis:7" "kn-b ${B:-888} docker.io/library/redis:8" ;; *) echo "podman $*" >> "$log" ;; esac; }
+if ks_earlier_image docker.io/library/redis:8.2 >/dev/null 2>&1; then exit 1; fi
+[[ ! -s $log ]]
+B=777; ks_earlier_image docker.io/library/redis:8.2 >/dev/null 2>&1
+[[ $(cat "$log") == "podman tag 777 docker.io/library/redis:8.2" ]]
 ks_same_repo localhost:5000/a/b:1 localhost:5000/a/b@sha256:12
 if ks_same_repo docker.io/library/nginx:1 docker.io/library/caddy:1; then exit 1; fi
 if ks_same_repo localhost:5000/nginx localhost:5001/nginx; then exit 1; fi
@@ -519,9 +533,9 @@ if out=$(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-acme.timer kn-backup.timer" bash -c 
 # an apply between that backup and the update's lock: a backup once more, under the lock; none: one is enough
 uv=$(sed -n '/^update_verb() {/,/^}/p' kiwi-stack)
 for when in none apply; do
-    out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e"; KS_STACK_ENV=$e STACK_RUNTIME=podman
+    out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e" "$e.mark"; KS_STACK_ENV=$e KS_APPLIED=$e.mark STACK_RUNTIME=podman
 backup_first() { echo backup; }; update_podman() { echo update; }
-apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e"; echo lock; }
+apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e.mark"; echo lock; }
 '"$uv"$'\nupdate_verb')
     case $when in none) [[ $out == $'backup\nlock\nupdate' ]] ;; apply) [[ $out == $'backup\nlock\nan apply ran during the backup\nbackup\nupdate' ]] ;; esac
 done
