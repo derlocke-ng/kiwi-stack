@@ -423,36 +423,67 @@ unset KS_STACK_VLANS
 [[ -z $(ks_vlan_lines) ]]
 bash -n <<<"$KS_VLANS_UP"
 '
-# room for a changed image on a full disk: only a container of the stack whose image it no longer names goes
-bash -c '
+# room for a changed image on a full disk: only a container of the stack whose image it no longer names goes, and only
+# when both images do not fit and the registry has the new one (a review, 20 Dec 2026: a registry away took the app)
+mkdir -p "$tmp/room"
+printf '[Container]\nImage=docker.io/library/nginx:1-alpine\n' > "$tmp/room/km-nginx.container"
+printf '[Container]\nImage=docker.io/pihole/pihole:latest\n' > "$tmp/room/km-pihole.container"
+Q=$tmp/room L=$tmp/room/log bash -c '
 set -euo pipefail
 . ./lib.sh
-log=$(mktemp)
+KS_QUADLET_DIR=$Q; log=$L; avail=55000000; registry=1; pulls=1
 podman() {
     case "$1 $2" in
         "info --format") echo /var/lib/containers/storage ;;
         # as podman shows them: inspect all 64 hex digits, ps the first 12
-        "image inspect") case $5 in
+        "image inspect") case "$4 $5" in
+            *Size*) echo 190000000 ;;
+            *RepoDigests*) echo docker.io/library/nginx@sha256:0ld ;;
             *nginx:1-alpine) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
             *pihole*) echo 2222222222222222222222222222222222222222222222222222222222222222 ;;
             *) return 1 ;; esac ;;
-        "ps -a") printf "%s\n" "km-nginx 333333333333" "km-pihole 222222222222" "other 444444444444" ;;
+        "image exists") [[ $3 != *alpine ]] ;;
+        "manifest inspect") echo "ask $3" >> "$log"; (( registry )) ;;
+        "pull -q") echo "podman $*" >> "$log"; (( pulls )) || [[ $3 == *@sha256:0ld ]] ;;
+        "ps -a") if [[ $4 == *Image}}* ]]; then echo "km-nginx 333333333333 docker.io/library/nginx:1"
+                 else printf "%s\n" "km-nginx 333333333333" "km-pihole 222222222222" "other 444444444444"; fi ;;
         *) echo "podman $*" >> "$log" ;;
     esac
 }
 systemctl() { echo "systemctl $*" >> "$log"; }
-df() { printf "Use%%\n 94%%\n"; }
+df() { case "$*" in *avail*) printf "Avail\n$avail\n" ;; *) printf "Use%%\n 94%%\n" ;; esac; }
 KS_STACK_RUNTIME=podman
 KS_STACK_IMAGES=(docker.io/library/nginx:1-alpine docker.io/pihole/pihole:latest)
 KS_STACK_SERVICES=(km-nginx km-pihole)
-ks_stack_make_room docker.io/library/nginx:1-alpine >/dev/null
+room() { : > "$log"; ks_stack_make_room docker.io/library/nginx:1-alpine > "$log.said" 2>&1; }
+room
 grep -q "systemctl stop km-nginx.service" "$log"
 grep -q "podman rmi 333333333333" "$log"
-if grep -q "pihole\|other" "$log"; then exit 1; fi    # on an image the stack names, or not the stack'"'"'s: stays
-df() { printf "Use%%\n 50%%\n"; }
-: > "$log"
-ks_stack_make_room docker.io/library/nginx:1-alpine >/dev/null
+grep -q "podman pull -q docker.io/library/nginx:1-alpine" "$log"
+if grep -q "pihole\|other\|podman tag" "$log"; then exit 1; fi    # on an image the stack names, or not the stack'"'"'s: stays
+registry=0; room                             # the registry is away: it runs on, and says why
+if grep -q "systemctl\|rmi\|podman rm" "$log"; then echo "stopped with the registry away" >&2; exit 1; fi
+grep -q "km-nginx keeps the image it has" "$log.said"
+registry=1; avail=900000000; room            # 94 % full, and room for both all the same: pulled beside it, nothing stops
+[[ ! -s $log ]]
+avail=55000000; pulls=0; room                # the pull broke: the old image again, under the new name its quadlet has
+grep -q "podman pull -q docker.io/library/nginx@sha256:0ld" "$log"
+grep -q "podman tag docker.io/library/nginx@sha256:0ld docker.io/library/nginx:1-alpine" "$log"
+grep -q "runs on its earlier image again" "$log.said"
+df() { printf "Use%%\n 50%%\n"; }; pulls=1
+room
 [[ ! -s $log ]]                              # room enough: nothing stops
+# an image that cannot be pulled and is not here: its container goes on with the one it has, if that is the same software
+: > "$log"
+ks_earlier_image docker.io/library/nginx:1-alpine > "$log.said" 2>&1
+grep -qx "podman tag 333333333333 docker.io/library/nginx:1-alpine" "$log"
+grep -q "km-nginx goes on with the image it has (docker.io/library/nginx:1)" "$log.said"
+: > "$log"
+if ks_earlier_image docker.io/pihole/pihole:latest >/dev/null 2>&1; then exit 1; fi
+[[ ! -s $log ]]
+ks_same_repo localhost:5000/a/b:1 localhost:5000/a/b@sha256:12
+if ks_same_repo docker.io/library/nginx:1 docker.io/library/caddy:1; then exit 1; fi
+if ks_same_repo localhost:5000/nginx localhost:5001/nginx; then exit 1; fi
 '
 # the status leaves out conmon's cgroups notes, nothing else
 out=$(printf '%s\n' "Nov 19 04:16:22 papaya.home conmon[2479452]: conmon c8b6188d0921 <nwarn>: Failed to open cgroups file: /sys/fs/cgroup/x/memory.events" \
@@ -471,6 +502,21 @@ mkdir -p "$tmp/bf/kiwi"
 printf '#!/bin/sh\n[ "$1" = backup ] || { echo "usage: ..." >&2; exit 1; }\necho made\n' > "$tmp/bf/kiwi/backup.sh"
 chmod +x "$tmp/bf/kiwi/backup.sh"
 [[ $(STACK_DIR=$tmp/bf bash -c "$backup_first"$'\nbackup_first') == $'a backup first\nmade' ]]
+# its script gone from a machine that has the app (its timer is the stack's): no update without a backup, and it says so
+mkdir -p "$tmp/bf2"
+if out=$(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-acme.timer kn-backup.timer" bash -c "$backup_first"$'\nbackup_first' 2>&1); then exit 1; fi
+[[ $out == *"Nothing was updated"* ]]
+[[ -z $(STACK_DIR=$tmp/bf2 STACK_UNITS="km-acme.timer kn-backup-offsite.timer" bash -c "$backup_first"$'\nbackup_first' 2>&1) ]]      # a machine without it
+[[ -z $(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-backup.timer" KIWI_UPDATE_NO_BACKUP=1 bash -c "$backup_first"$'\nbackup_first' 2>&1) ]]
+# an apply between that backup and the update's lock: a backup once more, under the lock; none: one is enough
+uv=$(sed -n '/^update_verb() {/,/^}/p' kiwi-stack)
+for when in none apply; do
+    out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e"; KS_STACK_ENV=$e STACK_RUNTIME=podman
+backup_first() { echo backup; }; update_podman() { echo update; }
+apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e"; echo lock; }
+'"$uv"$'\nupdate_verb')
+    case $when in none) [[ $out == $'backup\nlock\nupdate' ]] ;; apply) [[ $out == $'backup\nlock\nan apply ran during the backup\nbackup\nupdate' ]] ;; esac
+done
 # firewalld: a port goes into the permanent and the running configuration, one already there is
 # left alone, and nothing reloads (a reload dropped the stack network from the trusted sources and
 # the containers lost their DNS, 0.9.34); the stack's subnets, read from its quadlets, are kept

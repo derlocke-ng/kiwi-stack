@@ -943,7 +943,14 @@ vpn_restart() {
 # a backup before an update (the owner, 22 Nov 2026: "we backup before updates"): an update that
 # breaks a part leaves data as it was a moment before. A failed backup: nothing is updated
 backup_first() {
-    [[ -x $STACK_DIR/kiwi/backup.sh && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || return 0
+    [[ ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || return 0
+    if [[ ! -x $STACK_DIR/kiwi/backup.sh ]]; then
+        # a machine without the backup app (a master) updates without one. One that has it, its timer says, and lost the
+        # script would have updated without a backup and without a word (a review, 20 Dec 2026)
+        [[ " ${STACK_UNITS:-} " == *"-backup.timer "* ]] || return 0
+        echo "no backup before the update: $STACK_DIR/kiwi/backup.sh is not there. Nothing was updated; an apply of this machine brings it back" >&2
+        return 1
+    fi
     echo "a backup first"
     "$STACK_DIR/kiwi/backup.sh" backup || { echo "the backup before the update failed: nothing was updated (kiwi-stack backup says why)" >&2; return 1; }
 }
@@ -1139,8 +1146,15 @@ update_verb() {   # [--go-back NAME | --forget NAME]
         --go-back) apply_lock once || exit 75; go_back_by_hand "$2" || UPDATE_RC=1; return 0 ;;
         --forget) apply_lock once || exit 75; forget_note "$2" || exit 1; exit 0 ;;
     esac
-    backup_first || exit 1          # (before the lock: a long backup does not hold an apply back)
-    apply_lock again || exit 75     # (75: kiwi-stack-update.service counts it as done; it runs again in 6 h)
+    local began; began=$(mktemp)
+    backup_first || { rm -f "$began"; exit 1; }     # (before the lock: a long backup does not hold an apply back)
+    apply_lock again || { rm -f "$began"; exit 75; }     # (75: kiwi-stack-update.service counts it as done; it runs again in 6 h)
+    # an apply ran in between: what it changed is not in that backup. Once more, now that none can; it stores only what changed
+    if [[ ${KS_STACK_ENV:-/etc/kiwi-server/stack.env} -nt $began ]]; then
+        echo "an apply ran during the backup"
+        backup_first || { rm -f "$began"; exit 1; }
+    fi
+    rm -f "$began"
     if [[ $STACK_RUNTIME == podman ]]; then update_podman; else update_docker; fi
 }
 if [[ $STACK_RUNTIME == podman ]]; then

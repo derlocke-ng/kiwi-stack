@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **No update without its backup:** a machine that has the backup app and lost `kiwi/backup.sh` updated without a backup and without a word. It stops now and says what brings the script back. When an apply ran between that backup and the update, there is a second one.
+- **A nearly full disk:** from 85 % on, an app whose image changed was stopped and its old image removed before the new one was there. With the registry away the app was gone; on a master in RAM that is the network. Now both images stay when both fit, nothing stops while the registry does not answer, and when the pull breaks off the app runs on its earlier image again.
+- **An image that cannot be pulled** leaves its app on the image it has, when that is the same software.
+
 ## 0.9.82 — an app whose restore broke off stays down
 
 - An app whose restore broke off stays down, also through an apply, an update and a restart (kiwi-modules 0.215.0 decides it): `docker compose up` leaves it out, and `status` and `verify` say why it is down.
