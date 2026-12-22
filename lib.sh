@@ -1539,6 +1539,10 @@ ks_stack_folders() { # DIR USER   — the stack's folders in DIR: the rendered f
     done
 }
 
+ks_seed_before() { # ID   — is it a seed the fleet had before this one, as it says (KS_SEED_FROM)?
+    [[ -n ${1:-} && " ${KS_SEED_FROM:-} " == *" $1 "* ]]
+}
+
 ks_stack_unpack() {
     # Everything the generator rendered (compose file, module configs, gw.sh)
     # is root's: root runs the stack and the host units execute some of these
@@ -1550,8 +1554,9 @@ ks_stack_unpack() {
     if [[ -f $KS_STACK_ENV ]]; then
         local old_seed
         old_seed=$(sed -n 's/^STACK_SEED_ID=//p' "$KS_STACK_ENV")
-        if [[ -n $old_seed && -n ${KS_SEED_ID:-} && $old_seed != "$KS_SEED_ID" && $old_seed == "${KS_SEED_FROM:-}" ]]; then
-            # the fleet replaced its seed and says so: what changed with it are secrets the
+        if [[ -n $old_seed && -n ${KS_SEED_ID:-} && $old_seed != "$KS_SEED_ID" ]] && ks_seed_before "$old_seed"; then
+            # the fleet replaced its seed and says so, by the seeds before this one that a machine may still have
+            # (one that was off or skipped in two rotations has not the last of them): what changed with it are secrets the
             # containers read at every start (the fleet keeps the others as they were), and
             # the containers that read them restart below
             ks_say "the fleet's seed was replaced ($old_seed -> $KS_SEED_ID): the secrets that follow it change now"

@@ -1388,6 +1388,17 @@ upd() { ( set -euo pipefail; . "$d/stack.env"; eval "${block//\"\$0\"/\"$d/kiwi-
 upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; grep -q "^sleep 35" "$d/log"
 '
 grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
+# a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
+bash -c '
+set -euo pipefail
+. ./lib.sh
+known() { ( set +u; KS_SEED_FROM=$1; ks_seed_before "$2" ); }
+known "aaaa11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" bbbb11112222
+for none in "|aaaa11112222" "aaaa11112222|" "aaaa11112222|aaaa1111" "aaaa11112222 bbbb11112222|cccc11112222" "aaaa bbbb|aaaa bbbb x"; do
+    if known "${none%|*}" "${none#*|}"; then echo "a seed the fleet never named was taken: $none"; exit 1; fi
+done
+grep -q "ks_seed_before \"\$old_seed\"; then" lib.sh
+'
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
 set -euo pipefail
