@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Old images go:** after an update or an apply that ended well, kiwi-stack removes the images of the stack's own repositories that no container uses and no image name of the stack points at. The image each container ran before stays, and what a note of an update keeps. A control node held 80 images of its control service, 6.5 of 7.0 GB unused; a master in RAM keeps them in its memory. It says what went and how much room that gave. `kiwi-stack old-images` does it by hand.
+
 ## 0.9.86 — Masters that leave quietly
 
 - **A master that is about to stop answers no ping.** A machine asks its DNS server whether it stops only then. Asked every few seconds, the question went into Pi-hole's log, which keeps 91 days: 48 MB for each machine.
