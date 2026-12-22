@@ -1450,7 +1450,7 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
     # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too,
     # but not one of an app that waits for its backup)
-    [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
+    [[ $KS_STACK_RUNTIME != podman || ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
         [[ " ${noted[*]} ${KS_KEPT[*]} $* " != *" $svc "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
         if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then newer+=("$svc"); fi
