@@ -1515,6 +1515,30 @@ ks_stack_preflight() {
     done
 }
 
+ks_stack_folders() { # DIR USER   — the stack's folders in DIR: the rendered files' are root's, the data's are USER's
+    local dd=$1 u=$2 d
+    for d in "${KS_STACK_DIRS[@]}"; do
+        if [[ $d == /* ]]; then
+            [[ -d $d ]] || install -d -m 0755 -o "$u" -g "$u" "$d"
+        elif [[ -d $dd/$d ]]; then
+            if ks_stack_dir_is_data "$d"; then
+                # its container may own it as another user (Tang's runs as 999): only a directory
+                # an older release left to root becomes the stack user's. Changing the owner of a
+                # running container's data broke it until its next start.
+                # A link is left as it is, and never followed (-h, also when it comes between the two): a container
+                # that is root and may write beside it could have any folder of the machine handed to the stack's user
+                [[ -L $dd/$d || $(stat -c %u "$dd/$d") != 0 ]] || chown -h "$u:$u" "$dd/$d"
+            else   # rendered files live here: root's, writable by nobody else (the Mullvad refresh insists)
+                chown root:root "$dd/$d"; chmod go-w "$dd/$d"
+            fi
+        elif ks_stack_dir_is_data "$d"; then
+            install -d -m 0755 -o "$u" -g "$u" "$dd/$d"
+        else
+            install -d -m 0755 "$dd/$d"
+        fi
+    done
+}
+
 ks_stack_unpack() {
     # Everything the generator rendered (compose file, module configs, gw.sh)
     # is root's: root runs the stack and the host units execute some of these
@@ -1572,24 +1596,7 @@ ks_stack_unpack() {
     u=$KS_STACK_USER
     install -d -m 0755 "$dd"
     chown root:root "$dd"
-    for d in "${KS_STACK_DIRS[@]}"; do
-        if [[ $d == /* ]]; then
-            [[ -d $d ]] || install -d -m 0755 -o "$u" -g "$u" "$d"
-        elif [[ -d $dd/$d ]]; then
-            if ks_stack_dir_is_data "$d"; then
-                # its container may own it as another user (Tang's runs as 999): only a directory
-                # an older release left to root becomes the stack user's. Changing the owner of a
-                # running container's data broke it until its next start.
-                [[ $(stat -c %u "$dd/$d") != 0 ]] || chown "$u:$u" "$dd/$d"
-            else   # rendered files live here: root's, writable by nobody else (the Mullvad refresh insists)
-                chown root:root "$dd/$d"; chmod go-w "$dd/$d"
-            fi
-        elif ks_stack_dir_is_data "$d"; then
-            install -d -m 0755 -o "$u" -g "$u" "$dd/$d"
-        else
-            install -d -m 0755 "$dd/$d"
-        fi
-    done
+    ks_stack_folders "$dd" "$u"
     ks_stack_names before       # (a Pi-hole that answers from the zone: its view before its names file loses the records)
     for entry in "${KS_STACK_FILES[@]}"; do
         rel=${entry%:*}; mode=${entry##*:}

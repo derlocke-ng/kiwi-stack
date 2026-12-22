@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A data folder that is a link is left as it is:** an apply gave the folder behind it to the stack's user. No module of today puts a data folder where a container could swap it (a point the security scan of 20 December left open).
+
 ## 0.9.84 — the weekly update emptied means never
 
 - **Weekly image update emptied means never:** the timer of a machine that had one stayed, and it went on updating every week. The timer goes now, and a retry that waits.
