@@ -24,11 +24,12 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 4. **A backup before a new version.** When the bundle brings another image
    for an app whose data the backup app keeps, that app is backed up first. A
    new version may change the data at its first start, and an older version
-   cannot open it afterwards. If the backup fails and the last good one is
-   older than 26 hours, the apply stops and the stack stays as it was.
-   `KIWI_UPDATE_NO_BACKUP=1` leaves the backup out. A machine without the
-   backup app, or whose first backup has not worked yet, goes on without one.
-   Containers that keep no data (label `kiwi.update.go-back`) do not count.
+   cannot open it afterwards. If the backup fails, the app waits, as the
+   section [An app that waits for its backup](#an-app-that-waits-for-its-backup)
+   describes. A machine without the backup app, or whose first backup has not
+   worked yet, goes on without one. Containers that keep no data (label
+   `kiwi.update.go-back`) do not count. Neither does another name for the
+   image a container runs already.
 5. **The files.** When the container runtime or the stack's directory
    changed, it stops the old stack first. Then it copies the bundle into the
    stack's directory. Data directories belong to the service user, rendered
@@ -80,6 +81,27 @@ the machine wait with them. `kiwi-stack held` restarts them later. kiwi-server u
 change that reached the machine as an effect of something elsewhere: its agent runs
 `kiwi-stack held` in the machine's update window. A first apply, and an apply without the
 variable, restart at once as before.
+
+## An app that waits for its backup
+
+When the backup before a new version of an app fails, the app stays on the version it runs, with
+its containers, files, host units and lines in the backup script as they are on the machine. The
+rest of the bundle is applied. At its end the apply names the app and the reason, and returns the
+exit code 76. A failed backup never counts as a backup, however recent the last good one is.
+`/etc/kiwi-server/backup-waits` lists the apps that wait, and `kiwi-stack status` shows them. The
+next apply tries the backup again.
+
+`KIWI_NO_BACKUP_FOR=APP` in the environment of an apply gives that app its new version without a
+backup, this once. Several names are separated by spaces. `KIWI_UPDATE_NO_BACKUP=1` leaves the
+backup out for every app. `kiwi-stack held` makes a new backup right before it restarts such an
+app, and takes both variables too.
+
+An app cannot stay as it is when the container runtime, the stack's directory or its network
+changes in the same apply. On docker the same holds when an earlier apply broke off and left files
+that name the new image. Then the apply stops before it changes the stack.
+
+With `auto_update` off, an apply also fetches newer images under the same names. It asks for those
+of the apps with a backup first, so a newer one counts as a new version here.
 
 ## New certificates
 

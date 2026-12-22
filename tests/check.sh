@@ -611,59 +611,208 @@ docker() { echo; return 1; }; STACK_RUNTIME=docker; docker_state kn-x') == missi
 docker() { echo "$4"; }; podman() { echo "$4"; }; for STACK_RUNTIME in docker podman; do look kn-x; done' | grep -c '{{\.ID}}') == 2 ]]
 [[ $(bash -c "$looks"'
 docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Health.FailingStreak 0)}}starting{{else}}{{.State.Health.Status}}{{end}}{{end}}|'* ]]
-# An apply that brings another image to an app with a backup makes that app's backup first; a failed one stops it before the
-# stack is touched, unless last night's is there.
-mkdir -p "$tmp/ab/kiwi/backup"
-printf '#!/bin/bash\necho "backup.sh $*"; exit "${BACKUP_RC:-0}"\nSERVICES[immich]="kn-immich kn-immich-db"\nSERVICES[git]="kn-git"\nSERVICES[reverse-proxy]="kn-nginx"\nSERVICES[old]="kn-old"\n' > "$tmp/ab/kiwi/backup.sh"
-chmod +x "$tmp/ab/kiwi/backup.sh"
-ab() { # RUNTIME [NAME=VALUE...]
-    env "${@:2}" RT="$1" AB="$tmp/ab" bash -c '
+# An apply that brings another image to an app with a backup makes that app's backup first, each app for itself; one whose backup
+# fails stays as it is on the machine, and the rest of the apply goes on (a review, 22 Dec 2026).
+cat > "$tmp/ab.sh" <<'EOF'
 set -euo pipefail
 . ./lib.sh
-ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }; ks_die() { echo "die: $*"; exit 1; }
-inspect() { # what runs now, as podman and docker say it
-    case "${*: -1}: $4" in
-        kn-immich:*Image*) echo ghcr.io/immich-app/immich-server:v3 ;; kn-immich-db:*Image*) echo ghcr.io/immich-app/postgres:14 ;;
-        kn-git:*Image*) echo codeberg.org/forgejo/forgejo:15 ;; kn-nginx:*Image*) echo nginx:1.27 ;; kn-nginx:*) echo true ;;
-        kn-old:*Image*) echo old:1 ;; *) echo ;;
+W=$1 KS_STACK_RUNTIME=$2; shift 2
+rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
+KS_STACK_DIR=$W/here KS_BUNDLE_DIR=$W/bundle KS_QUADLET_DIR=$W/quadlets KS_SYSTEMD_DIR=$W/units KS_STATE_DIR=$W/state
+KS_STACK_ENV=$W/etc/stack.env KS_PENDING=$W/etc/restart-pending KS_WAITING=$W/etc/backup-waits KS_WENT_BACK=$W/none
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }; ks_die() { echo "die: $*"; exit 1; }; ks_not_up() { echo "not up: $*"; exit 76; }
+sleep() { :; }
+# the images here: a name's file holds the id it points at; registry/NAME: what a pull brings; ctr/NAME: "id name" of a container
+name() { echo "$W/img/$(tr '/:@' '___' <<<"$1")"; }
+engine() {
+    case "$1 ${2:-}" in
+        "container inspect") cat "$W/ctr.${*: -1}" 2>/dev/null || { [[ $KS_STACK_RUNTIME == podman ]] || echo; return 1; } ;;
+        "image inspect"|"image exists") cat "$(name "${*: -1}")" 2>/dev/null ;;
+        "pull -q") echo "(pull $3)" >&2; cat "$(name "$3").new" > "$(name "$3")" 2>/dev/null ;;
+        "tag "*) echo "$2" > "$(name "$3")"; echo "(tag $2 $3)" ;;
+        "compose "*) return "${CONFIG_RC:-0}" ;;
+        *) echo "?? $*" ;;
     esac
 }
-podman() { inspect "$@"; }; docker() { inspect "$@"; }
-KS_STACK_RUNTIME=$RT; KS_STACK_DIR=$AB; KS_STACK_SERVICES=(kn-immich kn-immich-db kn-git kn-nginx)
-read -ra KS_STACK_IMAGES <<<"${IMAGES:-ghcr.io/immich-app/immich-server:v4 ghcr.io/immich-app/postgres:19 codeberg.org/forgejo/forgejo:15 docker.io/nginx:1.29}"
-ks_stack_backup_first; echo "goes on"' 2>&1 || true
+podman() { if [[ $2 == exists ]]; then engine "$@" >/dev/null; else engine "$@"; fi; }; docker() { engine "$@"; }
+# app CONTAINER IMAGE [MORE...] into here|bundle: its quadlet and its part of the compose file
+ctr() { # WHERE CONTAINER IMAGE [LINE]
+    local q=$W/quadlets c=$W/here/docker-compose.yml; [[ $1 == here ]] || q=$W/bundle/quadlets c=$W/bundle/docker-compose.yml
+    printf '[Container]\nImage=%s\n%s\n' "$3" "${4:-}" > "$q/$2.container"
+    printf '  %s:\n    image: %s\n    container_name: %s\n%s' "$2" "$3" "$2" "${4:+    labels:
+      kiwi.update.go-back: 'true'
+}" >> "$c"
 }
-[[ $(ab podman) == "say: kn-immich gets another image: ghcr.io/immich-app/immich-server:v3 goes
-warn: no backup has worked on this machine yet: no backup before the new version of immich
-goes on" ]]
-touch "$tmp/ab/kiwi/backup/last-success"
+have() { echo "$2" > "$(name "$1")"; }                       # IMAGE ID: here
+runs() { echo "$2 $3" > "$W/ctr.$1"; }                        # CONTAINER ID NAME
+net() { printf 'networks:\n  knet:\n    subnet: %s\n' "$2" >> "$W/$1/docker-compose.yml"; printf 'Subnet=%s\n' "$2" > "$W/$([[ $1 == here ]] || echo bundle/)quadlets/knet.network"; }
+script() { # WHERE DB: the backup script, as kiwi-modules writes it
+    cat > "$W/$1/kiwi/backup.sh" <<S
+#!/bin/bash
+SERVICES[immich]="kn-immich kn-immich-db"
+FROZEN[immich]="/data/$2"
+SERVICES[paperless]="kn-paperless kn-paperless-db"
+FROZEN[paperless]="/data/paperless"
+SERVICES[sync]="kn-sync-db"
+SERVICES[reverse-proxy]="kn-nginx"
+before() { # MODULE
+    case \$1 in
+        immich)
+            dump $2 || return 1
+            ;;
+        *) ;;
+    esac
+}
+echo "backup.sh \$*"; [[ " \${BACKUP_FAILS:-} " != *" \$2 "* ]] || { echo "no server answers"; exit 1; }
+S
+    chmod +x "$W/$1/kiwi/backup.sh"
+}
+echo services: > "$W/here/docker-compose.yml"; cp "$W/here/docker-compose.yml" "$W/bundle/"
+ctr here kn-immich immich:3; ctr here kn-immich-db immich-pg:14; ctr here kn-paperless paperless:2; ctr here kn-paperless-db postgres:18
+ctr here kn-sync-db postgres:18; ctr here kn-nginx nginx:1.27 'Label=kiwi.update.go-back=true'; net here 172.1.0.0
+have immich:3 i3; have immich-pg:14 p14; have paperless:2 l2; have postgres:18 g18; have nginx:1.27 n27
+runs kn-immich i3 immich:3; runs kn-immich-db sha256:p14 immich-pg:14; runs kn-paperless l2 paperless:2; runs kn-paperless-db g18 postgres:18
+runs kn-sync-db g18 postgres:18; runs kn-nginx n27 nginx:1.27
+script here pg14; script bundle pg19; touch "$W/here/kiwi/backup/last-success"
+echo "set up v3" > "$W/here/kiwi/immich.sh"; echo "set up v4" > "$W/bundle/kiwi/immich.sh"; echo "only in v4" > "$W/bundle/kn-immich/new.conf"
+echo "unit v3" > "$W/units/kn-immich-admin.service"; echo "unit v4" > "$W/bundle/host-units/kn-immich-admin.service"
+KS_STACK_MODULES=(immich paperless sync reverse-proxy); KS_STACK_SERVICES=(kn-nginx kn-immich kn-immich-db kn-paperless kn-paperless-db kn-sync-db)
+KS_STACK_QUADLETS=(kn-immich.container kn-immich-db.container kn-nginx.container kn-paperless.container kn-paperless-db.container kn-sync-db.container knet.network)
+KS_STACK_FILES=(docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/immich.sh:0755 kn-immich/new.conf:0644); KS_STACK_UNITS=(kn-immich-admin.service)
+KS_STACK_IMAGES=(immich:4 immich-pg:19 paperless:2 postgres:18 nginx:1.29)
+KS_STACK_APPS=('immich|kn-immich kn-immich-db|kiwi/immich.sh kn-immich/new.conf|kn-immich-admin.service' 'paperless|kn-paperless kn-paperless-db||')
+ctr bundle kn-nginx nginx:1.29 'Label=kiwi.update.go-back=true'
+bundle() { # [IMMICH IMMICH-DB PAPERLESS-DB]: what the apply brings, else what runs
+    ctr bundle kn-immich "${1:-immich:3}"; ctr bundle kn-immich-db "${2:-immich-pg:14}"; ctr bundle kn-paperless paperless:2
+    ctr bundle kn-paperless-db "${3:-postgres:18}"; ctr bundle kn-sync-db postgres:18; net bundle "${NET:-172.1.0.0}"
+}
+go() { ks_stack_backup_first "$@"; echo "goes on"; }
+eval "$*"
+EOF
+ab() { bash "$tmp/ab.sh" "$tmp/ab" "$@" 2>&1 || true; }
+abi="say: kn-immich gets another image: immich:3 (i3) goes, immich:4 comes"
+abd="say: kn-immich-db gets another image: immich-pg:14 (p14) goes, immich-pg:19 comes"
 for rt in podman docker; do
-    [[ $(ab $rt) == "say: kn-immich gets another image: ghcr.io/immich-app/immich-server:v3 goes
+    # nothing new; and the same image under another name, however often it is applied
+    [[ $(ab $rt 'bundle; go') == "goes on" ]]
+    [[ $(ab $rt 'have immich:3.4.3 i3; have docker.io/immich-pg:14 p14; bundle immich:3.4.3 docker.io/immich-pg:14; go') == "goes on" ]]
+    # a new version of one: a backup of it, and of no other
+    [[ $(ab $rt 'bundle immich:4 immich-pg:19; go; [[ ! -e $KS_WAITING ]]') == "$abi
 say: a backup of immich first
 backup.sh backup immich
 goes on" ]]
-done
-# nothing changes, and an image without docker.io in front of its name is the same one
-[[ $(ab docker IMAGES="ghcr.io/immich-app/immich-server:v3 ghcr.io/immich-app/postgres:14 codeberg.org/forgejo/forgejo:15 docker.io/nginx:1.27") == "goes on" ]]
-[[ $(ab podman KIWI_UPDATE_NO_BACKUP=1) == "goes on" ]]
-[[ $(ab podman BACKUP_RC=1 | tail -n 2) == "warn: the backup before the new version of immich failed: the last good one is 0 hours old, and it goes on with that
+    [[ $(ab $rt 'bundle immich:3 immich-pg:19; go' | head -n 1) == "$abd" ]]
+    # another app still runs on the image it leaves (paperless and firefox-sync, both on postgres:18)
+    [[ $(ab $rt 'bundle "" "" postgres:19; go') == "say: kn-paperless-db gets another image: postgres:18 (g18) goes, postgres:19 comes
+say: a backup of paperless first
+backup.sh backup paperless
 goes on" ]]
-# held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`
-[[ $(ab podman KS_HOLD_RESTARTS=1 KS_PENDING="$tmp/ab/etc/restart-pending" | tail -n 2) == "backup.sh backup immich
+    # no container of it right now (stopped): its unit says what it would start from
+    [[ $(ab $rt 'rm "$W"/ctr.*; bundle immich:4; go' | sed -n 3p) == "backup.sh backup immich" ]]
+    # a person's word, for one or for all; no backup ever; an app that leaves the machine
+    [[ $(ab $rt 'KIWI_NO_BACKUP_FOR=immich; bundle immich:4; go') == "$abi
+warn: immich gets its new version without a backup, as asked
 goes on" ]]
-[[ $(cat "$tmp/ab/etc/backup-pending") == immich ]]
-backup_held=$(sed -n '/^backup_held() {$/,/^}$/p' kiwi-stack)
-bh() { env "$@" STACK_DIR="$tmp/ab" KS_BACKUP_HELD="$tmp/ab/etc/backup-pending" bash -c "set -uo pipefail; $backup_held"$'\nbackup_held && echo restarts' 2>&1 || true; }
-[[ $(bh BACKUP_RC=0) == "a backup of immich first
+    [[ $(ab $rt 'KIWI_UPDATE_NO_BACKUP=1; bundle immich:4; go') == "goes on" ]]
+    [[ $(ab $rt 'rm "$W/here/kiwi/backup/last-success"; bundle immich:4; go' | tail -n 2) == "warn: no backup has worked on this machine yet: no backup before the new version of immich
+goes on" ]]
+    [[ $(ab $rt 'KS_STACK_MODULES=(paperless sync); KS_STACK_SERVICES=(kn-paperless); bundle immich:4; go') == "goes on" ]]
+    # a container that a new version has no more
+    [[ $(ab $rt 'KS_STACK_SERVICES=(kn-immich); bundle; rm "$W/bundle/quadlets/kn-immich-db.container"; sed -i "/^  kn-immich-db:/,/container_name/d" "$W/bundle/docker-compose.yml"; go' | sed -n 1,3p) == "say: kn-immich-db goes with the new version of its app
+say: a backup of immich first
+backup.sh backup immich" ]]
+    # auto_update off: a newer image under the same name comes with the apply. It is asked for first, and once
+    off='KS_STACK_AUTO_UPDATE=off; for i in immich_3=i3b immich-pg_14=p14 paperless_2=l2 postgres_18=g18; do echo "${i#*=}" > "$W/img/${i%=*}.new"; done; bundle'
+    [[ $(ab $rt "$off"'; go; KS_STACK_IMAGES=(immich:3); ks_stack_pull') == "(pull immich:3)
+say: kn-immich gets another image: immich:3 (i3) goes, immich:3 (i3b) comes
+(pull paperless:2)
+(pull postgres:18)
+say: a backup of immich first
 backup.sh backup immich
-restarts" && ! -e $tmp/ab/etc/backup-pending && $(bh BACKUP_RC=0) == restarts ]]
-echo immich > "$tmp/ab/etc/backup-pending"
-[[ $(bh BACKUP_RC=1 | tail -n 1) == restarts ]]                 # last night's is there
-ab podman KS_PENDING="$tmp/ab/etc/restart-pending" KS_HOLD_RESTARTS=1 >/dev/null; ab podman KS_PENDING="$tmp/ab/etc/restart-pending" >/dev/null
-[[ ! -e $tmp/ab/etc/backup-pending ]]                           # an apply that restarts them itself
-touch -d "3 days ago" "$tmp/ab/kiwi/backup/last-success"; echo immich > "$tmp/ab/etc/backup-pending"
-[[ $(bh BACKUP_RC=1 | tail -n 1) == *"nothing was restarted" && -s $tmp/ab/etc/backup-pending ]]
-[[ $(ab podman BACKUP_RC=1 | tail -n 1) == "die: the backup before the new version of immich failed (its own words above), and the last one is 72 hours old."*"The stack was not touched"* ]]
+goes on
+say: all 1 images are here (newer ones come with the update: kiwi-stack update)" ]]
+    [[ $(ab $rt "$off"'; KS_STACK_ONLY=1; go') == "goes on" ]]                 # (only the stack changed: nothing is pulled)
+    [[ $(ab $rt "$off"'; export BACKUP_FAILS=immich; go; cat "$W/img/immich_3"') == *"(tag i3 immich:3)
+warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
+goes on
+i3" ]]
+    # its backup fails, however fresh the last good one is: it stays as it is on the machine, and the others get their new version
+    out=$(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4 immich-pg:19 postgres:19; echo kn-immich > "$KS_PENDING"; go
+echo "services ${KS_STACK_SERVICES[*]}"; echo "files ${KS_STACK_FILES[*]}"; echo "images ${KS_STACK_IMAGES[*]}"; echo "units ${KS_STACK_UNITS[*]}"
+ks_content stack/kiwi/immich.sh; ks_content unit/kn-immich-admin.service; ks_content stack/kiwi/backup.sh | grep -n "immich\]\|dump\|paperless\]"
+for s in kn-immich kn-immich-db kn-paperless-db kn-sync-db; do ks_app_unit bundle "$KS_STACK_RUNTIME" "$W/here" $s | ks_unit_image; done
+ks_content stack/docker-compose.yml | tail -n 3; echo "due: $(ks_stack_restart_due)"; ks_stack_restarted; cat "$KS_PENDING"; cut -d" " -f1,3- "$KS_WAITING"; ks_stack_waits')
+    [[ $out == "$abi
+say: kn-paperless-db gets another image: postgres:18 (g18) goes, postgres:19 comes
+say: a backup of immich first
+backup.sh backup immich
+no server answers
+warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
+say: a backup of paperless first
+backup.sh backup paperless
+goes on
+services kn-nginx kn-immich kn-immich-db kn-paperless kn-paperless-db kn-sync-db
+files docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/immich.sh:0644
+images immich:3 immich-pg:14 paperless:2 postgres:18 nginx:1.29
+units kn-immich-admin.service
+set up v3
+unit v3
+2:SERVICES[immich]=\"kn-immich kn-immich-db\"
+3:FROZEN[immich]=\"/data/pg14\"
+4:SERVICES[paperless]=\"kn-paperless kn-paperless-db\"
+5:FROZEN[paperless]=\"/data/paperless\"
+11:            dump pg14 || return 1
+immich:3
+immich-pg:14
+postgres:19
+postgres:18
+networks:
+  knet:
+    subnet: 172.1.0.0
+due: 
+kn-immich
+immich no server answers
+not up: immich waits for its backup (no server answers). It stays on the version it runs until a backup of it works; the rest of this apply is done. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP" ]] || { echo "an app whose backup failed ($rt):"; echo "$out"; exit 1; }
+    # the next apply: its backup works again, and nothing waits any more
+    [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; bundle immich:4; go; ls "$W/etc"' | tail -n 1) == "goes on" ]]
+    [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; export BACKUP_FAILS=immich; bundle immich:4; go; cat "$KS_WAITING"' | tail -n 1) == "immich 2026-12-01T00:00:00Z no server answers" ]]
+    # what the last apply put there of it, where its new version has other containers and files
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; echo old > "$W/here/kiwi/old.sh"; echo "STACK_APPS=\"immich|kn-immich kn-immich-db|kiwi/old.sh|;paperless|x||\"" > "$KS_STACK_ENV"
+KS_STACK_SERVICES=(kn-immich kn-immich-ml kn-nginx); KS_STACK_APPS=("immich|kn-immich kn-immich-ml|kiwi/immich.sh|kn-immich-admin.service"); KS_STACK_QUADLETS=(kn-immich.container kn-immich-ml.container)
+ctr bundle kn-immich-ml ml:4; bundle immich:4; go >/dev/null; echo "${KS_STACK_SERVICES[*]}; ${KS_STACK_QUADLETS[*]}; ${KS_STACK_FILES[*]}; ${KS_STACK_UNITS[*]:-}"; ks_stack_app_lists') == "kn-immich kn-immich-db kn-nginx; "*"; docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/old.sh:0644 kn-immich/new.conf:0644; 
+immich|kn-immich kn-immich-db|kiwi/old.sh|" ]]
+    # it cannot stay as it is: its network changes with this apply, or the stack moves to another runtime. Then nothing is touched
+    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 1) == "die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go "$KS_STACK_RUNTIME" "$W/here"' | tail -n 1) == "die: "* ]]
+done
+# (docker starts the whole stack anew: a compose file that would not do, or one that names the new image already, stops it)
+[[ $(ab docker 'export BACKUP_FAILS=immich CONFIG_RC=1; bundle immich:4; go' | tail -n 1) == "die: "* ]]
+[[ $(ab docker 'export BACKUP_FAILS=immich; runs kn-immich i2 immich:2; bundle immich:4; go' | tail -n 1) == "die: "* ]]
+[[ $(ab podman 'bundle; KS_STACK_RUNTIME=docker; go podman "$W/here"' | head -n 1) == "say: kn-immich moves to docker, which takes its image anew" ]]
+# with auto_update off a container whose name stands for a newer image restarts with the apply (podman); one that waits does not
+[[ $(ab podman 'KS_STACK_AUTO_UPDATE=off; bundle; have immich:3 i3b; have immich-pg:14 p14b; KS_KEPT=(kn-immich-db); systemctl() { :; }; podman() { if [[ $1 == container ]]; then cut -d" " -f1 "$W/ctr.${*: -1}"; else engine "$@"; fi; }
+ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "kn-immich
+on: " ]]
+# held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`, each app for itself
+[[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
+paperless kn-paperless kn-paperless-db
+goes on" ]]
+held=$(sed -n '/^backup_held() {$/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
+bh() { # RUNTIME [NAME=VALUE...]
+    printf 'kn-immich\nkn-nginx\nkn-paperless-db\n' > "$tmp/ab/etc/restart-pending"; [[ -s $tmp/ab/etc/backup-pending ]] || printf 'immich kn-immich kn-immich-db\npaperless kn-paperless kn-paperless-db\n' > "$tmp/ab/etc/backup-pending"
+    env "${@:2}" bash -c "set -euo pipefail; $held"'
+STACK_RUNTIME=$1 STACK_DIR=$2 STACK_SERVICES="kn-immich kn-immich-db kn-nginx kn-paperless kn-paperless-db"
+systemctl() { echo "systemctl $*"; }; host_units() { echo "units"; }; mesh_route() { :; }; leans() { return 1; }
+rc=0; held || rc=$?; echo "rc $rc"' /usr/bin/true "$1" "$tmp/ab/here" 2>&1; }
+ab podman true
+[[ $(bh podman) == *"systemctl restart kn-immich.service"*"systemctl restart kn-paperless-db.service"*"units"*"rc 0" && ! -e $tmp/ab/etc/restart-pending && ! -e $tmp/ab/etc/backup-pending ]]
+out=$(bh podman BACKUP_FAILS=immich)
+[[ $out == *"the backup before the new version of immich failed"*"systemctl restart kn-nginx.service
+systemctl restart kn-paperless-db.service"*"Still held: immich,"*"rc 1" && $out != *"restart kn-immich"* ]]
+[[ $(cat "$tmp/ab/etc/restart-pending" "$tmp/ab/etc/backup-pending") == "kn-immich
+immich kn-immich kn-immich-db" ]]
+[[ $(bh docker BACKUP_FAILS=immich) != *systemctl* && -s $tmp/ab/etc/restart-pending ]]
+[[ $(bh podman BACKUP_FAILS=immich KIWI_NO_BACKUP_FOR=immich) == *"immich: without a backup, as asked"*"restart kn-immich.service"*"rc 0" ]]
 # A new site gives every container of the machine another name (an AddHost line in its quadlet).
 # That alone restarts nothing: the names are written into the running container's hosts file, in
 # place. A quadlet that changed in anything else restarts as before; names an apply could not hand
