@@ -81,9 +81,12 @@ With podman, a running container can carry another image name than its unit
 file. That is so after an apply gave the unit file
 [another name for the same image](apply.md#another-name-for-the-same-image)
 and restarted nothing. `podman auto-update` asks the registry for the name the
-container was made with. The update does not run it then. It asks for the name
-in each unit file itself, and restarts a container only when that name has a
-newer image.
+container was made with, so the update does not let it update anything then.
+It only lets podman list the containers (`podman auto-update --dry-run`), asks
+the registry for the name in each unit file itself, and restarts a container
+only when that name has a newer image. When the registry no longer has the
+name a container was made with, podman's list fails for that container alone,
+and the update goes on with the name in its unit file.
 
 ### When a new image does not work
 

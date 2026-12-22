@@ -1212,13 +1212,27 @@ tries() {
 # podman's plan (it asks the registry and pulls nothing): "UNIT IMAGE pending|false" lines into FILE
 update_plan() { podman auto-update --dry-run --format '{{.Unit}} {{.Image}} {{.Updated}}' > "$1"; }
 update_one_by_one() {   # [went-back]   (remember_images first)
-    local why=${1:-tight} unit image state name plan now kind r rc=0 failed=() moved=() lines=() line
+    local why=${1:-tight} unit image state name plan now kind r rc=0 failed=() moved=() lines=() line forgiven=()
     local -A pulled=()
     plan=$(mktemp)
     tries update_plan "$plan" || rc=$?          # (a registry away: asked again, then postponed, as the whole update is)
     mapfile -t lines < "$plan"
     rm -f "$plan"
-    if (( rc )); then UPDATE_RC=$rc; return 0; fi
+    # podman's plan asks the registry by the name each container was made with. For one whose unit names its image
+    # otherwise (RENAMED) the registry may no longer have that name: "failed" for that one, and podman ends with an
+    # error. That is this one's alone, and nothing is lost: it is asked for by its unit's name below. Any other failure
+    # ends the update here, as before
+    if (( rc )); then
+        for line in "${lines[@]}"; do
+            read -r unit image state <<<"$line" || continue
+            [[ $state == failed ]] || continue
+            if [[ -n ${RENAMED[${unit%.service}]:-} ]]; then forgiven+=("${unit%.service}"); else forgiven=(); break; fi
+        done
+        if (( ! ${#forgiven[@]} )); then UPDATE_RC=$rc; return 0; fi
+        for name in "${forgiven[@]}"; do
+            echo "update: $name: the registry no longer has ${RENAMED[$name]}, the name its container was made with: asked by its unit's name"
+        done
+    fi
     for line in "${lines[@]}"; do               # the registry has the image it went back to: the other one is gone
         read -r unit image state <<<"$line" || continue
         [[ $state == false && -z ${RENAMED[${unit%.service}]:-} ]] || continue

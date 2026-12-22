@@ -1674,6 +1674,12 @@ update: new images for kn-web: waiting until they are well
 went back: kn-web w13 unhealthy, w12 restored
 runs w12 (web:1.3 is w12), exit 0
 kn-web web:1.3 w13 w12 back unhealthy
+-- the registry no longer has the name a container was made with: that one is asked for by its unit's name, and the update goes on
+update: kn-web: the registry no longer has web:1, the name its container was made with: asked by its unit's name
+update: new images for kn-web: waiting until they are well
+runs w14, exit 0
+-- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before
+exit 125
 -- a full disk, one image at a time: each is checked before its old copy goes
 update: web:1 (for kn-web.service), one at a time: the disk is nearly full
 update: new images for kn-web: waiting until they are well
@@ -1959,10 +1965,13 @@ fake() {
         "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
         "healthcheck run") touch "$F/c/$3/asked" ;;
-        "auto-update --dry-run")
+        "auto-update --dry-run")      # (a name the registry no longer has: "failed" for that one, the others as they are, and 125)
+            n=0
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
-                if [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
-            done ;;
+                if [[ ! -e $F/remote/$(key "$d") ]]; then echo "$c.service $d failed"; echo "Error: checking image updates for container $c: reading manifest of $d: manifest unknown" >&2; n=125
+                elif [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
+            done
+            return "$n" ;;
         "auto-update --format")   # as podman: every new image pulled first, then the units restarted one by one; one that
             local -A had=()           # does not start gets the image it had, its name points there again: "rolled back"
             for c in "$F"/c/*; do d=$(cat "$c/ref"); [[ -n ${had[$d]:-} ]] || had[$d]=$(tagged "$d"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
@@ -2138,6 +2147,13 @@ registry web:1.2 w12; update; echo "runs $(runs kn-web), made as $(cat "$F/c/kn-
 echo "-- one it is not well on, after another such apply: the unit's name goes back"
 unit kn-web web:1.3; here web:1.3 w12; registry web:1.3 w13
 update; echo "runs $(runs kn-web) (web:1.3 is $(tagged web:1.3)), exit $UPDATE_RC"; notes; slept >/dev/null
+echo "-- the registry no longer has the name a container was made with: that one is asked for by its unit's name, and the update goes on"
+rm -f "$KS_WENT_BACK"; here web:1 w12; create kn-web web:1; unit kn-web web:1.4; here web:1.4 w12; image w14 healthy; registry web:1.4 w14
+rm -f "$F/remote/$(key web:1)"
+update > "$F/out" 2>&1; grep -v '^Error' "$F/out" || true; echo "runs $(runs kn-web), exit $UPDATE_RC"
+echo "-- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before"
+unit kn-web web:1.5; here web:1.5 w14; registry web:1.5 w14; rm -f "$F/remote/$(key db:1)"
+update > "$F/out" 2>&1; grep -v '^Error' "$F/out" || true; echo "exit $UPDATE_RC"; registry db:1 d1
 rm -f "$F/quadlets"/*
 echo "-- a full disk, one image at a time: each is checked before its old copy goes"
 STACK_SERVICES="kn-web"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w9 healthy; image w10 starting unhealthy
