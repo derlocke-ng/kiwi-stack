@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
@@ -1007,7 +1007,7 @@ ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:
 rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
 KS_KEPT=(kn-new); ks_stack_images_now; echo "off, its app waits for its backup: ${KS_IMAGES_MOVED[*]:-none}"; KS_KEPT=()
 name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
-# docker: nothing to judge (every apply starts its stack from nothing there)
+# docker: nothing to judge here (ks_docker_up compares the images there)
 KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
 if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
 [[ $out == "changed: kn-both.container; image name only: kn-control.container kn-app.container kn-new.container kn-named.container kn-down.container; names only: kn-named.container
@@ -3079,4 +3079,91 @@ if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v
 else
     echo "left out: tests/ra-netns.sh (no nft, ip or nsenter here)"
 fi
+
+# An apply on docker touches only what changed (ks_docker_up; with docker itself: tests/docker-only-changed.sh). A stand-in for
+# docker keeps each container's ID and network; `up` makes anew what the case names. A master's names lead away before its
+# VPN server goes, and only then
+out=$(bash -c '. ./lib.sh; set +e; trap - ERR; d=$(mktemp -d); trap "rm -rf $d" EXIT
+exec 9>&1; KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_STACK_PREFIX=kn KS_PENDING=$d/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_FILES=(docker-compose.yml:0644 web/f:0644 vpn/f:0644 kn-nginx/nginx.conf:0644)
+KS_STACK_SERVICES=(kn-vpn-server kn-pihole kn-web kn-nginx) KS_STACK_LIVE=() KS_PULL_MISSING=(); mkdir -p $d/web $d/vpn $d/id $d/kn-nginx $d/etc
+ks_say() { :; }; ks_warn() { echo "warn: $*"; }; ks_stack_leave() { echo "leave: $*"; }
+systemctl() { [[ $* == *is-active* && ! -e $d/off ]]; }
+docker() {
+    local s=${!#}
+    case "$1 $*" in
+        *HostConfig.NetworkMode*) [[ $s != kn-pihole ]] && net=drill || net=container:$(cat $d/id/kn-vpn-server); echo "$(cat $d/id/$s) $net true" ;;
+        *Mounts*) case $s in kn-web) echo $d/web/f ;; kn-vpn-server) echo $d/vpn ;; kn-nginx) echo $d/kn-nginx/nginx.conf ;; esac ;;
+        *State.Running*) echo true ;;
+        "exec "*) echo "$*" >&9 ;;
+        *config-hash*) echo "h1 i1 app:1" ;;
+        "inspect "*Config.Image*) echo "i1 $s:1" ;;
+        "compose "*) echo "$s ${HASH:-h1}" ;;
+        "image "*) if [[ $s == "${NEWER:-}" ]]; then echo i2; else echo i1; fi ;;
+        "restart "*) echo "restart: $s" >&2 ;;
+    esac
+}
+printf "#!/bin/bash\n[[ ! -e $d/refuse ]] || exit 1\necho \"up\${KS_LEFT:+, left}\"\nfor s in \$(cat $d/anew 2>/dev/null); do echo \"\$(cat $d/id/\$s)+\" > $d/id/\$s; done\n" > $d/cli; chmod +x $d/cli
+eval "$(declare -f ks_docker_up | sed "s|/usr/local/bin/kiwi-stack|$d/cli|")"
+for s in "${KS_STACK_SERVICES[@]}"; do echo $s-1 > $d/id/$s; done
+net="networks:\n  a: 1\n"; PI=1; compose() { printf "services:\n  x: $1\n  kn-pihole:\n    network_mode: \"service:kn-vpn-server\"\n    e: $PI\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f; echo 1 > $d/kn-nginx/nginx.conf
+apply() { echo "== $1"; ks_stack_remember; "${@:2}"; ks_stack_compare; ks_stack_note_pending; if ks_docker_runs && ks_docker_up; then echo "touched: ${KS_TOUCHED[*]:-none}"; else echo "the whole stack"; fi; }
+web() { echo 2 > $d/web/f; }; vpn() { echo 2 > $d/vpn/f; }
+apply "nothing" true
+apply "a file of the web part" web
+conf() { echo 2 > $d/t; ks_put $d/t $d/kn-nginx/nginx.conf 0644 "$(id -u):$(id -g)"; }
+apply "the configuration of the proxy" conf
+apply "a file of the VPN server" vpn
+echo kn-vpn-server kn-pihole > $d/anew; HASH=h2 apply "a setting of the VPN server" compose 2
+echo kn-pihole > $d/anew; PI=2; apply "a setting of the Pi-hole alone, which lives in the VPN server'"'"'s network" compose 2
+NEWER=kn-pihole:1 apply "a newer image of the Pi-hole alone" true
+echo "== the same setting, and the apply was cut off before its up"; ks_stack_remember; PI=3; compose 2; ks_stack_compare; ks_stack_note_pending; apply "the next one" true; rm $d/anew
+touch $d/refuse; apply "compose fails" true; rm $d/refuse
+net="networks:\n  a: 2\n"; apply "a network" compose 2; apply "and the apply after one that was cut off there" true
+rm $d/etc/whole-pending; touch $d/off; apply "a stack that does not run" true
+' 2>&1)
+[[ $out == "== nothing
+up
+touched: none
+== a file of the web part
+up
+restart: kn-web
+touched: kn-web
+== the configuration of the proxy
+up
+exec kn-nginx nginx -t
+exec kn-nginx nginx -s reload
+touched: none
+== a file of the VPN server
+leave: kn-vpn-server
+up, left
+restart: kn-vpn-server
+restart: kn-pihole
+touched: kn-vpn-server kn-pihole
+== a setting of the VPN server
+leave: kn-vpn-server
+up, left
+touched: kn-vpn-server kn-pihole
+== a setting of the Pi-hole alone, which lives in the VPN server's network
+leave: kn-pihole
+up, left
+touched: kn-pihole
+== a newer image of the Pi-hole alone
+leave: kn-pihole
+up, left
+touched: kn-pihole
+== the same setting, and the apply was cut off before its up
+== the next one
+leave: kn-pihole
+up, left
+touched: kn-pihole
+== compose fails
+warn: docker compose up did not end well: the whole stack stops and starts
+the whole stack
+== a network
+the whole stack
+== and the apply after one that was cut off there
+the whole stack
+== a stack that does not run
+the whole stack" ]] || { echo "an apply on docker:"; echo "$out"; exit 1; }
+
 echo "kiwi-stack checks: ok"
