@@ -194,6 +194,27 @@ ks_stack_drop_files "$d"
 [[ ! -e $d/kiwi/backup.sh && ! -e $d/kn-vault/config.hcl ]]
 [[ -f $d/kiwi/gw.sh && -f $d/kn-vault/data.db ]]
 '
+# a unit whose module left is stopped while its script is still there: what the script does at the stop (the rules of a gateway,
+# of apps through the VPN) was left undone, the unit failed with "No such file" (a lab VM, 22 Dec 2026)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }; ks_reload() { :; }
+d=$KS_TMP/leaves; mkdir -p "$d/stack/kiwi" "$d/units"
+echo "echo gone >> $d/said" > "$d/stack/kiwi/gw.sh"
+echo "ExecStopPost=/usr/bin/env bash $d/stack/kiwi/gw.sh stop" > "$d/units/kn-gateway.service"
+KS_STACK_ENV=$d/stack.env KS_SYSTEMD_DIR=$d/units KS_STACK_FILES=() KS_STACK_UNITS=()
+printf "STACK_DIR=%s\nSTACK_FILES=\"kiwi/gw.sh\"\nSTACK_UNITS=\"kn-gateway.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+systemctl() { [[ $1 != is-active ]] || return $stopped; [[ -f $d/stack/kiwi/gw.sh ]] && echo "$*" >> "$d/said"; }
+cp -r "$d/stack" "$d/units" "$d/said" "$KS_TMP/" 2>/dev/null || true
+stopped=0 ks_stack_drop_old "$d/stack"
+[[ $(cat "$d/said") == "disable --now kn-gateway.service" ]]
+[[ ! -e $d/stack/kiwi/gw.sh && ! -e $d/units/kn-gateway.service ]]
+# the same when it had been stopped with the stack: systemd does not run its ExecStopPost again
+rm "$d/said"; mkdir -p "$d/stack/kiwi"; cp "$KS_TMP/stack/kiwi/gw.sh" "$d/stack/kiwi/"; cp "$KS_TMP/units/kn-gateway.service" "$d/units/"
+stopped=3 ks_stack_drop_old "$d/stack"
+[[ $(tr "\n" " " < "$d/said") == "disable --now kn-gateway.service gone " ]]
+'
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '
 set -euo pipefail

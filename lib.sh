@@ -1130,7 +1130,7 @@ ks_stack_drop_units() {
     # A host unit the last apply installed and this one does not (a module or a
     # setting such as dns.mullvad_socks turned off) is stopped and removed:
     # kiwi-stack no longer knows it, so nothing else would ever stop it.
-    local old='' unit u keep
+    local old='' unit u keep cmd
     [[ -f $KS_STACK_ENV ]] && old=$(sed -n 's/^STACK_UNITS="\(.*\)"$/\1/p' "$KS_STACK_ENV")
     for unit in $old; do
         [[ $unit =~ ^[A-Za-z0-9@._-]+\.(service|timer|path|socket)$ ]] || continue
@@ -1138,7 +1138,15 @@ ks_stack_drop_units() {
         for u in "${KS_STACK_UNITS[@]}"; do [[ $u == "$unit" ]] && keep=1; done
         (( keep )) && continue
         ks_say "removing the host unit $unit — no module installs it any more"
-        systemctl disable --now "$unit" 2>/dev/null || true
+        if systemctl is-active -q "$unit" 2>/dev/null; then
+            systemctl disable --now "$unit" 2>/dev/null || true
+        else
+            # stopped with the stack before (kiwi-stack stop, a move to another runtime), when it was to come back: what it
+            # does once it goes for good, it does now
+            systemctl disable --now "$unit" 2>/dev/null || true
+            while read -r cmd; do bash -c "$cmd" >/dev/null 2>&1 || true; done \
+                < <(sed -n 's/^ExecStopPost=-\{0,1\}//p' "$KS_SYSTEMD_DIR/$unit" 2>/dev/null)
+        fi
         rm -f "${KS_SYSTEMD_DIR:?}/$unit"
         KS_RELOAD_DUE=1
     done
@@ -1164,6 +1172,11 @@ ks_stack_drop_files() { # DIR
         ks_say "removing $rel — no module renders it any more"
         rm -f "${dd:?}/$rel"
     done
+}
+
+ks_stack_drop_old() { # DIR: what the last apply brought and this one does not. The units first: one may run a script at its stop
+    ks_stack_drop_units
+    ks_stack_drop_files "$1"
 }
 
 # KS_TIMES=1 (kiwi-server apply with KIWI_APPLY_TIMES=1): after each step of the role, how long it
@@ -2052,8 +2065,7 @@ ks_stack_unpack() {
         rel=${entry%:*}; mode=${entry##*:}
         if ks_wg_config "$rel"; then ks_wg_put "$rel" "$mode"; else ks_file "stack/$rel" "$dd/$rel" "$mode" root:root; fi
     done
-    ks_stack_drop_files "$dd"
-    ks_stack_drop_units
+    ks_stack_drop_old "$dd"
     for unit in "${KS_STACK_UNITS[@]}"; do
         ks_file "unit/$unit" "$KS_SYSTEMD_DIR/$unit" 0644
     done
