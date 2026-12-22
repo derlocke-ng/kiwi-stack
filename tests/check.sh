@@ -140,7 +140,7 @@ KS_STACK_MODULES=(mesh dns); has=""; [[ $(said) == "apt wireguard-tools"$'"'"'\n
 has="wg nft"; [[ -z $(said) ]]
 has=nft; os=ostree; [[ -z $(said) ]]
 os=debian; KS_STACK_MODULES=(vpn-client dns); has=""; [[ -z $(said) ]]
-KS_STACK_MODULES=(mesh); has=nft; got=1; said | grep -q "warn: wireguard-tools could not be installed"
+KS_STACK_MODULES=(mesh); has=nft; got=1; [[ $(said) == *"warn: wireguard-tools could not be installed"* ]]
 '
 # known noise in the log (the owner, 18 Dec 2026: "silence both, but make that visible"): silenced only while the program
 # itself still says it, listed with its message and since when; once it no longer says it, the silence and the line go.
