@@ -658,16 +658,23 @@ ks_vlans() { # the tagged interfaces of KS_STACK_VLANS, kept across reboots by k
         fi
         return 0
     fi
-    install -d -m 0755 "$(dirname "$f")" "$(dirname "$up")"
-    { echo "# kiwi-server: PARENT ID ADDRESS NAME (network.vlans in the fleet file)"; echo "$new"; } > "$f.new"
-    mv "$f.new" "$f"
-    printf '%s' "$KS_VLANS_UP" > "$up.new"
-    chmod 0755 "$up.new"
-    mv "$up.new" "$up"
-    if "$up" "$f"; then
-        ks_say "tagged interfaces (VLANs): $(awk '!/^#/ {printf "%s%s %s", sep, $4, $3; sep=", "}' "$f")"
-    else
-        ks_warn "a tagged interface did not come up (is the card there?): $(tr '\n' ' ' < "$f")"
+    # The two files whole, and only when they differ; the script only when one of them did, or an interface is not as
+    # its line says. Until 0.9.86 every apply wrote both anew and ran the script
+    local wrote=0 name addr there=1
+    ks_write "$f" 0644 <<<"# kiwi-server: PARENT ID ADDRESS NAME (network.vlans in the fleet file)"$'\n'"$new"
+    (( ! KS_WROTE )) || wrote=1
+    ks_write "$up" 0755 <<<"${KS_VLANS_UP%$'\n'}"
+    (( ! KS_WROTE )) || wrote=1
+    while read -r _ _ addr name; do
+        [[ -n ${name:-} ]] || continue
+        if [[ -z $(ip -o link show dev "$name" up 2>/dev/null) ]] || ! ip -o -4 addr show dev "$name" 2>/dev/null | grep -qF " $addr "; then there=0; fi
+    done <<<"$new"
+    if (( wrote || ! there )); then
+        if "$up" "$f"; then
+            ks_say "tagged interfaces (VLANs): $(awk '!/^#/ {printf "%s%s %s", sep, $4, $3; sep=", "}' "$f")"
+        else
+            ks_warn "a tagged interface did not come up (is the card there?): $(tr '\n' ' ' < "$f")"
+        fi
     fi
     local after="" p
     for p in $(awk '!/^#/ {print $1}' "$f" | sort -u); do
@@ -872,17 +879,6 @@ ks_resolved_setup() {
         fi
         systemctl restart systemd-resolved
     fi
-}
-
-ks_names_again() {
-    # the DNS names once more, each file put in its own place: a running Pi-hole reads it again and has every name of it.
-    # It lost some when an earlier apply's temporary file lay beside them (ks_beside)
-    local f new
-    for f in "$KS_STACK_DIR"/*-pihole/names/*.hosts; do
-        [[ -f $f ]] || continue
-        new=$(ks_beside "$f")
-        { cp -p -- "$f" "$new" && mv -f -- "$new" "$f"; } || rm -f -- "$new"
-    done
 }
 
 ks_stack_dir_is_data() { # DIR   — true when no rendered file lives under it
@@ -2055,6 +2051,7 @@ ks_stack_unpack() {
         old_services=$(sed -n 's/^STACK_SERVICES="\(.*\)"$/\1/p' "$KS_STACK_ENV")
         # and those of parts it kept ready (one started by a switch runs until it goes here)
         old_services+=" $(sed -n 's/^STACK_READY="\(.*\)"$/\1/p' "$KS_STACK_ENV")"
+        KS_LEASED_BEFORE=$(sed -n 's/^STACK_LEASED="\(.*\)"$/\1/p' "$KS_STACK_ENV")
     fi
     if [[ -n $old_rt && ( $old_rt != "$KS_STACK_RUNTIME" || ( -n $old_dir && $old_dir != "$dd" ) ) ]] && [[ -x /usr/local/bin/kiwi-stack ]]; then
         # the installed kiwi-stack still speaks the old runtime and directory: take that stack
@@ -2365,17 +2362,30 @@ ks_stack_names() { # before|after
     return 0
 }
 
-ks_stack_leased() {  # the parts of this machine that have a standby: they run by their permission
+KS_LEASED_BEFORE=''        # the parts that ran by a permission before this apply (ks_stack_unpack reads stack.env)
+ks_stack_leased() {  # WHOLE CHANGED...   the parts of this machine that have a standby: they run by their permission
     # docker gets their containers made with what this apply changed (a profile no `up` starts);
     # then the permissions decide at once what runs (kiwi-lease tick), not at its next round.
+    # Only when something of them is another: one of them is among what this apply restarted (CHANGED), the list of
+    # them is another one, or the stack started from nothing (WHOLE 1). Until 0.9.86 every apply threw away what
+    # kiwi-lease knew and asked every voter again; its timer goes on asking them. The timer does not look whether a part it
+    # noted as running still runs: one that stopped together with the container whose network it uses would stay down (no
+    # part with a standby can today)
     [[ -n ${KS_STACK_LEASED[*]:-} ]] || return 0
+    local whole=${1:-1} s again=0 lease=${KS_LEASE_BIN:-/usr/local/sbin/kiwi-lease}
+    shift || true
+    if (( whole )) || [[ ${KS_LEASED_BEFORE:-} != "${KS_STACK_LEASED[*]}" ]]; then again=1; fi
+    for s in "$@"; do
+        if [[ " ${KS_STACK_LEASED[*]} " == *" $s "* ]]; then again=1; fi
+    done
+    (( again )) || return 0
     if [[ $KS_STACK_RUNTIME == docker ]]; then
         docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile kiwi-leased up --no-start "${KS_STACK_LEASED[@]}" >/dev/null 2>&1 \
             || ks_warn "the parts that run by a permission could not be made (${KS_STACK_LEASED[*]})"
     fi
-    if [[ -x /usr/local/sbin/kiwi-lease ]]; then
-        rm -f /run/kiwi-lease/state-*          # asked again: what runs now and what may
-        /usr/local/sbin/kiwi-lease tick || true
+    if [[ -x $lease ]]; then
+        rm -f "${KS_LEASE_RUN:-/run/kiwi-lease}"/state-*          # asked again: what runs now and what may
+        "$lease" tick || true
     fi
     ks_say "run by their permission (kiwi-lease show): ${KS_STACK_LEASED[*]}"
     return 0
@@ -3078,7 +3088,7 @@ ks_stack_apply() {
         ks_add_to_group "$KS_ADMIN_USER" docker
     fi
     ks_took "the user and the container runtime"
-    for step in ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_names_again ks_stack_install_cli \
+    for step in ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_stack_install_cli \
                 ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
         "$step"; ks_took "$step"
     done
@@ -3126,7 +3136,9 @@ ks_stack_apply() {
     if (( restarted )); then ks_stack_verify all; else ks_stack_verify "${touched[@]}"; fi
     ks_stack_stay
     ks_took "kiwi-stack verify"
-    for step in ks_stack_ready ks_stack_leased ks_stack_prune; do "$step"; ks_took "$step"; done
+    ks_stack_ready; ks_took ks_stack_ready
+    ks_stack_leased "$restarted" "${touched[@]}"; ks_took ks_stack_leased
+    ks_stack_prune; ks_took ks_stack_prune
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
     (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
     # what was just written, forced to the disk: after a power cut in the next minute the
@@ -3247,7 +3259,7 @@ ks_stack_parts() {
     if (( restarted )); then ks_stack_verify all; else ks_stack_verify "${touched[@]}"; fi
     ks_stack_stay
     ks_stack_ready
-    ks_stack_leased
+    ks_stack_leased "$restarted" "${touched[@]}"
     # a part's own script on the machine (its sign-in set-up, its shared folders, a gateway's routes)
     # runs again when something of the stack changed: until 0.9.37 this path left them, and a
     # setting that such a script applies waited for the next full apply

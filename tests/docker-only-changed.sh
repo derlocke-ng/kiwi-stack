@@ -6,7 +6,7 @@
 #   - a container that restarts leaves those in its network without one until they restart too.
 #
 #   tests/docker-only-changed.sh     as root on a machine with docker and its compose plugin and without kiwi-stack (a
-#                                    throwaway VM or container). It needs the image alpine:3.25 there.
+#                                    throwaway VM). It needs the image alpine:3.25 there.
 # It writes the files, compares them and brings the stack up with lib.sh's functions; systemctl and the command kiwi-stack
 # are stand-ins (its `up` is the one compose line). Not part of tests/check.sh. Ends with 1 when something is not as it says.
 # shellcheck disable=SC2034,SC1091
