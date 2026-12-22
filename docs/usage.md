@@ -82,7 +82,9 @@ and fails at its end.
 
 `kiwi-stack update` only fetches images when the bundle allows automatic
 updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
-change with the next apply. When the bundle asks for a weekly update, a timer
+change with an apply: it asks the registry for every image and restarts the
+containers that run an earlier one. When kiwi-server holds restarts for the
+machine's maintenance window, these restarts wait for it too. When the bundle asks for a weekly update, a timer
 runs this command.
 
 After an update that restarted a container of the stack, kiwi-stack starts the
