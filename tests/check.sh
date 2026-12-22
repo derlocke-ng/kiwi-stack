@@ -320,7 +320,8 @@ set +e; (set -e; verify >/dev/null); rc=$?; set -e
     set +e
     tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
     FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
-    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    # (its end a moment ahead: made before the look, it was the second before when the clock went on in between)
+    during() { touch -d "+2 seconds" "$KS_RESTORING.ended"; verify_settled; }
     FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
     FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
     running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
@@ -432,7 +433,21 @@ set -euo pipefail
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80" "192.168.30.0/24 none" "192.168.40.0/24 all" "bad x")
 out=$(ks_lan_nft 2>/dev/null)
 grep -q "^delete table inet kiwi_lan$" <<<"$out"
-grep -q "fib daddr type != local accept" <<<"$out"
+# two chains with the same rules: what is addressed to the machine itself, before a published port is rewritten
+# (prerouting), and what is sent to everybody or to an anycast address of the machine, where only its own copy passes
+# (input: on a bridge of the machine, prerouting sees the frames it only carries too)
+chain() { sed -n "/^  chain $1 {/,/^  }/p" <<<"$out"; }
+[[ $(grep -c "^  chain " <<<"$out") == 2 ]]
+chain pre | grep -q "^    type filter hook prerouting priority -160; policy accept;$"
+chain pre | grep -q "^    fib daddr type != local accept$"
+chain everybody | grep -q "^    type filter hook input priority -160; policy accept;$"
+chain everybody | grep -q "^    fib daddr type != { broadcast, multicast, anycast } accept$"
+[[ $(chain pre | sed "1,/^    fib daddr type != local accept$/d") == "$(chain everybody | sed "1,/^    fib saddr type local accept$/d")" ]]
+# what the machine sends to everybody itself is no group (the line before the rules); what only claims its address over
+# IPv6 goes before, while IPv6 is limited
+[[ $(chain everybody | sed -n 4p) == "    fib saddr type local accept" ]]
+[[ $(chain pre | sed -n 3p) == "    meta nfproto ipv6 meta l4proto != ipv6-icmp fib daddr type { multicast, anycast } fib saddr type local fib saddr . iif oif missing drop" ]]
+out=$(chain everybody)
 grep -q "ip saddr 192.168.20.0/24 tcp dport 443 accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
@@ -441,16 +456,16 @@ if grep -q "bad" <<<"$out"; then exit 1; fi
 # over IPv6 no group is known: only what every group may open. Here one group may open nothing
 grep -q "^    iifname \"lo\" accept$" <<<"$out"
 grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
-[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 3 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 2 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
-out=$(ks_lan_nft)
+out=$(ks_lan_nft); out=$(chain pre)
 [[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
     meta nfproto ipv6 udp dport 5000-5010 accept
     meta nfproto ipv6 drop" ]]
 if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
 # every group may open everything: nothing to keep from IPv6
 KS_STACK_LAN_RULES=("192.168.40.0/24 all")
-if ks_lan_nft | grep -q "nfproto ipv6 drop"; then exit 1; fi
+if ks_lan_nft | grep -q "nfproto ipv6 drop\|oif missing"; then exit 1; fi
 '
 # the same table on this kernel, with a device beside it that tries the ports over both families
 # (tests/lan-netns.sh), wherever a network namespace can be made
@@ -872,7 +887,8 @@ done
 [[ $(ab podman 'bundle; KS_STACK_RUNTIME=docker; go podman "$W/here"' | head -n 1) == "say: kn-immich moves to docker, which takes its image anew" ]]
 # with auto_update off a container whose name stands for a newer image restarts with the apply (podman); one that waits does not
 [[ $(ab podman 'KS_STACK_AUTO_UPDATE=off; bundle; have immich:3 i3b; have immich-pg:14 p14b; KS_KEPT=(kn-immich-db); systemctl() { :; }; podman() { if [[ $1 == container ]]; then cut -d" " -f1 "$W/ctr.${*: -1}"; else engine "$@"; fi; }
-ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "kn-immich
+ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-immich
+kn-immich
 on: " ]]
 # held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`, each app for itself
 [[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
@@ -952,9 +968,10 @@ podman() {      # the image each name points at on the machine, and the one each
     case "$1 $2" in
         "image inspect") case $5 in
             registry.example/control:2|registry.example/control:2.4.0) echo c1 ;; app:1) echo a1 ;; app:2) echo a2 ;;
-            both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
+            new:3) echo x2 ;; both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
         "container inspect") case $5 in
             kn-control) echo c1 ;; kn-app) echo a1 ;; kn-new) echo x1 ;; kn-both) echo b1 ;; kn-named) echo n1 ;; *) return 125 ;; esac ;;
+        "image exists") podman image inspect -f x "$3" >/dev/null ;;
         "inspect -f") echo "$HOSTS" ;;
     esac
 }
@@ -980,8 +997,19 @@ echo "after a cut-off run, another image: ${KS_IMAGES_MOVED[*]}"
 # one that restarts anyway (a file it mounts changed) is not judged, and is not restarted twice
 ks_stack_remember; name kn-control registry.example/control:2; ks_stack_compare; ks_stack_note_pending
 ks_stack_images_now kn-control; echo "due already, another image: ${KS_IMAGES_MOVED[*]:-none}"
+# auto_update off: the apply is how images change, and it pulled the newer ones under the names they had. A container that
+# runs an earlier one restarts, whether its unit changed or not; one that does not run is not started for it, and one that
+# is due anyway is not named twice. With auto_update on that is for kiwi-stack update, which makes its backup first
+name kn-app app:1; name kn-new new:3; ks_stack_remember; ks_stack_compare; ks_stack_note_pending; rm -f "$KS_PENDING"
+ks_stack_images_now; echo "on, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}"
+KS_STACK_AUTO_UPDATE=off
+ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING")"
+rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
+KS_KEPT=(kn-new); ks_stack_images_now; echo "off, its app waits for its backup: ${KS_IMAGES_MOVED[*]:-none}"; KS_KEPT=()
+name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
 # docker: nothing to judge (every apply starts its stack from nothing there)
-KS_STACK_RUNTIME=docker; if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
+KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
+if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
 [[ $out == "changed: kn-both.container; image name only: kn-control.container kn-app.container kn-new.container kn-named.container kn-down.container; names only: kn-named.container
 noted: kn-app kn-control kn-down kn-named kn-new 
 due: kn-both
@@ -990,7 +1018,14 @@ say: left as they run, their image has another name and is the same: kn-control 
 another image: kn-app kn-down kn-new; noted still: no; to restart: kn-app kn-both kn-down kn-new 
 say: left as they run, their image has another name and is the same: kn-control
 after a cut-off run, another image: kn-app
-due already, another image: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
+due already, another image: none
+on, newer under the same name: none
+say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-new
+off, newer under the same name: kn-new; to restart: kn-new 
+off, due already: none
+off, its app waits for its backup: none
+off, no image under its name here (the pull failed): none
+docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
 # A file that is there already as it should be is left alone (the same inode: a container has it
 # mounted), one whose content or mode differs is replaced; a unit that did not change costs no
