@@ -1344,10 +1344,13 @@ cat > "$d/bin/podman" <<EOF
 case "\$*" in
     "exec km-vpn-server wg show all latest-handshakes") echo "wg0 KEY= \$(( \$(date +%s) - \$(cat $d/ago) ))" ;;
     "auto-update --dry-run "*) cat $d/plan ;;
+    "inspect -f {{.State.Pid}} km-vpn-server") echo 4711 ;;
     *) echo "podman \$*" >> $d/log ;;
 esac
 EOF
 for c in systemctl ip docker; do printf "#!/bin/bash\necho \"$c \$*\" >> %s\n" "$d/log" > "$d/bin/$c"; done
+printf "#!/bin/bash\necho \"\$2 \${@: -1}\" > %s\n" "$d/ping" > "$d/bin/nsenter"
+off() { [[ $(cat "$d/ping") == "4711 echo $1 > /proc/sys/net/ipv4/icmp_echo_ignore_all" ]] || { echo "its answer to a ping: $(cat "$d/ping")"; exit 1; }; }
 printf "#!/bin/bash\necho \"sleep \$* names \$(sed 1d %s | tr \"\\\\n\" \" \")\" >> %s\n" "$out" "$d/log" > "$d/bin/sleep"
 chmod +x "$d"/bin/*
 export PATH=$d/bin:$PATH KIWI_STACK_LIB=$PWD/lib.sh KS_NAMES_ZONE=$z KS_LEAVING=$d/run/leaving
@@ -1355,13 +1358,13 @@ ks() { : > "$d/log"; bash "$d/kiwi-stack" "$@"; }
 usual="10.8.0.6 m1.kiwi"; other="10.9.0.6 m1.kiwi 192.0.2.1 _kiwi-leaving.kiwi"
 is() { [[ $(sed 1d "$out" | tr "\n" " ") == "$1 " ]] || { echo "the names: $(cat "$out")"; exit 1; }; }
 echo 20 > "$d/ago"; on "master gate"; ks names >/dev/null; is "$usual"
-[[ $(ks leave) == *"its names lead to gate-b until it is back" ]]; is "$other"
+[[ $(ks leave) == *"its names lead to gate-b until it is back" ]]; is "$other"; off 1       # (no answer to a ping: who sends one asks)
 grep -qx "sleep 35 names $other " "$d/log"                             # it waits with the names of the other one in place
 ks names >/dev/null; is "$other"                                        # (the agent, meanwhile)
 [[ -z $(ks leave) && ! -s $d/log ]]                                     # said already: no second wait
-ks stay; is "$usual"; [[ ! -e $d/run/leaving ]]
+ks stay; is "$usual"; [[ ! -e $d/run/leaving ]]; off 0
 ks leave >/dev/null; rm "$d/run/leaving"; ks stay; is "$usual"         # the machine started again: only its disk still says it
-ks leave >/dev/null; touch -d "40 minutes ago" "$d/run/leaving"; ks names >/dev/null; is "$usual"; rm "$d/run/leaving"      # cut off
+ks leave >/dev/null; touch -d "40 minutes ago" "$d/run/leaving"; off 1; ks names >/dev/null; is "$usual"; [[ ! -e $d/run/leaving ]]; off 0      # cut off
 echo 200 > "$d/ago"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; is "$usual"; echo 20 > "$d/ago"       # nobody is connected
 sed -i "1s/\tgate-b//" "$z"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; sed -i "1s/$/\tgate-b/" "$z"  # one master
 on "gateway home 192.168.1.0/24 gate 10.8.0.1"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; on "master gate"
