@@ -1441,7 +1441,7 @@ ks_stack_runs_image() {
 # run: KS_IMAGES_MOVED, and it restarts as for any other change.
 # With auto_update off the apply is how images change: it pulled the newer ones under the names they had (ks_stack_pull),
 # and that changes no quadlet. A container that runs an earlier image than its name stands for now is one of
-# KS_IMAGES_MOVED too. Until 0.9.86 it went on with the earlier one until something else restarted it, at any hour. A
+# KS_IMAGES_MOVED too. Until 0.9.87 it went on with the earlier one until something else restarted it, at any hour. A
 # change that came from the control node (KS_HOLD_RESTARTS) waits for the update window with it (ks_stack_hold).
 ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged)
     local svc q img quiet=() noted=() newer=()
