@@ -25,7 +25,7 @@ start with `KS_`.
 | `KS_STACK_CHECKS` | Questions asked before the stack is written (`container|command`, podman only): the command runs with `sh -c` (written as `exec PROGRAM ARGS`, the program itself: for an image without a shell) in a throwaway container made like the named one will be (its image, its mounts, its names), without a network, with the new files mounted from a copy. A command that fails stops the apply while every file and container is still as before. Not asked when the image is not on the machine yet or nothing of that container changes. `KS_NO_PREFLIGHT=1` leaves the questions out. |
 | `KS_STACK_AUTO_UPDATE` | Whether images are updated from the registry. |
 | `KS_STACK_NAMES_VIEW` | How the machine answers the network's names from kiwi-server's zone (`ks_stack_names`, `kiwi-stack names`): `master NAME` (the addresses in master NAME's range; a standby names its master) or `gateway SITE LAN [MASTER ADDRESS]...` (the LAN address of a machine at SITE inside LAN, else the address in the range of the first MASTER whose ADDRESS answers a ping; no ping with one master). Empty: not from the zone. kiwi-server sets it once the machine's agent holds a zone. |
-| `KS_SEED_ID`, `KS_SEED_FROM` | The short name of the seed, and of the seed it replaced when there is one. |
+| `KS_SEED_ID`, `KS_SEED_FROM` | The short name of the seed, and of the seeds before it that a machine may still have, separated by spaces. |
 
 The files are at the paths named in `KS_STACK_FILES`, relative to the bundle.
 Host units are in `host-units/`, the unit files of the containers in
