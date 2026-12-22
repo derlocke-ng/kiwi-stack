@@ -45,6 +45,9 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    apply did not touch, or that was not well already when the apply began, is
    named, and the apply goes on. If the check fails, the apply still runs the
    steps after it and fails at its end, naming the containers.
+9. **The old images.** When the check passed, it removes the images of the
+   stack's own repositories that nothing needs any more, as
+   [Using kiwi-stack](usage.md#old-images) describes.
 
 ## Applying again
 
