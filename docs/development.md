@@ -15,6 +15,11 @@ It needs `shellcheck`. It checks what can be checked without a machine: both
 scripts parse, `shellcheck` finds nothing, and the command answers sensibly
 when it is called without a bundle or without root.
 
+Where it can make a network namespace (as root, in a user namespace, or with
+`sudo`) and finds `nft`, it also loads the firewall table for the LAN groups
+into this kernel and tries a machine's ports from a device beside it, over
+IPv4 and IPv6 (`tests/lan-netns.sh`). Elsewhere it says that it left this out.
+
 Whether an apply works on a real system is tested with kiwi-server on real
 machines. There is no test here that installs a stack.
 
@@ -25,13 +30,14 @@ process is systemd, without a network:
 bash tests/timer-systemd.sh
 ```
 
-It needs podman and takes about three minutes. It shows that a timer whose
+It needs podman and takes about four minutes. It shows that a timer whose
 time is changed while it runs would start its service at once, and that an
 apply's timers do not. It is not part of `tests/check.sh`.
 
 ## What CI checks
 
-On every push and pull request, on Ubuntu: `bash tests/check.sh`.
+On every push and pull request, on Ubuntu: `bash tests/check.sh`, with the
+test in a network namespace.
 
 ## Release
 

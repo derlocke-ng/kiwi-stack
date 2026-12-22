@@ -15,7 +15,10 @@
 #     2. the same through this checkout's ks_stack_units: its next run is the next such day
 #     3. the daily VPN restart, set to a minute that began since the timer started, as ks_unit alone does: it starts
 #     4. the same through ks_stack_units: it does not
-# Ends with 1 when 1 or 3 did not start anything (nothing proven) or 2 or 4 did. Not part of tests/check.sh: it needs
+#     5. the weekly update turned off by an apply and on again by the next, for yesterday's weekday (the stamp of its last
+#        run is still on the disk): its next run is the next such day
+#     6. its timer does not run when the apply comes with that day: the same
+# Ends with 1 when 1 or 3 did not start anything (nothing proven) or one of the others did. Not part of tests/check.sh: it needs
 # podman and a minute or two. Touches no machine.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,9 +43,9 @@ next() { systemctl show -p NextElapseUSecRealtime --value "$1"; }
 soon() { local at; at=$(date -d "$(next "$1")" +%s 2>/dev/null) && (( at - $(date +%s) < 3 * 3600 )); }      # within the spread
 fresh() {       # the two timers as an apply left them: the update's last run three days ago, the VPN restart far from now
     systemctl disable -q --now kiwi-stack-update.timer kiwi-stack-vpn-restart.timer 2>/dev/null
-    rm -f /ran /etc/systemd/system/kiwi-stack-*.timer /etc/systemd/system/kiwi-stack-*.service; systemctl daemon-reload
-    mkdir -p "${stamp%/*}"; touch -d '3 days ago' "$stamp"
+    rm -f /ran "$stamp" /etc/systemd/system/kiwi-stack-*.timer /etc/systemd/system/kiwi-stack-*.service; systemctl daemon-reload
     KS_ROLE_WEEKLY_UPDATE="$(LC_ALL=C date -d '3 days' +%a) *-*-* 00:00" KS_ROLE_DAILY_VPN_RESTART=$(date -d '11 hours' +%H:%M) ks_stack_units
+    systemctl stop kiwi-stack-update.timer; mkdir -p "${stamp%/*}"; touch -d '3 days ago' "$stamp"; systemctl start kiwi-stack-update.timer
     if ran; then echo "a timer started something before anything changed: this drill proves nothing"; exit 2; fi
 }
 update_as() {   # the weekly update's timer as lib.sh writes it, with another calendar: only written and read (ks_unit)
@@ -104,6 +107,26 @@ at=$(minute)
 echo "4. the same through this checkout's ks_stack_units ($at)"
 KS_ROLE_WEEKLY_UPDATE="$(LC_ALL=C date -d '3 days' +%a) *-*-* 00:00" KS_ROLE_DAILY_VPN_RESTART=$at ks_stack_units
 if ran; then echo "   the VPN client's restart STARTED AT ONCE ($(cat /ran))"; rc=1; else echo "   it did not start; its next run: $(next kiwi-stack-vpn-restart.timer)"; fi
+
+later() {       # did the weekly update leave today alone?
+    if ran; then echo "   the update STARTED AT ONCE ($(cat /ran))"; rc=1
+    elif soon kiwi-stack-update.timer; then echo "   the update starts TODAY, at $(next kiwi-stack-update.timer)"; rc=1
+    else echo "   it did not start; its next run: $(next kiwi-stack-update.timer)"; fi
+}
+far=$(date -d '11 hours' +%H:%M)
+
+fresh
+echo "5. the weekly update turned off by an apply, then on again with '$yesterday'"
+KS_ROLE_WEEKLY_UPDATE="" KS_ROLE_DAILY_VPN_RESTART=$far ks_stack_units
+echo "   off: its timer is $(systemctl is-active kiwi-stack-update.timer), the last run on the disk: $(date -r "$stamp" '+%a %F %R')"
+KS_ROLE_WEEKLY_UPDATE=$yesterday KS_ROLE_DAILY_VPN_RESTART=$far ks_stack_units
+later
+
+fresh
+echo "6. the weekly update's timer is stopped, then an apply with '$yesterday'"
+systemctl stop kiwi-stack-update.timer
+KS_ROLE_WEEKLY_UPDATE=$yesterday KS_ROLE_DAILY_VPN_RESTART=$far ks_stack_units
+later
 exit $rc
 IN
 rc=$?

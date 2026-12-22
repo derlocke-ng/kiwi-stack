@@ -56,6 +56,13 @@ An apply can be repeated. The same bundle a second time changes nothing. A
 new render of the same machine replaces what changed and restarts only those
 containers.
 
+The steps that reach into the system are also done only when something
+changed. The apply restarts systemd-resolved only for a setting it has not
+read yet. It writes the files with the kernel settings and kernel modules only
+when they differ. It loads the rules for the groups of the home network only
+when they differ or are not loaded. It adds the network's CA to the system's
+trust store once for each certificate.
+
 ## Restarts that wait
 
 With `KS_HOLD_RESTARTS=1` in its environment, an apply on a stack that runs writes every file and
