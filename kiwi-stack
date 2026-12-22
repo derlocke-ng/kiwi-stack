@@ -1431,8 +1431,9 @@ update_verb() {   # [--go-back NAME | --forget NAME]
     # nothing newer: no backup, and no update either (what came meanwhile is the next update's, with its backup)
     if ! update_due; then
         echo "no newer image: nothing to update, and no backup made for it"
-        update_done
-        old_images quiet || true
+        rm -f "$POSTPONED" "$NOT_UPDATED"       # (the registry answered: an update that was put off has nothing left to do)
+        # (while no apply runs: one may have pulled an image whose container is not made yet, and that image looks old)
+        if ! command -v flock >/dev/null 2>&1 || { { exec 8>"$APPLY_LOCK"; } 2>/dev/null && flock -n 8; }; then old_images quiet || true; fi
         return 0
     fi
     local began; began=$(mktemp)

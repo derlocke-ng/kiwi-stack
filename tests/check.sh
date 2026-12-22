@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
+shellcheck -S warning tests/ra-netns.sh
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -192,6 +193,27 @@ ks_stack_drop_files "$KS_TMP/elsewhere"
 ks_stack_drop_files "$d"
 [[ ! -e $d/kiwi/backup.sh && ! -e $d/kn-vault/config.hcl ]]
 [[ -f $d/kiwi/gw.sh && -f $d/kn-vault/data.db ]]
+'
+# a unit whose module left is stopped while its script is still there: what the script does at the stop (the rules of a gateway,
+# of apps through the VPN) was left undone, the unit failed with "No such file" (a lab VM, 22 Dec 2026)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }; ks_reload() { :; }
+d=$KS_TMP/leaves; mkdir -p "$d/stack/kiwi" "$d/units"
+echo "echo gone >> $d/said" > "$d/stack/kiwi/gw.sh"
+echo "ExecStopPost=/usr/bin/env bash $d/stack/kiwi/gw.sh stop" > "$d/units/kn-gateway.service"
+KS_STACK_ENV=$d/stack.env KS_SYSTEMD_DIR=$d/units KS_STACK_FILES=() KS_STACK_UNITS=()
+printf "STACK_DIR=%s\nSTACK_FILES=\"kiwi/gw.sh\"\nSTACK_UNITS=\"kn-gateway.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+systemctl() { [[ $1 != is-active ]] || return $stopped; [[ -f $d/stack/kiwi/gw.sh ]] && echo "$*" >> "$d/said"; }
+cp -r "$d/stack" "$d/units" "$d/said" "$KS_TMP/" 2>/dev/null || true
+stopped=0 ks_stack_drop_old "$d/stack"
+[[ $(cat "$d/said") == "disable --now kn-gateway.service" ]]
+[[ ! -e $d/stack/kiwi/gw.sh && ! -e $d/units/kn-gateway.service ]]
+# the same when it had been stopped with the stack: systemd does not run its ExecStopPost again
+rm "$d/said"; mkdir -p "$d/stack/kiwi"; cp "$KS_TMP/stack/kiwi/gw.sh" "$d/stack/kiwi/"; cp "$KS_TMP/units/kn-gateway.service" "$d/units/"
+stopped=3 ks_stack_drop_old "$d/stack"
+[[ $(tr "\n" " " < "$d/said") == "disable --now kn-gateway.service gone " ]]
 '
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '
@@ -593,9 +615,13 @@ echo "kn-web web:1 w2 w1 2026-12-01T00:00:00Z back unhealthy" > "$WENT_BACK"; pl
 STACK_AUTO_UPDATE=off; plan "kn-db.service db:1 pending"; due "auto_update off"; STACK_AUTO_UPDATE=registry
 STACK_RUNTIME=docker; due "docker (it has no plan)"; STACK_RUNTIME=podman
 # and the update itself: nothing newer, so no backup, no lock and no update; the old images are still looked at
-UPDATE_RC=0 UPDATE_USAGE=x POSTPONED=$P/postponed NOT_UPDATED=$P/not-updated; touch "$NOT_UPDATED"
+UPDATE_RC=0 UPDATE_USAGE=x POSTPONED=$P/postponed NOT_UPDATED=$P/not-updated; touch "$NOT_UPDATED" "$POSTPONED"; APPLY_LOCK=$P/lock
+marks() { echo "exit $UPDATE_RC, the marks of an unfinished update: $(ls "$P" | grep -c "^postponed$\|^not-updated$" || true)"; }
 backup_first() { echo "(a backup)"; }; apply_lock() { echo "(the lock)"; }; update_podman() { echo "(the update)"; }; old_images() { echo "(old images $*)"; }
-plan "kn-web.service web:1 false"; update_verb; echo "exit $UPDATE_RC, the mark of images not updated: $([[ -e $NOT_UPDATED ]] && echo stays || echo gone)"
+plan "kn-web.service web:1 false"; (update_verb; marks)
+touch "$POSTPONED"; STACK_AUTO_UPDATE=off; (update_verb; marks); STACK_AUTO_UPDATE=registry
+# an apply runs and has pulled an image whose container is not made yet: the old images are left to the next time
+(exec 7>"$APPLY_LOCK"; flock 7; update_verb)
 plan "kn-web.service web:1 pending"; update_verb')
 [[ $out == "nothing newer: neither
 one image is newer: a backup, and the update
@@ -608,7 +634,11 @@ auto_update off: neither
 docker (it has no plan): a backup, and the update
 no newer image: nothing to update, and no backup made for it
 (old images quiet)
-exit 0, the mark of images not updated: gone
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
+(old images quiet)
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
 (a backup)
 (the lock)
 (the update)
@@ -2622,4 +2652,40 @@ install -d -m 0755 -o core -g core stack/new
 chown -h core:core stack/plain"
 [[ ${out//"$D/"/} == "$want" ]] || { echo "folders:"; diff <(echo "$want") <(echo "${out//"$D/"/}") || true; exit 1; }
 rm -rf "$D"
+# router advertisements: not set, a machine takes them as any machine does and nothing is loaded (a table from before
+# goes); "none": it takes none; a router the network names, by its MAC address; a list without any MAC address: nothing
+bash -c '
+set -euo pipefail
+. ./lib.sh
+R=$(mktemp -d); KS_RA_FILE=$R/ra.nft KS_SYSTEMD_DIR=$R; : > "$R/log"
+nft() { echo "nft $*" >> "$R/log"; [[ $1 != -s ]] || cat "$R/ra.nft"; }
+ks_say() { echo "say: $*" >> "$R/log"; }; ks_warn() { :; }; ks_unit() { cat > "$R/$1"; }; ks_enable() { :; }; ks_disable() { :; }; ks_replace() { mv "$1" "$2"; }
+ks_firewall_ra; KS_STACK_RA=(); ks_firewall_ra; KS_STACK_RA=(02:00:00:00:00:a nonsense); ks_firewall_ra
+[[ ! -s $R/log && ! -e $R/ra.nft ]]                                # not set, empty, nothing that is a MAC address: nothing
+KS_STACK_RA=(none); ks_firewall_ra
+grep -q "^nft -f $R/ra.nft$" "$R/log" && grep -q "none taken on this machine" "$R/log" && [[ -e $R/kiwi-ra.service ]]
+: > "$R/log"; ks_firewall_ra; ! grep -q "^nft -f\|^say" "$R/log"      # the same again: left alone
+unset KS_STACK_RA; ks_firewall_ra
+grep -q "^nft delete table inet kiwi_ra$" "$R/log" && [[ ! -e $R/ra.nft && ! -e $R/kiwi-ra.service ]]   # not set any more: gone
+rm -rf "$R"
+KS_STACK_RA=(none)
+out=$(ks_ra_nft)
+[[ $(grep -c "nd-router-advert" <<<"$out") == 1 ]] && grep -q "^    icmpv6 type nd-router-advert drop$" <<<"$out"
+KS_STACK_RA=(02:00:00:00:00:AA bad 02:00:00:00:00:bb)
+out=$(ks_ra_nft 2>/dev/null)
+grep -q "^    icmpv6 type nd-router-advert ether saddr { 02:00:00:00:00:aa,02:00:00:00:00:bb } accept$" <<<"$out"
+[[ $(tail -n 3 <<<"$out" | head -n 1) == "    icmpv6 type nd-router-advert drop" ]]
+if grep -q "bad" <<<"$out"; then exit 1; fi
+grep -q "ks_firewall_lan ks_firewall_ra ks_vlans" lib.sh
+'
+# the same rule on this kernel, with a router beside the machine that advertises itself (tests/ra-netns.sh),
+# wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/ra-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/ra-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/ra-netns.sh
+    else echo "left out: tests/ra-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/ra-netns.sh (no nft, ip or nsenter here)"
+fi
 echo "kiwi-stack checks: ok"
