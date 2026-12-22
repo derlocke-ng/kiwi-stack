@@ -1015,6 +1015,7 @@ if ( ks_wg_preflight ) 2>"$d/err"; then echo "a key this machine does not hold m
 grep -q "Nothing was changed" "$d/err"
 ks_put() { [[ -f $2 ]] && cmp -s "$1" "$2" && { rm -f "$1"; return 0; }; mv -f "$1" "$2"; chmod "$3" "$2"; }       # (no root here)
 dest=$d/stack/kn-vpn-client/wg0.conf; trial=$d/keys/trial/vpn-client
+ks_enable() { echo "$*" >> "$d/enabled"; }
 conf "" old0000 p0 > "$dest"; conf "$new" "" p1 > "$d/bundle/kn-vpn-client/wg0.conf"
 ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
 priv=$(cat "$d/keys/$(tr "/+" "_-" <<< "${new%=}").key")
@@ -1055,6 +1056,13 @@ grep -qx "PrivateKey = old0000" "$dest"; grep -qx "Endpoint = 192.0.2.9:51820" "
 conf "" aaaa p0 > "$dest"; conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $trial ]]
 KS_FILES[stack/kn-vpn-client/wg0.conf]=$(conf "$pub" "" p1 | base64 -w0)       # (embedded in a role script; its key went above)
 if ( ks_wg_preflight ) 2>/dev/null; then echo "an embedded config: a key that is not here must stop it too"; exit 1; fi
+unset "KS_FILES[stack/kn-vpn-client/wg0.conf]"
+# a key made elsewhere (installed anew) that the config names: tried like one of its own, on a machine that has no script yet
+rm "$KS_WG_SCRIPT"; ks_wg_install() { ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"; }; rm -f "$d/enabled"
+conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $KS_WG_SCRIPT && ! -e $d/enabled ]]
+conf "$pub" cccc p2 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+[[ -x $KS_WG_SCRIPT && $(cat "$d/enabled") == "--now kiwi-wg-key.timer" ]]
+grep -qx "PrivateKey = bbbb" "$trial/one"; grep -qx "PrivateKey = cccc" "$dest"
 '
 # no VPN client any more (the machine's own WireGuard): a route of the mesh into a stack network goes, another stays
 KS_TMP=$tmp bash -c '

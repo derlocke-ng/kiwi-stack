@@ -1745,17 +1745,22 @@ ks_wg_preflight() { # before anything is written: a config that names a key made
         pub=${BASH_REMATCH[2]}
         [[ -x $KS_WG_SCRIPT ]] && "$KS_WG_SCRIPT" has "$pub" \
             || ks_die "$rel names the WireGuard key ${pub:0:8}..., which was made on this machine, and it does not hold it (was it" \
-                      "installed anew?). Nothing was changed. kiwi-server gives it another one: rotate NETWORK machine-key NAME --renew"
+                      "installed anew?). Nothing was changed. An apply from kiwi-server gives it another one"
     done
 }
 ks_wg_put() { # REL MODE   — a tunnel's config: its own key filled in; the one it had kept until the tunnel answers with the new
     local dest=$KS_STACK_DIR/$1 new
-    if [[ ! -x $KS_WG_SCRIPT ]]; then ks_file "stack/$1" "$dest" "$2" root:root; return 0; fi
     ks_parent_dir "$dest"
     new=$(dirname -- "$dest")/.kiwi-wg-new
     ks_file "stack/$1" "$new" 0600 root:root
-    "$KS_WG_SCRIPT" fill "$new" || ks_die "$1: its WireGuard key could not be filled in: it stays as it was"
-    "$KS_WG_SCRIPT" trial "$dest" "$new" || ks_die "$1: the config it has could not be kept: it stays as it was"
+    if grep -q '^# PublicKey = ' "$new"; then       # (its key is named: tried before the one it has goes, also one made elsewhere)
+        [[ -x $KS_WG_SCRIPT ]] || ks_wg_install
+        ks_enable --now kiwi-wg-key.timer
+    fi
+    if [[ -x $KS_WG_SCRIPT ]]; then
+        "$KS_WG_SCRIPT" fill "$new" || ks_die "$1: its WireGuard key could not be filled in: it stays as it was"
+        "$KS_WG_SCRIPT" trial "$dest" "$new" || ks_die "$1: the config it has could not be kept: it stays as it was"
+    fi
     ks_put "$new" "$dest" "$2" root:root
 }
 
