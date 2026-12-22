@@ -37,6 +37,7 @@ Host units are in `host-units/`, the unit files of the containers in
 |---|---|
 | `/usr/local/bin/kiwi-stack`, `/usr/local/lib/kiwi-stack/lib.sh` | The command and its library. |
 | `/etc/kiwi-server/stack.env` | What the command needs to know about the stack: `STACK_DIR`, `STACK_USER`, `STACK_RUNTIME`, `STACK_SERVICES`, `STACK_PREFIX`, `STACK_VPN_CONTAINER`, `STACK_VPN_DEPENDENTS`, `STACK_MESH_SUBNET`, `STACK_MESH_VIA`, `STACK_UNITS`, `STACK_MODULES`, `STACK_SEED_ID`, `STACK_AUTO_UPDATE`, `STACK_IMAGES`, `STACK_NAMES_VIEW`. |
+| `/etc/kiwi-server/wireguard/`, `/usr/local/lib/kiwi-stack/wg-key.sh`, `kiwi-wg-key.timer` | The WireGuard keys made on this machine (`KEY.key`, mode `0600`), the configs of a tunnel whose new key is not proven yet (`trial/`), and what looks after them. Only on a machine that has such a key. |
 | `/etc/containers/systemd/` | The unit files of the containers on podman. Each begins with the line `# kiwi-server stack` and has the mode `0600`. |
 | `/etc/sysctl.d/90-kiwi-stack.conf` | The kernel settings. It begins with the same line. |
 | `/etc/hosts` | The network's names, in a block between two marker lines that every apply replaces. The host resolves the other machines without asking a DNS server. |

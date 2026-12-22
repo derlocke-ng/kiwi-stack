@@ -1599,7 +1599,272 @@ ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked;
     KS_PREFLIGHT_SAID=$(tail -n 6 <<<"$out")
     return 1
 }
+# ---- the machine's own WireGuard keys (kiwi-server rotate NETWORK machine-key) -------------------------
+# A script of its own on the machine: the timer runs it every minute, without this library.
+KS_WG_SCRIPT=${KS_WG_SCRIPT:-/usr/local/lib/kiwi-stack/wg-key.sh}
+ks_wg_script() {
+    cat <<'KIWI_WG_KEY'
+#!/bin/bash
+# kiwi-stack: this machine's own WireGuard keys (kiwi-server rotate NETWORK machine-key). A key is made here and its private half
+# never leaves the machine: kiwi-server gets the public half, and the VPN config it renders names that ("# PublicKey = ...")
+# with an empty PrivateKey line, which is filled in here. When a config with another private key takes the place of the one a
+# tunnel had, both are kept until the tunnel answers: silent for 150 s, it takes the other one, and so on, waiting twice as
+# long each time. The master knows both keys meanwhile. kiwi-wg-key.timer runs `watch` every minute; what it needs is on the
+# disk, so it goes on after a power cut.
+#   make            a new key: its public half on stdout
+#   has PUBLIC      whether this machine holds the private half
+#   fill FILE       the empty PrivateKey line of a config, from the key it names (3: that key is not here)
+#   trial DEST NEW  NEW is about to take DEST's place: both kept when their private keys differ
+#   state           a line for each tunnel: NAME PUBLIC works|trial|back
+#   tidy [PUBLIC...]   keys no config here names go, but the ones given
+#   watch           what the timer runs
+set -uo pipefail
+umask 077
+W=${KIWI_WG_DIR:-/etc/kiwi-server/wireguard}
+NET=${KIWI_MESH_NETWORKD:-/etc/systemd/network}
+SYS=${KIWI_MESH_SYS:-/sys/class/net}
+SILENT=${KIWI_WG_SILENT:-150}
+# shellcheck disable=SC1090
+[ -f "${KS_STACK_ENV:-/etc/kiwi-server/stack.env}" ] && . "${KS_STACK_ENV:-/etc/kiwi-server/stack.env}"
+KIWI_STACK=${KIWI_STACK_BIN:-/usr/local/bin/kiwi-stack}
+
+say() { logger -t kiwi-wg-key -- "$*" 2>/dev/null || true; echo "$*"; }
+file_of() { local n=${1//\//_}; n=${n//+/-}; echo "$W/${n%=}.key"; }       # PUBLIC: where its private half lies
+valid() { [[ $1 =~ ^[A-Za-z0-9+/]{43}=$ ]]; }
+public_of() {   # PRIVATE's public half (the 32 bytes behind the header RFC 8410 gives an X25519 key)
+    { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; base64 -d <<< "$1"; } 2>/dev/null \
+        | openssl pkey -inform DER -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0
+}
+place() {       # TMP DEST: on the disk first, then in its place: never an empty file after a power cut
+    sync -- "$1" 2>/dev/null; mv -f -- "$1" "$2" && { sync -- "${2%/*}" 2>/dev/null || true; }
+}
+private_in() { sed -n 's/^[[:space:]]*PrivateKey[[:space:]]*=[[:space:]]*//p' "$1" 2>/dev/null | head -n 1; }
+named_in() { sed -n 's/^# PublicKey = \([A-Za-z0-9+/]\{43\}=\)$/\1/p' "$1" 2>/dev/null | head -n 1; }      # the key made here it names
+address_in() { sed -n 's/^[[:space:]]*Address[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' "$1" 2>/dev/null | head -n 1; }
+master_in() { sed -n 's/^[[:space:]]*DNS[[:space:]]*=[[:space:]]*\([0-9.]*\).*/\1/p' "$1" 2>/dev/null | head -n 1; }     # the master's VPN address
+endpoint_in() { sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' "$1" 2>/dev/null | head -n 1; }
+name_of() { case $1 in */kiwi/mesh/a.conf) echo mesh-a ;; */kiwi/mesh/b.conf) echo mesh-b ;; *) echo vpn-client ;; esac; }     # DEST
+tunnels() {     # the configs of this machine's tunnels to its masters
+    local c
+    [ -n "${STACK_DIR:-}" ] || return 0
+    for c in "$STACK_DIR"/kiwi/mesh/a.conf "$STACK_DIR"/kiwi/mesh/b.conf ${STACK_VPN_CONTAINER:+"$STACK_DIR/$STACK_VPN_CONTAINER/wg0.conf"}; do
+        [ -f "$c" ] && echo "$c"
+    done
+    return 0
+}
+make() {
+    local der priv pub
+    mkdir -p "$W" && chmod 0700 "$W" || exit 1
+    der=$(mktemp -p "$W" .new.XXXXXX) || exit 1
+    openssl genpkey -algorithm X25519 -outform DER -out "$der" 2>/dev/null
+    if [ "$(stat -c %s "$der" 2>/dev/null)" != 48 ]; then rm -f -- "${der:?}"; echo "kiwi-wg-key: openssl made no key here" >&2; exit 1; fi
+    priv=$(tail -c 32 "$der" | base64 -w0); rm -f -- "${der:?}"
+    pub=$(public_of "$priv")
+    valid "$pub" || { echo "kiwi-wg-key: the key openssl made has no public half" >&2; exit 1; }
+    printf '%s\n' "$priv" > "$(file_of "$pub").new" && place "$(file_of "$pub").new" "$(file_of "$pub")" || exit 1
+    echo "$pub"
+}
+has() { valid "$1" && [ -s "$(file_of "$1")" ] && [ "$(public_of "$(cat "$(file_of "$1")")")" = "$1" ]; }
+fill() {        # FILE
+    local pub tmp key line
+    pub=$(named_in "$1"); [ -n "$pub" ] && [ -z "$(private_in "$1")" ] || return 0
+    has "$pub" || { echo "this machine does not hold the WireGuard key ${pub:0:8}... that ${1##*/} names" >&2; return 3; }
+    tmp=$(mktemp -p "${1%/*}" .kiwi-wg.XXXXXX) || return 1
+    read -r key < "$(file_of "$pub")"
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line =~ ^[[:space:]]*PrivateKey[[:space:]]*= ]] && line="PrivateKey = $key"
+        printf '%s\n' "$line"
+    done < "$1" > "$tmp"
+    chmod --reference="$1" "$tmp" 2>/dev/null; chown --reference="$1" "$tmp" 2>/dev/null
+    place "$tmp" "$1"
+}
+end_trial() { [ -d "$W/trial/$1" ] && rm -r -- "${W:?}/trial/${1:?}"; return 0; }     # NAME
+trial() {       # DEST NEW
+    local a b f n t
+    [ -f "$1" ] && [ -f "$2" ] || return 0
+    a=$(private_in "$1"); b=$(private_in "$2")
+    [ -n "$a" ] && [ -n "$b" ] || return 0
+    [ -n "$(named_in "$1")$(named_in "$2")" ] || return 0       # (neither key is one made here: another server's config, a new peer)
+    n=$(name_of "$1"); t=$W/trial/$n
+    if [ "$a" = "$b" ]; then    # the same key; a trial that runs gets what else is new in its config
+        for f in one two; do
+            [ -f "$t/$f" ] && [ "$(private_in "$t/$f")" = "$b" ] && cat "$2" > "$t/$f.new" && place "$t/$f.new" "$t/$f"
+        done
+        return 0
+    fi
+    if [ "$(address_in "$1")" != "$(address_in "$2")" ]; then end_trial "$n"; return 0; fi      # another peer altogether
+    end_trial "$n"; mkdir -p "$t" || return 1
+    cat "$1" > "$t/one"; cat "$2" > "$t/two"; date +%s > "$t/since"; echo "$SILENT" > "$t/wait"
+    cat "$SYS/kiwi-$n/ifindex" > "$t/ifindex" 2>/dev/null
+    sync -- "$t"/* 2>/dev/null
+    printf '%s\n' "$1" > "$t/dest.new" && place "$t/dest.new" "$t/dest"        # (last: without it there is no trial)
+    if [ -e "$W/back-$n" ]; then rm -f -- "${W:?}/back-$n"; fi
+}
+ctr() { if [ "${STACK_RUNTIME:-podman}" = podman ]; then podman "$@"; else docker "$@"; fi; }
+in_use() {      # TRIAL: does the tunnel run with the config in place (0), or wait for the update window (1)
+    local dest name started
+    dest=$(cat "$1/dest"); name=$(name_of "$dest")
+    if [ "$name" = vpn-client ]; then
+        if [ -e "$1/used" ]; then return 0; fi      # (once in use: a container that does not start with it is silence too)
+        started=$(ctr container inspect -f '{{.State.StartedAt}}' "$STACK_VPN_CONTAINER" 2>/dev/null) || return 1
+        # (podman writes "2026-12-22 10:11:12.123456789 +0100 CET": date takes it without the zone's name)
+        started=$(date -d "$(awk '{print $1, $2, $3}' <<< "$started")" +%s 2>/dev/null) || return 1
+        [ "$started" -ge "$(cat "$1/since")" ] && : > "$1/used"; return
+    fi
+    [ "$(cat "$NET/kiwi-$name.key" 2>/dev/null)" = "$(private_in "$dest")" ] || return 1
+    # systemd-networkd keeps the key an interface was made with: one that is still the same is made anew
+    if [ -s "$1/ifindex" ] && [ "$(cat "$SYS/kiwi-$name/ifindex" 2>/dev/null)" = "$(cat "$1/ifindex")" ]; then restart "$dest"; fi
+    : > "$1/ifindex"
+}
+answers() {     # DEST: its master answers through it
+    local to; to=$(master_in "$1"); [ -n "$to" ] || return 0
+    case $(name_of "$1") in
+        vpn-client) ctr exec "$STACK_VPN_CONTAINER" ping -c 3 -W 2 "$to" >/dev/null 2>&1 ;;
+        *) ping -c 3 -W 2 -I "kiwi-$(name_of "$1")" "$to" >/dev/null 2>&1 ;;
+    esac
+}
+restart() {     # DEST: the tunnel that reads it, from it
+    local ifc
+    if [ "$(name_of "$1")" = vpn-client ]; then
+        if [ -f "${1%.conf}.resolved.conf" ]; then "$KIWI_STACK" endpoint >/dev/null 2>&1 || "$KIWI_STACK" vpn-restart >/dev/null 2>&1
+        else "$KIWI_STACK" vpn-restart >/dev/null 2>&1; fi
+        return 0
+    fi
+    ifc=kiwi-$(name_of "$1")
+    ip link delete "$ifc" 2>/dev/null
+    bash "$STACK_DIR/kiwi/mesh.sh" >/dev/null 2>&1; networkctl reload 2>/dev/null; sleep 1
+    networkctl reconfigure "$ifc" >/dev/null 2>&1; return 0
+}
+swap() {        # TRIAL: the other config in the place of the one that is there
+    local dest other tmp ep
+    dest=$(cat "$1/dest"); other=$1/two
+    [ "$(private_in "$dest")" = "$(private_in "$1/two")" ] && other=$1/one
+    tmp=$(mktemp -p "${dest%/*}" .kiwi-wg.XXXXXX) || return 1
+    ep=$(endpoint_in "$dest")           # (where the tunnel goes now: a switch to the standby master writes it there)
+    sed "s|^\([[:space:]]*Endpoint[[:space:]]*=[[:space:]]*\).*|\1$ep|" "$other" > "$tmp"
+    chmod --reference="$dest" "$tmp" 2>/dev/null; chown --reference="$dest" "$tmp" 2>/dev/null
+    place "$tmp" "$dest"
+}
+watch() {
+    local n t dest now silent wait
+    # (never in the middle of an apply: it writes these very files. The next minute looks again)
+    exec 8>"${KS_APPLY_LOCK:-/run/kiwi-apply.lock}" && flock -n 8 || return 0
+    for n in vpn-client mesh-a mesh-b; do
+        t=$W/trial/$n; [ -s "$t/dest" ] || continue
+        dest=$(cat "$t/dest"); [ -f "$dest" ] || { end_trial "$n"; continue; }
+        in_use "$t" || continue
+        if answers "$dest"; then
+            if [ "$(private_in "$dest")" = "$(private_in "$t/two")" ]; then say "$n: its master answers with the new WireGuard key"
+            else
+                say "$n: its master answers with the WireGuard key from before, not with the new one: it stays with that"
+                public_of "$(private_in "$t/two")" > "$W/back-$n"
+            fi
+            end_trial "$n"; continue
+        fi
+        now=$(date +%s); silent=$(cat "$t/silent" 2>/dev/null)
+        [[ $silent =~ ^[0-9]+$ ]] || { echo "$now" > "$t/silent"; continue; }
+        wait=$(cat "$t/wait" 2>/dev/null); [[ $wait =~ ^[0-9]+$ ]] || wait=$SILENT
+        [ $((now - silent)) -ge "$wait" ] || continue
+        swap "$t" || continue
+        say "$n: its master has not answered for $((now - silent)) s: it takes its other WireGuard key"
+        : > "$t/silent"; : > "$t/ifindex"
+        wait=$((wait * 2)); [ "$wait" -le 3600 ] || wait=3600; echo "$wait" > "$t/wait"
+        restart "$dest"
+    done
+    # nothing of its own left: nothing to watch
+    if [ -z "$(find "$W" -name '*.key' -print -quit 2>/dev/null)" ] && [ -z "$(ls -A "$W/trial" 2>/dev/null)" ]; then
+        systemctl disable -q --now kiwi-wg-key.timer 2>/dev/null
+    fi
+    return 0
+}
+state() {
+    local c how n
+    while read -r c; do
+        n=$(name_of "$c"); how=works
+        if [ -s "$W/trial/$n/dest" ]; then how=trial; elif [ -e "$W/back-$n" ]; then how=back; fi
+        echo "$n $(public_of "$(private_in "$c")") $how"
+    done < <(tunnels)
+}
+tidy() {        # [PUBLIC...]
+    local keep=" $* " c f
+    while read -r c; do keep+="$(named_in "$c") "; done < <(tunnels)
+    for f in "$W"/trial/*/one "$W"/trial/*/two; do [ -f "$f" ] && keep+="$(named_in "$f") "; done
+    for f in "$W"/*.key; do
+        [ -f "$f" ] || continue
+        case $keep in *" $(public_of "$(cat "$f")") "*) ;; *) rm -f -- "${f:?}" ;; esac
+    done
+}
+case ${1:-} in
+    make) make ;;
+    has) has "${2:-}" ;;
+    fill) fill "$2" ;;
+    trial) trial "$2" "$3" ;;
+    state) state ;;
+    tidy) shift; tidy "$@" ;;
+    watch) watch ;;
+    *) echo "usage: kiwi-stack wg-key make|has PUBLIC|state|tidy [PUBLIC...]" >&2; exit 1 ;;
+esac
+KIWI_WG_KEY
+}
+ks_wg_install() {
+    ks_wg_script | ks_write "$KS_WG_SCRIPT" 0755
+    ks_unit kiwi-wg-key.service <<UNIT
+[Unit]
+Description=Kiwi Server: this machine's own WireGuard keys
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$KS_WG_SCRIPT watch
+UNIT
+    ks_unit kiwi-wg-key.timer <<UNIT
+[Unit]
+Description=Kiwi Server: does the tunnel answer with its WireGuard key
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+ks_wg_config() { [[ $1 == "${KS_STACK_PREFIX:-kn}-vpn-client/wg0.conf" || $1 == kiwi/mesh/?.conf ]]; }    # REL: a tunnel to a master
+ks_wg_preflight() { # before anything is written: a config that names a key made here, and this machine holds it
+    local entry rel text pub
+    for entry in "${KS_STACK_FILES[@]:-}"; do
+        rel=${entry%:*}
+        [[ -n $rel ]] && ks_wg_config "$rel" || continue
+        # (in memory only: the config of another machine holds its private key)
+        if [[ -n ${KS_FILES[stack/$rel]+there} ]]; then text=$(printf '%s' "${KS_FILES[stack/$rel]}" | base64 -d)
+        else text=$(cat -- "$(ks_bundle_path "stack/$rel")"); fi
+        [[ ! $text =~ (^|$'\n')[[:space:]]*PrivateKey[[:space:]]*=[[:blank:]]*[^[:space:]] ]] || continue
+        [[ $text =~ (^|$'\n')'# PublicKey = '([A-Za-z0-9+/]{43}=) ]] || continue
+        pub=${BASH_REMATCH[2]}
+        [[ -x $KS_WG_SCRIPT ]] && "$KS_WG_SCRIPT" has "$pub" \
+            || ks_die "$rel names the WireGuard key ${pub:0:8}..., which was made on this machine, and it does not hold it (was it" \
+                      "installed anew?). Nothing was changed. An apply from kiwi-server gives it another one"
+    done
+}
+ks_wg_put() { # REL MODE   — a tunnel's config: its own key filled in; the one it had kept until the tunnel answers with the new
+    local dest=$KS_STACK_DIR/$1 new
+    ks_parent_dir "$dest"
+    new=$(dirname -- "$dest")/.kiwi-wg-new
+    ks_file "stack/$1" "$new" 0600 root:root
+    if grep -q '^# PublicKey = ' "$new"; then       # (its key is named: tried before the one it has goes, also one made elsewhere)
+        [[ -x $KS_WG_SCRIPT ]] || ks_wg_install
+        ks_enable --now kiwi-wg-key.timer
+    fi
+    if [[ -x $KS_WG_SCRIPT ]]; then
+        "$KS_WG_SCRIPT" fill "$new" || ks_die "$1: its WireGuard key could not be filled in: it stays as it was"
+        "$KS_WG_SCRIPT" trial "$dest" "$new" || ks_die "$1: the config it has could not be kept: it stays as it was"
+    fi
+    ks_put "$new" "$dest" "$2" root:root
+}
+
 ks_stack_preflight() {
+    ks_wg_preflight
     [[ ${KS_STACK_RUNTIME:-} == podman && -n ${KS_STACK_CHECKS[*]:-} && -z ${KS_NO_PREFLIGHT:-} ]] || return 0
     local entry svc
     rm -rf "${KS_PREFLIGHT_DIR:-/run}"/kiwi-preflight.* 2>/dev/null || true      # of a run that was cut off
@@ -1704,7 +1969,7 @@ ks_stack_unpack() {
     ks_stack_names before       # (a Pi-hole that answers from the zone: its view before its names file loses the records)
     for entry in "${KS_STACK_FILES[@]}"; do
         rel=${entry%:*}; mode=${entry##*:}
-        ks_file "stack/$rel" "$dd/$rel" "$mode" root:root
+        if ks_wg_config "$rel"; then ks_wg_put "$rel" "$mode"; else ks_file "stack/$rel" "$dd/$rel" "$mode" root:root; fi
     done
     ks_stack_drop_files "$dd"
     ks_stack_drop_units
@@ -2276,6 +2541,7 @@ ks_stack_install_cli() {
     # bundle rendered elsewhere (kiwi-modules) without a role script
     ks_file kiwi-stack /usr/local/bin/kiwi-stack 0755
     ks_file kiwi-stack-lib /usr/local/lib/kiwi-stack/lib.sh 0644
+    if [[ -e $KS_WG_SCRIPT ]]; then ks_wg_install; fi       # (a machine with keys of its own: the script as this release has it)
 }
 
 ks_time_unit() { # the running service that keeps this machine's clock right: its unit, or nothing
