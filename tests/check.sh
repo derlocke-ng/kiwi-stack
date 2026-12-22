@@ -3,9 +3,10 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
+shellcheck -S warning tests/ra-netns.sh
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -51,7 +52,8 @@ echo new | ks_write "$d/f" 0640 "$(id -u):$(id -g)"
 printf x > "$d/t"; ks_replace "$d/t" "$d/f"; [[ $(cat "$d/f") == x && ! -e $d/t ]]
 '
 # what becomes a file lies hidden beside it: whoever watches the folder (dnsmasq: a hostsdir) reads whole files only, and
-# loses nothing when it goes; and the DNS names are put in their place once more, so that a running Pi-hole has them all
+# loses nothing when it goes. (From 0.9.66 on every apply also put each names file in its place once more, for a Pi-hole
+# that had lost names before that release: nothing loses any now, and an apply that changes nothing writes none of them.)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
 . ./lib.sh
@@ -60,10 +62,9 @@ ks_put() { ls -A "$d" >> "$KS_TMP/hosts/seen"; mv -f "$1" "$2"; }
 echo "10.0.0.1 a.home" | ks_write "$d/kiwi.hosts" 0644 "$me"
 declare -A KS_FILES=([stack/x]="$(printf y | base64)"); ks_file stack/x "$d/x" 0600 "$me"
 [[ $(grep -vc "^\." "$KS_TMP/hosts/seen" || true) == 1 ]]       # (kiwi.hosts, there when x came)
-a=$(stat -c %i "$d/kiwi.hosts"); ks_names_again; [[ $(cat "$d/kiwi.hosts") == "10.0.0.1 a.home" && $(stat -c %i "$d/kiwi.hosts") != "$a" ]]
 [[ $(ls -A "$d" | grep -c "^\." || true) == 0 ]]
-KS_STACK_DIR=$KS_TMP/nothing; ks_names_again
 '
+if grep -q "ks_names_again" lib.sh; then echo "an apply must not put the names files in their place again when nothing changed"; exit 1; fi
 # an embedded file that is empty is written; one that nobody provided stops the role
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -193,6 +194,27 @@ ks_stack_drop_files "$d"
 [[ ! -e $d/kiwi/backup.sh && ! -e $d/kn-vault/config.hcl ]]
 [[ -f $d/kiwi/gw.sh && -f $d/kn-vault/data.db ]]
 '
+# a unit whose module left is stopped while its script is still there: what the script does at the stop (the rules of a gateway,
+# of apps through the VPN) was left undone, the unit failed with "No such file" (a lab VM, 22 Dec 2026)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }; ks_reload() { :; }
+d=$KS_TMP/leaves; mkdir -p "$d/stack/kiwi" "$d/units"
+echo "echo gone >> $d/said" > "$d/stack/kiwi/gw.sh"
+echo "ExecStopPost=/usr/bin/env bash $d/stack/kiwi/gw.sh stop" > "$d/units/kn-gateway.service"
+KS_STACK_ENV=$d/stack.env KS_SYSTEMD_DIR=$d/units KS_STACK_FILES=() KS_STACK_UNITS=()
+printf "STACK_DIR=%s\nSTACK_FILES=\"kiwi/gw.sh\"\nSTACK_UNITS=\"kn-gateway.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+systemctl() { [[ $1 != is-active ]] || return $stopped; [[ -f $d/stack/kiwi/gw.sh ]] && echo "$*" >> "$d/said"; }
+cp -r "$d/stack" "$d/units" "$d/said" "$KS_TMP/" 2>/dev/null || true
+stopped=0 ks_stack_drop_old "$d/stack"
+[[ $(cat "$d/said") == "disable --now kn-gateway.service" ]]
+[[ ! -e $d/stack/kiwi/gw.sh && ! -e $d/units/kn-gateway.service ]]
+# the same when it had been stopped with the stack: systemd does not run its ExecStopPost again
+rm "$d/said"; mkdir -p "$d/stack/kiwi"; cp "$KS_TMP/stack/kiwi/gw.sh" "$d/stack/kiwi/"; cp "$KS_TMP/units/kn-gateway.service" "$d/units/"
+stopped=3 ks_stack_drop_old "$d/stack"
+[[ $(tr "\n" " " < "$d/said") == "disable --now kn-gateway.service gone " ]]
+'
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -298,7 +320,8 @@ set +e; (set -e; verify >/dev/null); rc=$?; set -e
     set +e
     tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
     FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
-    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    # (its end a moment ahead: made before the look, it was the second before when the clock went on in between)
+    during() { touch -d "+2 seconds" "$KS_RESTORING.ended"; verify_settled; }
     FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
     FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
     running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
@@ -410,13 +433,50 @@ set -euo pipefail
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80" "192.168.30.0/24 none" "192.168.40.0/24 all" "bad x")
 out=$(ks_lan_nft 2>/dev/null)
 grep -q "^delete table inet kiwi_lan$" <<<"$out"
-grep -q "fib daddr type != local accept" <<<"$out"
+# two chains with the same rules: what is addressed to the machine itself, before a published port is rewritten
+# (prerouting), and what is sent to everybody or to an anycast address of the machine, where only its own copy passes
+# (input: on a bridge of the machine, prerouting sees the frames it only carries too)
+chain() { sed -n "/^  chain $1 {/,/^  }/p" <<<"$out"; }
+[[ $(grep -c "^  chain " <<<"$out") == 2 ]]
+chain pre | grep -q "^    type filter hook prerouting priority -160; policy accept;$"
+chain pre | grep -q "^    fib daddr type != local accept$"
+chain everybody | grep -q "^    type filter hook input priority -160; policy accept;$"
+chain everybody | grep -q "^    fib daddr type != { broadcast, multicast, anycast } accept$"
+[[ $(chain pre | sed "1,/^    fib daddr type != local accept$/d") == "$(chain everybody | sed "1,/^    fib saddr type local accept$/d")" ]]
+# what the machine sends to everybody itself is no group (the line before the rules); what only claims its address over
+# IPv6 goes before, while IPv6 is limited
+[[ $(chain everybody | sed -n 4p) == "    fib saddr type local accept" ]]
+[[ $(chain pre | sed -n 3p) == "    meta nfproto ipv6 meta l4proto != ipv6-icmp fib daddr type { multicast, anycast } fib saddr type local fib saddr . iif oif missing drop" ]]
+out=$(chain everybody)
 grep -q "ip saddr 192.168.20.0/24 tcp dport 443 accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.40.0/24 accept" <<<"$out"
 if grep -q "bad" <<<"$out"; then exit 1; fi
+# over IPv6 no group is known: only what every group may open. Here one group may open nothing
+grep -q "^    iifname \"lo\" accept$" <<<"$out"
+grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 2 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
+out=$(ks_lan_nft); out=$(chain pre)
+[[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
+    meta nfproto ipv6 udp dport 5000-5010 accept
+    meta nfproto ipv6 drop" ]]
+if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
+# every group may open everything: nothing to keep from IPv6
+KS_STACK_LAN_RULES=("192.168.40.0/24 all")
+if ks_lan_nft | grep -q "nfproto ipv6 drop\|oif missing"; then exit 1; fi
 '
+# the same table on this kernel, with a device beside it that tries the ports over both families
+# (tests/lan-netns.sh), wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/lan-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/lan-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/lan-netns.sh
+    else echo "left out: tests/lan-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/lan-netns.sh (no nft, ip or nsenter here)"
+fi
 # tagged interfaces: names that fit, a bad entry left out, the card of the default route when none is named
 bash -c '
 set -euo pipefail
@@ -541,11 +601,63 @@ if out=$(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-acme.timer kn-backup.timer" bash -c 
 uv=$(sed -n '/^update_verb() {/,/^}/p' kiwi-stack)
 for when in none apply; do
     out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e" "$e.mark"; KS_STACK_ENV=$e KS_APPLIED=$e.mark STACK_RUNTIME=podman
-backup_first() { echo backup; }; update_podman() { echo update; }; old_images() { :; }
+backup_first() { echo backup; }; update_podman() { echo update; }; old_images() { :; }; update_due() { return 0; }
 apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e.mark"; echo lock; }
 '"$uv"$'\nupdate_verb')
     case $when in none) [[ $out == $'backup\nlock\nupdate' ]] ;; apply) [[ $out == $'backup\nlock\nan apply ran during the backup\nbackup\nupdate' ]] ;; esac
 done
+# A backup before an update only when the update has something to take (kiwi-server's backlog 269: a weekly update with
+# nothing newer still made its backup, which stops the apps that must stand still for it). podman's plan says whether an
+# image is newer: it asks the registry and pulls nothing. Nothing newer: no backup, and nothing is updated either, so
+# that nothing is ever taken without its backup. Whatever the plan cannot say (no answer, a failed line, a container
+# whose unit names its image otherwise) counts as newer.
+out=$(P=$tmp/due bash -c '
+set -euo pipefail
+mkdir -p "$P"
+eval "$(sed -n "/^starts_as() {/,/^}/p; /^update_done() {/p; /^update_due() {/,/^}/p; /^update_verb() {/,/^}/p" kiwi-stack)"
+podman() { cat "$P/plan"; return "$(cat "$P/rc")"; }
+plan() { printf "%s\n" "$@" > "$P/plan"; echo "${rc:-0}" > "$P/rc"; }
+due() { if update_due; then echo "$1: a backup, and the update"; else echo "$1: neither"; fi; }
+STACK_RUNTIME=podman STACK_AUTO_UPDATE=registry KS_QUADLET_DIR=$P WENT_BACK=$P/went-back
+plan "kn-web.service web:1 false" "kn-db.service db:1 false"; due "nothing newer"
+plan "kn-web.service web:1 false" "kn-db.service db:1 pending"; due "one image is newer"
+rc=125 plan "kn-web.service web:1 false"; due "the plan could not be made"
+plan "kn-web.service web:1 false" "kn-db.service db:1 failed"; due "one could not be asked for"
+printf "[Container]\nImage=web:1.2\n" > "$P/kn-web.container"
+plan "kn-web.service web:1 false"; due "its unit names its image otherwise"; rm "$P/kn-web.container"
+: > "$P/plan"; due "no container that updates by itself"
+echo "kn-web web:1 w2 w1 2026-12-01T00:00:00Z back unhealthy" > "$WENT_BACK"; plan "kn-web.service web:1 false"; due "a note of an earlier update"; : > "$WENT_BACK"
+STACK_AUTO_UPDATE=off; plan "kn-db.service db:1 pending"; due "auto_update off"; STACK_AUTO_UPDATE=registry
+STACK_RUNTIME=docker; due "docker (it has no plan)"; STACK_RUNTIME=podman
+# and the update itself: nothing newer, so no backup, no lock and no update; the old images are still looked at
+UPDATE_RC=0 UPDATE_USAGE=x POSTPONED=$P/postponed NOT_UPDATED=$P/not-updated; touch "$NOT_UPDATED" "$POSTPONED"; APPLY_LOCK=$P/lock
+marks() { echo "exit $UPDATE_RC, the marks of an unfinished update: $(ls "$P" | grep -c "^postponed$\|^not-updated$" || true)"; }
+backup_first() { echo "(a backup)"; }; apply_lock() { echo "(the lock)"; }; update_podman() { echo "(the update)"; }; old_images() { echo "(old images $*)"; }
+plan "kn-web.service web:1 false"; (update_verb; marks)
+touch "$POSTPONED"; STACK_AUTO_UPDATE=off; (update_verb; marks); STACK_AUTO_UPDATE=registry
+# an apply runs and has pulled an image whose container is not made yet: the old images are left to the next time
+(exec 7>"$APPLY_LOCK"; flock 7; update_verb)
+plan "kn-web.service web:1 pending"; update_verb')
+[[ $out == "nothing newer: neither
+one image is newer: a backup, and the update
+the plan could not be made: a backup, and the update
+one could not be asked for: a backup, and the update
+its unit names its image otherwise: a backup, and the update
+no container that updates by itself: neither
+a note of an earlier update: a backup, and the update
+auto_update off: neither
+docker (it has no plan): a backup, and the update
+no newer image: nothing to update, and no backup made for it
+(old images quiet)
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
+(old images quiet)
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
+(a backup)
+(the lock)
+(the update)
+(old images quiet)" ]] || { echo "a backup before an update only when something is newer:"; echo "$out"; exit 1; }
 # firewalld: a port goes into the permanent and the running configuration, one already there is
 # left alone, and nothing reloads (a reload dropped the stack network from the trusted sources and
 # the containers lost their DNS, 0.9.34); the stack's subnets, read from its quadlets, are kept
@@ -578,6 +690,226 @@ ks_firewall_trust_stack')
 -q --add-port=2456-2458/udp
 -q --permanent --zone=trusted --add-source=172.128.0.0/24
 -q --zone=trusted --add-source=172.128.0.0/24" ]]
+# docker as it is (tried on 22 Dec 2026, 26.1.5): inspect prints an empty line for a container that is not there; it knows .ID and
+# not .Id; and one that was paused is unhealthy until its next check, with no check failed
+looks=$(sed -n '/^LOOK=/,/^}$/p; /^docker_state() /p; /^ctr() /p' kiwi-stack)
+[[ $(bash -c "set -euo pipefail; $looks"'
+docker() { echo; return 1; }; STACK_RUNTIME=docker; docker_state kn-x') == missing ]]
+[[ $(bash -c "$looks"'
+docker() { echo "$4"; }; podman() { echo "$4"; }; for STACK_RUNTIME in docker podman; do look kn-x; done' | grep -c '{{\.ID}}') == 2 ]]
+[[ $(bash -c "$looks"'
+docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Health.FailingStreak 0)}}starting{{else}}{{.State.Health.Status}}{{end}}{{end}}|'* ]]
+# An apply that brings another image to an app with a backup makes that app's backup first, each app for itself; one whose backup
+# fails stays as it is on the machine, and the rest of the apply goes on (a review, 22 Dec 2026).
+cat > "$tmp/ab.sh" <<'EOF'
+set -euo pipefail
+. ./lib.sh
+W=$1 KS_STACK_RUNTIME=$2; shift 2
+rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
+KS_STACK_DIR=$W/here KS_BUNDLE_DIR=$W/bundle KS_QUADLET_DIR=$W/quadlets KS_SYSTEMD_DIR=$W/units KS_STATE_DIR=$W/state
+KS_STACK_ENV=$W/etc/stack.env KS_PENDING=$W/etc/restart-pending KS_WAITING=$W/etc/backup-waits KS_WENT_BACK=$W/none
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }; ks_die() { echo "die: $*"; exit 1; }; ks_not_up() { echo "not up: $*"; exit 76; }
+sleep() { :; }
+# the images here: a name's file holds the id it points at; registry/NAME: what a pull brings; ctr/NAME: "id name" of a container
+name() { echo "$W/img/$(tr '/:@' '___' <<<"$1")"; }
+engine() {
+    case "$1 ${2:-}" in
+        "container inspect") cat "$W/ctr.${*: -1}" 2>/dev/null || { [[ $KS_STACK_RUNTIME == podman ]] || echo; return 1; } ;;
+        "image inspect"|"image exists") cat "$(name "${*: -1}")" 2>/dev/null ;;
+        "pull -q") echo "(pull $3)" >&2; cat "$(name "$3").new" > "$(name "$3")" 2>/dev/null ;;
+        "tag "*) echo "$2" > "$(name "$3")"; echo "(tag $2 $3)" ;;
+        "compose "*) return "${CONFIG_RC:-0}" ;;
+        *) echo "?? $*" ;;
+    esac
+}
+podman() { if [[ $2 == exists ]]; then engine "$@" >/dev/null; else engine "$@"; fi; }; docker() { engine "$@"; }
+# app CONTAINER IMAGE [MORE...] into here|bundle: its quadlet and its part of the compose file
+ctr() { # WHERE CONTAINER IMAGE [LINE]
+    local q=$W/quadlets c=$W/here/docker-compose.yml; [[ $1 == here ]] || q=$W/bundle/quadlets c=$W/bundle/docker-compose.yml
+    printf '[Container]\nImage=%s\n%s\n' "$3" "${4:-}" > "$q/$2.container"
+    printf '  %s:\n    image: %s\n    container_name: %s\n%s' "$2" "$3" "$2" "${4:+    labels:
+      kiwi.update.go-back: 'true'
+}" >> "$c"
+}
+have() { echo "$2" > "$(name "$1")"; }                       # IMAGE ID: here
+runs() { echo "$2 $3" > "$W/ctr.$1"; }                        # CONTAINER ID NAME
+net() { printf 'networks:\n  knet:\n    subnet: %s\n' "$2" >> "$W/$1/docker-compose.yml"; printf 'Subnet=%s\n' "$2" > "$W/$([[ $1 == here ]] || echo bundle/)quadlets/knet.network"; }
+script() { # WHERE DB: the backup script, as kiwi-modules writes it
+    cat > "$W/$1/kiwi/backup.sh" <<S
+#!/bin/bash
+SERVICES[immich]="kn-immich kn-immich-db"
+FROZEN[immich]="/data/$2"
+SERVICES[paperless]="kn-paperless kn-paperless-db"
+FROZEN[paperless]="/data/paperless"
+SERVICES[sync]="kn-sync-db"
+SERVICES[reverse-proxy]="kn-nginx"
+before() { # MODULE
+    case \$1 in
+        immich)
+            dump $2 || return 1
+            ;;
+        *) ;;
+    esac
+}
+echo "backup.sh \$*"; [[ " \${BACKUP_FAILS:-} " != *" \$2 "* ]] || { echo "no server answers"; exit 1; }
+S
+    chmod +x "$W/$1/kiwi/backup.sh"
+}
+echo services: > "$W/here/docker-compose.yml"; cp "$W/here/docker-compose.yml" "$W/bundle/"
+ctr here kn-immich immich:3; ctr here kn-immich-db immich-pg:14; ctr here kn-paperless paperless:2; ctr here kn-paperless-db postgres:18
+ctr here kn-sync-db postgres:18; ctr here kn-nginx nginx:1.27 'Label=kiwi.update.go-back=true'; net here 172.1.0.0
+have immich:3 i3; have immich-pg:14 p14; have paperless:2 l2; have postgres:18 g18; have nginx:1.27 n27
+runs kn-immich i3 immich:3; runs kn-immich-db sha256:p14 immich-pg:14; runs kn-paperless l2 paperless:2; runs kn-paperless-db g18 postgres:18
+runs kn-sync-db g18 postgres:18; runs kn-nginx n27 nginx:1.27
+script here pg14; script bundle pg19; touch "$W/here/kiwi/backup/last-success"
+echo "set up v3" > "$W/here/kiwi/immich.sh"; echo "set up v4" > "$W/bundle/kiwi/immich.sh"; echo "only in v4" > "$W/bundle/kn-immich/new.conf"
+echo "unit v3" > "$W/units/kn-immich-admin.service"; echo "unit v4" > "$W/bundle/host-units/kn-immich-admin.service"
+KS_STACK_MODULES=(immich paperless sync reverse-proxy); KS_STACK_SERVICES=(kn-nginx kn-immich kn-immich-db kn-paperless kn-paperless-db kn-sync-db)
+KS_STACK_QUADLETS=(kn-immich.container kn-immich-db.container kn-nginx.container kn-paperless.container kn-paperless-db.container kn-sync-db.container knet.network)
+KS_STACK_FILES=(docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/immich.sh:0755 kn-immich/new.conf:0644); KS_STACK_UNITS=(kn-immich-admin.service)
+KS_STACK_IMAGES=(immich:4 immich-pg:19 paperless:2 postgres:18 nginx:1.29)
+KS_STACK_APPS=('immich|kn-immich kn-immich-db|kiwi/immich.sh kn-immich/new.conf|kn-immich-admin.service' 'paperless|kn-paperless kn-paperless-db||')
+ctr bundle kn-nginx nginx:1.29 'Label=kiwi.update.go-back=true'
+bundle() { # [IMMICH IMMICH-DB PAPERLESS-DB]: what the apply brings, else what runs
+    ctr bundle kn-immich "${1:-immich:3}"; ctr bundle kn-immich-db "${2:-immich-pg:14}"; ctr bundle kn-paperless paperless:2
+    ctr bundle kn-paperless-db "${3:-postgres:18}"; ctr bundle kn-sync-db postgres:18; net bundle "${NET:-172.1.0.0}"
+}
+go() { ks_stack_backup_first "$@"; echo "goes on"; }
+eval "$*"
+EOF
+ab() { bash "$tmp/ab.sh" "$tmp/ab" "$@" 2>&1 || true; }
+abi="say: kn-immich gets another image: immich:3 (i3) goes, immich:4 comes"
+abd="say: kn-immich-db gets another image: immich-pg:14 (p14) goes, immich-pg:19 comes"
+for rt in podman docker; do
+    # nothing new; and the same image under another name, however often it is applied
+    [[ $(ab $rt 'bundle; go') == "goes on" ]]
+    [[ $(ab $rt 'have immich:3.4.3 i3; have docker.io/immich-pg:14 p14; bundle immich:3.4.3 docker.io/immich-pg:14; go') == "goes on" ]]
+    # a new version of one: a backup of it, and of no other
+    [[ $(ab $rt 'bundle immich:4 immich-pg:19; go; [[ ! -e $KS_WAITING ]]') == "$abi
+say: a backup of immich first
+backup.sh backup immich
+goes on" ]]
+    [[ $(ab $rt 'bundle immich:3 immich-pg:19; go' | head -n 1) == "$abd" ]]
+    # another app still runs on the image it leaves (paperless and firefox-sync, both on postgres:18)
+    [[ $(ab $rt 'bundle "" "" postgres:19; go') == "say: kn-paperless-db gets another image: postgres:18 (g18) goes, postgres:19 comes
+say: a backup of paperless first
+backup.sh backup paperless
+goes on" ]]
+    # no container of it right now (stopped): its unit says what it would start from
+    [[ $(ab $rt 'rm "$W"/ctr.*; bundle immich:4; go' | sed -n 3p) == "backup.sh backup immich" ]]
+    # a person's word, for one or for all; no backup ever; an app that leaves the machine
+    [[ $(ab $rt 'KIWI_NO_BACKUP_FOR=immich; bundle immich:4; go') == "$abi
+warn: immich gets its new version without a backup, as asked
+goes on" ]]
+    [[ $(ab $rt 'KIWI_UPDATE_NO_BACKUP=1; bundle immich:4; go') == "goes on" ]]
+    [[ $(ab $rt 'rm "$W/here/kiwi/backup/last-success"; bundle immich:4; go' | tail -n 2) == "warn: no backup has worked on this machine yet: no backup before the new version of immich
+goes on" ]]
+    [[ $(ab $rt 'KS_STACK_MODULES=(paperless sync); KS_STACK_SERVICES=(kn-paperless); bundle immich:4; go') == "goes on" ]]
+    # a container that a new version has no more
+    [[ $(ab $rt 'KS_STACK_SERVICES=(kn-immich); bundle; rm "$W/bundle/quadlets/kn-immich-db.container"; sed -i "/^  kn-immich-db:/,/container_name/d" "$W/bundle/docker-compose.yml"; go' | sed -n 1,3p) == "say: kn-immich-db goes with the new version of its app
+say: a backup of immich first
+backup.sh backup immich" ]]
+    # auto_update off: a newer image under the same name comes with the apply. It is asked for first, and once
+    off='KS_STACK_AUTO_UPDATE=off; for i in immich_3=i3b immich-pg_14=p14 paperless_2=l2 postgres_18=g18; do echo "${i#*=}" > "$W/img/${i%=*}.new"; done; bundle'
+    [[ $(ab $rt "$off"'; go; KS_STACK_IMAGES=(immich:3); ks_stack_pull') == "(pull immich:3)
+say: kn-immich gets another image: immich:3 (i3) goes, immich:3 (i3b) comes
+(pull paperless:2)
+(pull postgres:18)
+say: a backup of immich first
+backup.sh backup immich
+goes on
+say: all 1 images are here (newer ones come with the update: kiwi-stack update)" ]]
+    [[ $(ab $rt "$off"'; KS_STACK_ONLY=1; go') == "goes on" ]]                 # (only the stack changed: nothing is pulled)
+    [[ $(ab $rt "$off"'; export BACKUP_FAILS=immich; go; cat "$W/img/immich_3"') == *"(tag i3 immich:3)
+warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
+goes on
+i3" ]]
+    # the look stops at an app's first newer image: its others are not fetched either while it waits (its database took one at
+    # its next restart, with no backup before it)
+    [[ $(ab $rt "$off"'; echo p14b > "$W/img/immich-pg_14.new"; export BACKUP_FAILS=immich; go >/dev/null; KS_STACK_IMAGES=(immich:3 immich-pg:14 nginx:1.27)
+echo n27b > "$W/img/nginx_1.27.new"; ks_stack_make_room() { :; }; ks_stack_pull >/dev/null; cat "$W/img/immich_3" "$W/img/immich-pg_14" "$W/img/nginx_1.27"' 2>&1 | grep -v "^(") == "i3
+p14
+n27b" ]] || { echo "an app that waits for its backup got another of its images ($rt)"; exit 1; }
+    # its backup fails, however fresh the last good one is: it stays as it is on the machine, and the others get their new version
+    out=$(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4 immich-pg:19 postgres:19; echo kn-immich > "$KS_PENDING"; go
+echo "services ${KS_STACK_SERVICES[*]}"; echo "files ${KS_STACK_FILES[*]}"; echo "images ${KS_STACK_IMAGES[*]}"; echo "units ${KS_STACK_UNITS[*]}"
+ks_content stack/kiwi/immich.sh; ks_content unit/kn-immich-admin.service; ks_content stack/kiwi/backup.sh | grep -n "immich\]\|dump\|paperless\]"
+for s in kn-immich kn-immich-db kn-paperless-db kn-sync-db; do ks_app_unit bundle "$KS_STACK_RUNTIME" "$W/here" $s | ks_unit_image; done
+ks_content stack/docker-compose.yml | tail -n 3; echo "due: $(ks_stack_restart_due)"; ks_stack_restarted; cat "$KS_PENDING" "$W/etc/backup-pending"; cut -d" " -f1,3- "$KS_WAITING"; (KS_VERIFY_FAILED=1; ks_stack_verified) || true; ks_stack_waits')
+    [[ $out == "$abi
+say: kn-paperless-db gets another image: postgres:18 (g18) goes, postgres:19 comes
+say: a backup of immich first
+backup.sh backup immich
+no server answers
+warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
+say: a backup of paperless first
+backup.sh backup paperless
+goes on
+services kn-nginx kn-immich kn-immich-db kn-paperless kn-paperless-db kn-sync-db
+files docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/immich.sh:0644
+images immich:3 immich-pg:14 paperless:2 postgres:18 nginx:1.29
+units kn-immich-admin.service
+set up v3
+unit v3
+2:SERVICES[immich]=\"kn-immich kn-immich-db\"
+3:FROZEN[immich]=\"/data/pg14\"
+4:SERVICES[paperless]=\"kn-paperless kn-paperless-db\"
+5:FROZEN[paperless]=\"/data/paperless\"
+11:            dump pg14 || return 1
+immich:3
+immich-pg:14
+postgres:19
+postgres:18
+networks:
+  knet:
+    subnet: 172.1.0.0
+due: 
+kn-immich
+immich kn-immich kn-immich-db
+immich no server answers
+not up: the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>). And immich waits for its backup and stays on the version it runs (no server answers). Without a backup, this once: KIWI_NO_BACKUP_FOR=APP
+not up: immich waits for its backup and stays on the version it runs (no server answers). Without a backup, this once: KIWI_NO_BACKUP_FOR=APP" ]] || { echo "an app whose backup failed ($rt):"; echo "$out"; exit 1; }
+    # the next apply: its backup works again, and nothing waits any more
+    [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; bundle immich:4; go; ls "$W/etc"' | tail -n 1) == "goes on" ]]
+    [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; export BACKUP_FAILS=immich; bundle immich:4; go; cat "$KS_WAITING"' | tail -n 1) == "immich 2026-12-01T00:00:00Z no server answers" ]]
+    # what the last apply put there of it, where its new version has other containers and files
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; echo old > "$W/here/kiwi/old.sh"; echo "STACK_APPS=\"immich|kn-immich kn-immich-db|kiwi/old.sh|;paperless|x||\"" > "$KS_STACK_ENV"
+KS_STACK_SERVICES=(kn-immich kn-immich-ml kn-nginx); KS_STACK_APPS=("immich|kn-immich kn-immich-ml|kiwi/immich.sh|kn-immich-admin.service"); KS_STACK_QUADLETS=(kn-immich.container kn-immich-ml.container)
+ctr bundle kn-immich-ml ml:4; bundle immich:4; go >/dev/null; echo "${KS_STACK_SERVICES[*]}; ${KS_STACK_QUADLETS[*]}; ${KS_STACK_FILES[*]}; ${KS_STACK_UNITS[*]:-}"; ks_stack_app_lists') == "kn-immich kn-immich-db kn-nginx; "*"; docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/old.sh:0644 kn-immich/new.conf:0644; 
+immich|kn-immich kn-immich-db|kiwi/old.sh|" ]]
+    # it cannot stay as it is: its network changes with this apply, or the stack moves to another runtime. Then nothing is touched
+    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 1) == "die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go "$KS_STACK_RUNTIME" "$W/here"' | tail -n 1) == "die: "* ]]
+done
+# (docker starts the whole stack anew: a compose file that would not do, or one that names the new image already, stops it)
+[[ $(ab docker 'export BACKUP_FAILS=immich CONFIG_RC=1; bundle immich:4; go' | tail -n 1) == "die: "* ]]
+[[ $(ab docker 'export BACKUP_FAILS=immich; runs kn-immich i2 immich:2; bundle immich:4; go' | tail -n 1) == "die: "* ]]
+[[ $(ab podman 'bundle; KS_STACK_RUNTIME=docker; go podman "$W/here"' | head -n 1) == "say: kn-immich moves to docker, which takes its image anew" ]]
+# with auto_update off a container whose name stands for a newer image restarts with the apply (podman); one that waits does not
+[[ $(ab podman 'KS_STACK_AUTO_UPDATE=off; bundle; have immich:3 i3b; have immich-pg:14 p14b; KS_KEPT=(kn-immich-db); systemctl() { :; }; podman() { if [[ $1 == container ]]; then cut -d" " -f1 "$W/ctr.${*: -1}"; else engine "$@"; fi; }
+ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-immich
+kn-immich
+on: " ]]
+# held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`, each app for itself
+[[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
+paperless kn-paperless kn-paperless-db
+goes on" ]]
+held=$(sed -n '/^backup_held() {$/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
+bh() { # RUNTIME [NAME=VALUE...]
+    printf 'kn-immich\nkn-nginx\nkn-paperless-db\n' > "$tmp/ab/etc/restart-pending"; [[ -s $tmp/ab/etc/backup-pending ]] || printf 'immich kn-immich kn-immich-db\npaperless kn-paperless kn-paperless-db\n' > "$tmp/ab/etc/backup-pending"
+    env "${@:2}" bash -c "set -euo pipefail; $held"'
+STACK_RUNTIME=$1 STACK_DIR=$2 STACK_SERVICES="kn-immich kn-immich-db kn-nginx kn-paperless kn-paperless-db"
+systemctl() { echo "systemctl $*"; }; host_units() { echo "units"; }; mesh_route() { :; }; leans() { return 1; }
+rc=0; held || rc=$?; echo "rc $rc"' /usr/bin/true "$1" "$tmp/ab/here" 2>&1; }
+ab podman true
+[[ $(bh podman) == *"systemctl restart kn-immich.service"*"systemctl restart kn-paperless-db.service"*"units"*"rc 0" && ! -e $tmp/ab/etc/restart-pending && ! -e $tmp/ab/etc/backup-pending ]]
+out=$(bh podman BACKUP_FAILS=immich)
+[[ $out == *"the backup before the new version of immich failed"*"systemctl restart kn-nginx.service
+systemctl restart kn-paperless-db.service"*"Still held: immich,"*"rc 1" && $out != *"restart kn-immich"* ]]
+[[ $(cat "$tmp/ab/etc/restart-pending" "$tmp/ab/etc/backup-pending") == "kn-immich
+immich kn-immich kn-immich-db" ]]
+[[ $(bh docker BACKUP_FAILS=immich) != *systemctl* && -s $tmp/ab/etc/restart-pending ]]
+[[ $(bh podman BACKUP_FAILS=immich KIWI_NO_BACKUP_FOR=immich) == *"immich: without a backup, as asked"*"restart kn-immich.service"*"rc 0" ]]
 # A new site gives every container of the machine another name (an AddHost line in its quadlet).
 # That alone restarts nothing: the names are written into the running container's hosts file, in
 # place. A quadlet that changed in anything else restarts as before; names an apply could not hand
@@ -636,9 +968,10 @@ podman() {      # the image each name points at on the machine, and the one each
     case "$1 $2" in
         "image inspect") case $5 in
             registry.example/control:2|registry.example/control:2.4.0) echo c1 ;; app:1) echo a1 ;; app:2) echo a2 ;;
-            both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
+            new:3) echo x2 ;; both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
         "container inspect") case $5 in
             kn-control) echo c1 ;; kn-app) echo a1 ;; kn-new) echo x1 ;; kn-both) echo b1 ;; kn-named) echo n1 ;; *) return 125 ;; esac ;;
+        "image exists") podman image inspect -f x "$3" >/dev/null ;;
         "inspect -f") echo "$HOSTS" ;;
     esac
 }
@@ -664,8 +997,19 @@ echo "after a cut-off run, another image: ${KS_IMAGES_MOVED[*]}"
 # one that restarts anyway (a file it mounts changed) is not judged, and is not restarted twice
 ks_stack_remember; name kn-control registry.example/control:2; ks_stack_compare; ks_stack_note_pending
 ks_stack_images_now kn-control; echo "due already, another image: ${KS_IMAGES_MOVED[*]:-none}"
+# auto_update off: the apply is how images change, and it pulled the newer ones under the names they had. A container that
+# runs an earlier one restarts, whether its unit changed or not; one that does not run is not started for it, and one that
+# is due anyway is not named twice. With auto_update on that is for kiwi-stack update, which makes its backup first
+name kn-app app:1; name kn-new new:3; ks_stack_remember; ks_stack_compare; ks_stack_note_pending; rm -f "$KS_PENDING"
+ks_stack_images_now; echo "on, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}"
+KS_STACK_AUTO_UPDATE=off
+ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING")"
+rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
+KS_KEPT=(kn-new); ks_stack_images_now; echo "off, its app waits for its backup: ${KS_IMAGES_MOVED[*]:-none}"; KS_KEPT=()
+name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
 # docker: nothing to judge (every apply starts its stack from nothing there)
-KS_STACK_RUNTIME=docker; if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
+KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
+if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
 [[ $out == "changed: kn-both.container; image name only: kn-control.container kn-app.container kn-new.container kn-named.container kn-down.container; names only: kn-named.container
 noted: kn-app kn-control kn-down kn-named kn-new 
 due: kn-both
@@ -674,7 +1018,14 @@ say: left as they run, their image has another name and is the same: kn-control 
 another image: kn-app kn-down kn-new; noted still: no; to restart: kn-app kn-both kn-down kn-new 
 say: left as they run, their image has another name and is the same: kn-control
 after a cut-off run, another image: kn-app
-due already, another image: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
+due already, another image: none
+on, newer under the same name: none
+say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-new
+off, newer under the same name: kn-new; to restart: kn-new 
+off, due already: none
+off, its app waits for its backup: none
+off, no image under its name here (the pull failed): none
+docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
 # A file that is there already as it should be is left alone (the same inode: a container has it
 # mounted), one whose content or mode differs is replaced; a unit that did not change costs no
@@ -766,6 +1117,86 @@ restart kn-broken.service
 -- an earlier apply ended before its units ran
 5
 marker left: no" ]]
+# An apply that changes nothing restarts, reloads and rewrites nothing (kiwi-server's backlog 269). systemd-resolved
+# restarts only for a setting it has not read; the kernel's settings and modules files are written whole and only when
+# they differ; the home network's rules are loaded only when they differ or are not loaded; the network's CA goes into
+# the trust store once. Each said only when it was done.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+R=$KS_TMP/unchanged; mkdir -p "$R/state" "$R/etc"; me=$(id -un):$(id -gn); log=$R/log; : > "$log"
+ks_say() { echo "say: ${*%% (*}"; }
+ks_write() { mkdir -p "$R$(dirname "$1")"; cat > "$R$1.tmp"; ks_put "$R$1.tmp" "$R$1" "${2:-0644}" "$me"; echo "write $1 $KS_WROTE" >> "$log"; }
+install() { :; }; modprobe() { :; }; sysctl() { echo "sysctl $*" >> "$log"; }
+systemctl() { case $1 in is-active) return 0 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+did() { grep -v "^write .* 0$" "$log" | tr "\n" ";" || true; : > "$log"; }
+echo "-- systemd-resolved"
+KS_RESOLVED_OWN=/etc/systemd/resolved.conf.d/90-kiwi-stack.conf KS_RESOLV_CONF=$R/etc/resolv.conf
+ss() { cat "$R/listening" 2>/dev/null || true; }
+KS_STACK_NO_RESOLVED_STUB=1 KS_STACK_DNS_IP=172.128.0.2
+ks_resolved_setup; did; echo
+ks_resolved_setup; echo "again: $(did)"
+echo "UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*" > "$R/listening"; ks_resolved_setup >/dev/null; echo "its listener is still there: $(did)"; rm "$R/listening"
+rm "$KS_RESOLV_CONF"; ks_resolved_setup >/dev/null; echo "its resolv.conf is another: $(did)"
+KS_STACK_NO_RESOLVED_STUB=0; ks_resolved_setup >/dev/null; echo "another setting: $(did)"; ks_resolved_setup; echo "again: $(did)"
+echo "-- the kernel"
+KS_STACK_RUNTIME=docker KS_STACK_NO_RESOLVED_STUB=0 KS_STACK_DNS_IP= KS_STACK_KMODS=(wireguard) KS_STACK_SYSCTL=(net.ipv4.ip_forward=1)
+ks_resolved_setup() { :; }; systemctl() { case $1 in is-active) return 1 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+ks_stack_host_prep; did; echo; ks_stack_host_prep; echo "again: $(did)"
+KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_MESH_VIA=172.128.0.3
+ks_firewall_trust_mesh; did; echo; ks_firewall_trust_mesh; echo "again: $(did)"
+echo "-- the rules of the home network"
+KS_LAN_FILE=$R/etc/lan.nft KS_STACK_LAN_RULES=("192.168.1.0/24 all" "192.168.20.0/24 tcp:443")
+# (the table as the kernel has it: what was loaded last, until someone changes it there)
+nft() { case "$1 ${2:-}" in "-s list") cat "$R/loaded" 2>/dev/null ;; "-c -f") return 0 ;; "-f "*) echo "nft $*" >> "$log"; grep -v "^delete\|^table inet kiwi_lan$" "$2" > "$R/loaded" ;; esac; }
+ks_unit() { cat > /dev/null; }; ks_enable() { :; }
+ks_firewall_lan; did | sed "s|$R||g"; echo; ks_firewall_lan; echo "again: $(did)"
+rm "$R/loaded"; ks_firewall_lan >/dev/null; echo "not loaded any more: $(did | sed "s|$R||g")"
+printf "%s\n" "table inet kiwi_lan {" "}" > "$R/loaded"; ks_firewall_lan >/dev/null; echo "emptied by someone, the table still there: $(did | sed "s|$R||g")"
+sed -i "/192.168.20.0/d" "$R/loaded"; ks_firewall_lan >/dev/null; echo "a rule taken out by hand: $(did | sed "s|$R||g")"
+rm "$KS_LAN_FILE.loaded"; ks_firewall_lan >/dev/null; echo "an apply cut off before it loaded them: $(did | sed "s|$R||g")"
+ks_firewall_lan; echo "again: $(did)"
+KS_STACK_LAN_RULES=("192.168.1.0/24 all"); ks_firewall_lan >/dev/null; echo "other rules: $(did | sed "s|$R||g")"
+echo "-- the CA"
+KS_STATE_DIR=$R/state; declare -A KS_FILES=([ca_cert]="$(printf one | base64)")
+ks_file() { KS_WROTE=$KS_WROTE_NEXT; }; ks_is_debian() { return 0; }; ks_apt() { :; }
+update-ca-trust() { echo "trust store" >> "$log"; return "${rc:-0}"; }; update-ca-certificates() { update-ca-trust; }
+KS_WROTE_NEXT=1; ks_trust_ca; did; echo; KS_WROTE_NEXT=0; ks_trust_ca; echo "again: $(did)"
+rm "$KS_STATE_DIR/ca.trusted"; ks_trust_ca >/dev/null; echo "cut off before the trust store had it: $(did)"
+KS_FILES[ca_cert]=$(printf two | base64); rc=1; ks_trust_ca >/dev/null; echo "another CA, and the trust store fails: $(did)"
+rc=0; ks_trust_ca >/dev/null; echo "the next apply: $(did)"; ks_trust_ca; echo "again: $(did)"' 2>&1) || { echo "an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+[[ $out == "-- systemd-resolved
+say: systemd-resolved: the host resolves through this stack's Pi-hole at 172.128.0.2 while the stack runs
+write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+its listener is still there: systemctl restart systemd-resolved;
+its resolv.conf is another: systemctl restart systemd-resolved;
+another setting: write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+-- the kernel
+write /etc/modules-load.d/kiwi-wireguard.conf 1;write /etc/sysctl.d/90-kiwi-stack.conf 1;sysctl -q -w net.ipv4.ip_forward=1;
+again: sysctl -q -w net.ipv4.ip_forward=1;
+write /etc/modules-load.d/kiwi-br_netfilter.conf 1;write /etc/sysctl.d/91-kiwi-mesh.conf 1;sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+again: sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+-- the rules of the home network
+say: the groups of the home network: 2 kept on this machine
+nft -f /etc/lan.nft;
+again: 
+not loaded any more: nft -f /etc/lan.nft;
+emptied by someone, the table still there: nft -f /etc/lan.nft;
+a rule taken out by hand: nft -f /etc/lan.nft;
+an apply cut off before it loaded them: nft -f /etc/lan.nft;
+again: 
+other rules: nft -f /etc/lan.nft;
+-- the CA
+say: fleet CA trusted
+trust store;
+again: 
+cut off before the trust store had it: trust store;
+another CA, and the trust store fails: trust store;
+the next apply: trust store;
+again: " ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
 # The role's log is root's alone, and a trace (bash -x) is switched off before anything goes into
 # it: the script carries the stack's files in its variables
 touch "$tmp/role.log"; chmod 0644 "$tmp/role.log"
@@ -776,6 +1207,67 @@ ks_log_open 2>/dev/null
 case $- in *x*) echo traced ;; *) echo quiet ;; esac
 stat -c %a "$KS_LOG"' _ "$tmp/role.log" 2>/dev/null)
 [[ $out == $'quiet\n600' ]]
+# Two more steps of an apply that changes nothing do nothing (kiwi-server's backlog 269). The tagged interfaces: their
+# two files are written, and their script run, only when a file differs or an interface is not as its line says. The
+# parts that run by a permission: asked about again only when one of them changed, the list of them did, or the stack
+# started from nothing. Each said only when it was done.
+mkdir -p "$tmp/steps/bin" "$tmp/steps/sbin" "$tmp/steps/run"
+cat > "$tmp/steps/bin/ip" <<EOF
+#!/bin/bash
+R=$tmp/steps
+case "\$*" in
+    "-o -4 route show default") echo "default via 192.168.1.1 dev eth0 proto dhcp" ;;
+    "-o link show dev "*" up") grep -q "^\$5 " \$R/links 2>/dev/null && echo "7: \$5: <BROADCAST,UP>" ;;
+    "-o -4 addr show dev "*) awk -v n="\$6" '\$1 == n {print "7: " n "    inet " \$2 " brd x scope global " n}' \$R/links 2>/dev/null ;;
+    "link show dev "*) grep -q "^\$4 " \$R/links 2>/dev/null ;;
+    "link add link "*) echo "\$6 -" >> \$R/links; echo "ip \$*" >> \$R/log ;;
+    "addr replace "*) sed -i "s|^\$5 .*|\$5 \$3|" \$R/links; echo "ip \$*" >> \$R/log ;;
+    "link del dev "*) sed -i "/^\$4 /d" \$R/links; echo "ip \$*" >> \$R/log ;;
+    *) echo "ip \$*" >> \$R/log ;;
+esac
+EOF
+printf '#!/bin/bash\necho "kiwi-lease $*" >> %s\n' "$tmp/steps/log" > "$tmp/steps/sbin/kiwi-lease"; chmod +x "$tmp/steps/bin/ip" "$tmp/steps/sbin/kiwi-lease"
+out=$(KS_TMP=$tmp PATH=$tmp/steps/bin:$PATH bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+R=$KS_TMP/steps; me=$(id -un):$(id -gn); log=$R/log; : > "$log"; : > "$R/links"
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }
+ks_unit() { cat > /dev/null; }; ks_enable() { :; }; ks_disable() { :; }
+did() { { grep -o "link add link [^ ]* name [^ ]*\|link del dev [^ ]*\|addr replace [^ ]*\|kiwi-lease .*" "$log" || true; } | tr "\n" ";"; : > "$log"; }
+echo "-- tagged interfaces"
+KS_VLANS_FILE=$R/etc/vlans KS_VLANS_BIN=$R/sbin/kiwi-vlans KS_STACK_VLANS=("20 10.0.20.1/24" "30 10.0.30.1/24 eth1")
+ks_vlans; did; echo
+was=$(stat -c %i "$KS_VLANS_FILE" "$KS_VLANS_BIN" | tr "\n" " ")
+ks_vlans; echo "again: $(did)$([[ $(stat -c %i "$KS_VLANS_FILE" "$KS_VLANS_BIN" | tr "\n" " ") == "$was" ]] || echo "a file was written anew")"
+sed -i "/^eth0.20 /d" "$R/links"; ks_vlans >/dev/null; echo "one of them is gone: $(did)"
+sed -i "s|^eth1.30 .*|eth1.30 10.9.9.9/24|" "$R/links"; ks_vlans >/dev/null; echo "one has another address: $(did)"
+KS_STACK_VLANS=("20 10.0.20.1/24"); ks_vlans >/dev/null; echo "one fewer in the bundle: $(did)"
+ks_vlans; echo "again: $(did)"
+echo "-- the parts that run by a permission"
+KS_LEASE_BIN=$R/sbin/kiwi-lease KS_LEASE_RUN=$R/run KS_STACK_RUNTIME=podman
+KS_STACK_LEASED=(kn-cloud kn-cloud-db) KS_LEASED_BEFORE="kn-cloud kn-cloud-db"; touch "$R/run/state-kn-cloud"
+ks_stack_leased 0 kn-nginx; echo "nothing of them changed: $(did)$(ls "$R/run")"
+ks_stack_leased 0 kn-nginx kn-cloud-db; echo "one of them restarted: $(did)$(ls "$R/run")"
+KS_LEASED_BEFORE="kn-cloud"; ks_stack_leased 0 >/dev/null; echo "another list of them: $(did)"
+KS_LEASED_BEFORE="kn-cloud kn-cloud-db"; ks_stack_leased 1 >/dev/null; echo "the stack started from nothing: $(did)"
+KS_STACK_LEASED=(); ks_stack_leased 1; echo "none: $(did)"' 2>&1) || { echo "the steps of an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+[[ $out == "-- tagged interfaces
+say: tagged interfaces (VLANs): eth0.20 10.0.20.1/24, eth1.30 10.0.30.1/24
+link add link eth0 name eth0.20;addr replace 10.0.20.1/24;link add link eth1 name eth1.30;addr replace 10.0.30.1/24;
+again: 
+one of them is gone: link add link eth0 name eth0.20;addr replace 10.0.20.1/24;addr replace 10.0.30.1/24;
+one has another address: addr replace 10.0.20.1/24;addr replace 10.0.30.1/24;
+one fewer in the bundle: link del dev eth1.30;addr replace 10.0.20.1/24;
+again: 
+-- the parts that run by a permission
+nothing of them changed: state-kn-cloud
+say: run by their permission (kiwi-lease show): kn-cloud kn-cloud-db
+one of them restarted: kiwi-lease tick;
+another list of them: kiwi-lease tick;
+the stack started from nothing: kiwi-lease tick;
+none: " ]] || { echo "the steps of an apply that changes nothing:"; echo "$out"; exit 1; }
 # A part's word on its new settings (KS_STACK_CHECKS) before the stack is written: asked in a
 # throwaway container with the new files from a copy; not asked without its image, or when nothing
 # of it changes; its no stops the apply while every file on the machine is still the old one
@@ -1048,6 +1540,83 @@ rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
 grep -qx "Endpoint = 198.51.100.4:51820" "$d/wg0.resolved.conf"
 vpn_endpoint                                    # the same: nothing written, 0
 '
+# the machine's own WireGuard keys (wg-key.sh): a key is made here, a config that names it gets it, one that names a key
+# this machine does not hold is refused before anything is written
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/wgk; mkdir -p "$d/stack/kn-vpn-client" "$d/stack/kiwi/mesh" "$d/bundle/kn-vpn-client"
+export KIWI_WG_DIR=$d/keys KS_STACK_ENV=$d/stack.env KS_APPLY_LOCK=$d/lock KIWI_WG_SILENT=2
+KS_WG_SCRIPT=$d/wg-key.sh; ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"
+printf "STACK_DIR=%s\nSTACK_RUNTIME=podman\nSTACK_VPN_CONTAINER=kn-vpn-client\n" "$d/stack" > "$KS_STACK_ENV"
+# the pair of RFC 7748 (6.1, Alice): the public half is the one WireGuard has
+mkdir -p "$d/keys"; pub=hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=
+echo "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" > "$d/keys/hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo.key"; chmod 0600 "$d"/keys/*.key
+"$KS_WG_SCRIPT" has "$pub"
+new=$("$KS_WG_SCRIPT" make); "$KS_WG_SCRIPT" has "$new"; [[ $new != "$pub" ]]
+[[ $(stat -c %a "$d/keys") == 700 && -z $(find "$d/keys" -type f ! -perm 600) && $(ls -A "$d/keys" | wc -l) == 2 ]]
+if "$KS_WG_SCRIPT" has AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; then echo "a key nobody made"; exit 1; fi
+conf() { echo "[Interface]"; [[ -z $1 ]] || echo "# PublicKey = $1"; printf "PrivateKey = %s\nAddress = 10.8.0.5/24\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = srv\nPresharedKey = %s\nEndpoint = 192.0.2.1:51820\n" "$2" "$3"; }
+conf "$pub" "" p1 > "$d/c"; chmod 0600 "$d/c"; "$KS_WG_SCRIPT" fill "$d/c"
+grep -qx "PrivateKey = dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" "$d/c" && grep -qx "PresharedKey = p1" "$d/c" && [[ $(stat -c %a "$d/c") == 600 ]]
+conf AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "" p1 > "$d/c"; cp "$d/c" "$d/c2"
+rc=0; "$KS_WG_SCRIPT" fill "$d/c" 2>/dev/null || rc=$?; [[ $rc == 3 ]] && cmp -s "$d/c" "$d/c2"
+# an apply: refused as a whole when the key is not here
+KS_BUNDLE_DIR=$d/bundle; KS_STACK_DIR=$d/stack; KS_STACK_PREFIX=kn; KS_STACK_FILES=(docker-compose.yml:0644 kn-vpn-client/wg0.conf:0600)
+cp "$d/c" "$d/bundle/kn-vpn-client/wg0.conf"
+if ( ks_wg_preflight ) 2>"$d/err"; then echo "a key this machine does not hold must stop the apply"; exit 1; fi
+grep -q "Nothing was changed" "$d/err"
+ks_put() { [[ -f $2 ]] && cmp -s "$1" "$2" && { rm -f "$1"; return 0; }; mv -f "$1" "$2"; chmod "$3" "$2"; }       # (no root here)
+dest=$d/stack/kn-vpn-client/wg0.conf; trial=$d/keys/trial/vpn-client
+ks_enable() { echo "$*" >> "$d/enabled"; }
+conf "" old0000 p0 > "$dest"; conf "$new" "" p1 > "$d/bundle/kn-vpn-client/wg0.conf"
+ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+priv=$(cat "$d/keys/$(tr "/+" "_-" <<< "${new%=}").key")
+grep -qx "PrivateKey = $priv" "$dest"; [[ ! -e $d/stack/kn-vpn-client/.kiwi-wg-new && $(cat "$trial/dest") == "$dest" ]]
+grep -qx "PrivateKey = old0000" "$trial/one"; grep -qx "PrivateKey = $priv" "$trial/two"
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest ]]              # the same again: the trial goes on
+# the trial: the container still runs with the config from before (its restart is held), then with this one
+mkdir -p "$d/bin"; export PATH=$d/bin:$PATH KIWI_STACK_BIN=$d/bin/kiwi-stack
+cat > "$d/bin/podman" <<P
+#!/bin/bash
+case \$* in *inspect*) cat "$d/started" ;; *ping*) grep -q "\$(sed -n "s/^PrivateKey = //p" "$dest")" "$d/known" ;; esac
+P
+printf "#!/bin/bash\necho \"\$*\" >> \"%s\"\n" "$d/restarts" > "$d/bin/kiwi-stack"
+printf "#!/bin/bash\nexit 0\n" > "$d/bin/logger"; cp "$d/bin/logger" "$d/bin/systemctl"; chmod 0755 "$d"/bin/*
+echo "old0000" > "$d/known"; : > "$d/restarts"
+echo "2020-01-01 00:00:00.5 +0000 UTC" > "$d/started"
+"$KS_WG_SCRIPT" watch; [[ -s $trial/dest && ! -s $d/restarts ]]          # not in use yet: nothing is asked, nothing changes
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new trial" ]]
+date -d "+1 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch; "$KS_WG_SCRIPT" watch; [[ ! -s $d/restarts ]]     # silent, not for long enough
+sleep 2.1; "$KS_WG_SCRIPT" watch > "$d/said"                             # the master does not know the new key: the one from before
+grep -q "takes its other WireGuard key" "$d/said"; grep -qx "PrivateKey = old0000" "$dest"; [[ $(cat "$d/restarts") == vpn-restart ]]
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "stays with that" "$d/said"; [[ ! -e $trial && $(cat "$d/keys/back-vpn-client") == "$new" ]]
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest && ! -e $d/keys/back-vpn-client ]]     # the next apply tries it again
+echo "$priv" > "$d/known"; date -d "+2 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "answers with the new WireGuard key" "$d/said"; [[ ! -e $trial ]]
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new works" ]]
+# a trial cut off while it was written down (no dest): there is none, and the next one starts anew
+rm "$dest"; conf "" old0000 p0 > "$dest"; mkdir -p "$trial"; echo x > "$trial/one"; "$KS_WG_SCRIPT" watch; ks_wg_put kn-vpn-client/wg0.conf 0600
+grep -qx "PrivateKey = old0000" "$trial/one"
+# the switch to the standby wrote another address into the config meanwhile: the other key goes there too
+sed -i "s/192.0.2.1:/192.0.2.9:/" "$dest"; echo old0000 > "$d/known"; "$KS_WG_SCRIPT" watch; sleep 2.1; "$KS_WG_SCRIPT" watch >/dev/null
+grep -qx "PrivateKey = old0000" "$dest"; grep -qx "Endpoint = 192.0.2.9:51820" "$dest"
+# keys no config names any more go; the ones of a trial, of a config and the ones given stay
+"$KS_WG_SCRIPT" tidy "$pub"; [[ $(ls "$d/keys"/*.key | wc -l) == 2 ]]
+"$KS_WG_SCRIPT" watch >/dev/null; "$KS_WG_SCRIPT" tidy; [[ -z $(ls "$d/keys"/*.key 2>/dev/null) ]]
+# neither key was made here (another server, a new peer): no trial
+conf "" aaaa p0 > "$dest"; conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $trial ]]
+KS_FILES[stack/kn-vpn-client/wg0.conf]=$(conf "$pub" "" p1 | base64 -w0)       # (embedded in a role script; its key went above)
+if ( ks_wg_preflight ) 2>/dev/null; then echo "an embedded config: a key that is not here must stop it too"; exit 1; fi
+unset "KS_FILES[stack/kn-vpn-client/wg0.conf]"
+# a key made elsewhere (installed anew) that the config names: tried like one of its own, on a machine that has no script yet
+rm "$KS_WG_SCRIPT"; ks_wg_install() { ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"; }; rm -f "$d/enabled"
+conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $KS_WG_SCRIPT && ! -e $d/enabled ]]
+conf "$pub" cccc p2 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+[[ -x $KS_WG_SCRIPT && $(cat "$d/enabled") == "--now kiwi-wg-key.timer" ]]
+grep -qx "PrivateKey = bbbb" "$trial/one"; grep -qx "PrivateKey = cccc" "$dest"
+'
 # no VPN client any more (the machine's own WireGuard): a route of the mesh into a stack network goes, another stays
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -1104,6 +1673,59 @@ rm "$tmp/nm/router"
 if nm_try 10.79.0.119/24 10.79.0.9 2>/dev/null; then echo "an address without its router must fail"; exit 1; fi
 [[ $(cat "$tmp/nm/up") == "Wired connection 1" && $(cat "$tmp/nm/has") == 10.79.0.121/24 ]] || { echo "the connection from before is not back"; exit 1; }
 if grep -q kiwi-static "$tmp/nm/profiles"; then echo "the profile that did not work is still there"; exit 1; fi
+# A calendar timer that runs and gets another time is stopped before systemd reads it, and counts from now when it starts
+# again: else it fires at once when the new time lies between its last run and now (tests/timer-systemd.sh shows that with
+# systemd itself). A persistent one: its stamp set to now, also when it does not run or its unit is new (turned off and on
+# again: the stamp stays on the disk). Any other: disabled and enabled anew. One that is as it was is left alone.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+T=$KS_TMP/timer; mkdir -p "$T/units" "$T/stamps"; me=$(id -un):$(id -gn); : > "$T/log"; : > "$T/active"
+KS_SYSTEMD_DIR=$T/units KS_TIMER_STAMPS=$T/stamps KS_RELOAD_MARK=$T/read
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }
+systemctl() { case $1 in is-active) grep -qx "$3" "$T/active" ;; *) echo "$*" >> "$T/log" ;; esac; }
+did() { tr "\n" ";" < "$T/log"; : > "$T/log"; }
+old() { echo "$(( ($(date +%s) - $(stat -c %Y "$T/stamps/stamp-kiwi-stack-update.timer")) / 3600 )) h old"; }
+weekly() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=true" | ks_timer kiwi-stack-update.timer; }
+daily() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=false" | ks_timer kiwi-stack-vpn-restart.timer; }
+weekly "Sun 00:00"; daily "04:00"; echo "new: $(did)"
+printf "%s\n" kiwi-stack-update.timer kiwi-stack-vpn-restart.timer > "$T/active"; touch -d "3 days ago" "$T/stamps/stamp-kiwi-stack-update.timer"
+weekly "Sun 00:00"; daily "04:00"; echo "as they were: $(did)"
+weekly "Mon 03:30"; echo "the weekly one, another day: $(did) its stamp is $(old)"
+daily "05:00"; echo "the daily one, another hour: $(did)"
+: > "$T/active"; weekly "Tue 03:30"; daily "06:00"; echo "neither runs: $(did)"
+three() { touch -d "3 days ago" "$T/stamps/stamp-kiwi-stack-update.timer"; }
+three; weekly "Tue 03:30"; echo "as it was, does not run: $(did) $(old)"
+three; weekly "Wed 03:30"; echo "another day, does not run: $(did) $(old)"
+three; rm "$T/units/kiwi-stack-update.timer"; weekly "Thu 03:30"; echo "turned off and on again: $(did) $(old)"
+rm "$T/stamps/stamp-kiwi-stack-update.timer" "$T/units/kiwi-stack-update.timer"; weekly "Thu 03:30"; echo "never ran: $(did) $(ls "$T/stamps")"') || { echo "a timer with another time ended early: $out"; exit 1; }
+[[ $out == "new: daemon-reload;daemon-reload;
+as they were: 
+the weekly one, another day: stop kiwi-stack-update.timer;daemon-reload;start kiwi-stack-update.timer; its stamp is 0 h old
+the daily one, another hour: disable -q --now kiwi-stack-vpn-restart.timer;daemon-reload;enable -q --now kiwi-stack-vpn-restart.timer;
+neither runs: daemon-reload;daemon-reload;
+as it was, does not run:  72 h old
+another day, does not run: daemon-reload; 0 h old
+turned off and on again: daemon-reload; 0 h old
+never ran: daemon-reload; " ]] || { echo "a timer with another time:"; echo "$out"; exit 1; }
+[[ $(grep -c "^        ks_timer kiwi-stack-\(update\|vpn-restart\).timer <<UNIT$" lib.sh) == 2 ]] || { echo "the two calendar timers must go through ks_timer"; exit 1; }
+# a part's own calendar timer goes the same way (ks_stack_unpack), any other unit of a part is only written
+[[ $(sed -n '/^ks_stack_unpack() {/,/^}/p' lib.sh | grep -c 'ks_timer "$unit"') == 1 ]] || { echo "the parts' calendar timers must go through ks_timer"; exit 1; }
+# and one that was stopped with the stack while its time passed counts from now when the stack starts (timers_from_now): not
+# one that asks for its missed run, one that runs, one that never ran since the machine started, or one without a calendar
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+eval "$(sed -n "/^timers_from_now() {/,/^}/p" kiwi-stack)"
+KS_SYSTEMD_DIR=$KS_TMP/tfn; mkdir -p "$KS_SYSTEMD_DIR"; cd "$KS_SYSTEMD_DIR"
+STACK_UNITS="past.timer kept.timer runs.timer boot.timer every.timer part.service"
+printf "[Timer]\nOnCalendar=daily\n" | tee past.timer runs.timer > boot.timer; printf "[Timer]\nOnCalendar=daily\nPersistent=true\n" > kept.timer
+printf "[Timer]\nOnUnitActiveSec=1h\n" > every.timer; : > part.service
+systemctl() { case "$1 ${*: -1}" in "is-active runs.timer") return 0 ;; "is-active "*) return 3 ;; "show boot.timer") echo 0 ;; "show "*) echo 512 ;; *) echo "$*" ;; esac; }
+timers_from_now; rm past.timer; echo "--"; timers_from_now')
+[[ $out == "disable -q past.timer
+daemon-reload
+enable -q past.timer
+--" ]] || { echo "timers at a start of the stack:"; echo "$out"; exit 1; }
 # the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -1370,6 +1992,7 @@ upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; 
 : > "$d/log"; rm -f "$d/run/leaving"; upd km-vpn-server; [[ ! -s $d/log ]]
 '
 grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
+[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
 # a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
 bash -c '
 set -euo pipefail
@@ -1422,6 +2045,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 kn-db.service|db:1|true
 kn-web.service|web:1|false
@@ -1646,6 +2273,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 (pulled)
 update: new images for kn-db: waiting until they are well
@@ -1934,7 +2565,7 @@ backup_first() { :; }; mesh_route() { :; }
 # (the old images have a test of their own: here, that an update looks at them when it ended well, and only then)
 old_images() { TIDIED=1; }
 update() {
-    UPDATE_RC=0 TIDIED=0; update_verb "$@"; exec 8>&-      # (the lock goes with each run, as with each process)
+    UPDATE_RC=0 TIDIED=0 REMEMBERED=0; update_verb "$@"; exec 8>&-      # (the lock and what it remembered go with each run, as with each process)
     (( $# )) || [[ $TIDIED == $(( UPDATE_RC == 0 )) ]] || echo "the old images: looked at ($TIDIED) after an update that ended with $UPDATE_RC"
 }
 notes() { if [[ -s $KS_WENT_BACK ]]; then cut -d' ' -f1-4,6- "$KS_WENT_BACK"; else echo "(no notes)"; fi; }
@@ -1960,6 +2591,10 @@ echo "-- an apply that pulls it (auto_update off)"; (
 echo "-- a newer image comes"; slept >/dev/null
 registry web:1 w4
 update; echo "waited $(slept)s, runs $(runs kn-web), $(notes)"
+echo "-- the stack's own units start again after an update only when a container of the stack restarted in it"
+echo "after that one: $(any_restarted && echo yes || echo no)"
+update >/dev/null; echo "after one that found nothing newer: $(any_restarted && echo yes || echo no)"
+( REMEMBERED=0; echo "after one that did not look at the images (auto_update off): $(any_restarted && echo yes || echo no)" )
 echo "-- one without a check that restarts on its new image, one that stays up"
 registry db:1 d2
 update; echo "waited $(slept)s, runs $(runs kn-db)"
@@ -2267,7 +2902,7 @@ grep -qxF '    (( UPDATE_RC )) || old_images quiet || true' kiwi-stack || { echo
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }
@@ -2303,4 +2938,40 @@ install -d -m 0755 -o core -g core stack/new
 chown -h core:core stack/plain"
 [[ ${out//"$D/"/} == "$want" ]] || { echo "folders:"; diff <(echo "$want") <(echo "${out//"$D/"/}") || true; exit 1; }
 rm -rf "$D"
+# router advertisements: not set, a machine takes them as any machine does and nothing is loaded (a table from before
+# goes); "none": it takes none; a router the network names, by its MAC address; a list without any MAC address: nothing
+bash -c '
+set -euo pipefail
+. ./lib.sh
+R=$(mktemp -d); KS_RA_FILE=$R/ra.nft KS_SYSTEMD_DIR=$R; : > "$R/log"
+nft() { echo "nft $*" >> "$R/log"; [[ $1 != -s ]] || cat "$R/ra.nft"; }
+ks_say() { echo "say: $*" >> "$R/log"; }; ks_warn() { :; }; ks_unit() { cat > "$R/$1"; }; ks_enable() { :; }; ks_disable() { :; }; ks_replace() { mv "$1" "$2"; }
+ks_firewall_ra; KS_STACK_RA=(); ks_firewall_ra; KS_STACK_RA=(02:00:00:00:00:a nonsense); ks_firewall_ra
+[[ ! -s $R/log && ! -e $R/ra.nft ]]                                # not set, empty, nothing that is a MAC address: nothing
+KS_STACK_RA=(none); ks_firewall_ra
+grep -q "^nft -f $R/ra.nft$" "$R/log" && grep -q "none taken on this machine" "$R/log" && [[ -e $R/kiwi-ra.service ]]
+: > "$R/log"; ks_firewall_ra; ! grep -q "^nft -f\|^say" "$R/log"      # the same again: left alone
+unset KS_STACK_RA; ks_firewall_ra
+grep -q "^nft delete table inet kiwi_ra$" "$R/log" && [[ ! -e $R/ra.nft && ! -e $R/kiwi-ra.service ]]   # not set any more: gone
+rm -rf "$R"
+KS_STACK_RA=(none)
+out=$(ks_ra_nft)
+[[ $(grep -c "nd-router-advert" <<<"$out") == 1 ]] && grep -q "^    icmpv6 type nd-router-advert drop$" <<<"$out"
+KS_STACK_RA=(02:00:00:00:00:AA bad 02:00:00:00:00:bb)
+out=$(ks_ra_nft 2>/dev/null)
+grep -q "^    icmpv6 type nd-router-advert ether saddr { 02:00:00:00:00:aa,02:00:00:00:00:bb } accept$" <<<"$out"
+[[ $(tail -n 3 <<<"$out" | head -n 1) == "    icmpv6 type nd-router-advert drop" ]]
+if grep -q "bad" <<<"$out"; then exit 1; fi
+grep -q "ks_firewall_lan ks_firewall_ra ks_vlans" lib.sh
+'
+# the same rule on this kernel, with a router beside the machine that advertises itself (tests/ra-netns.sh),
+# wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/ra-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/ra-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/ra-netns.sh
+    else echo "left out: tests/ra-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/ra-netns.sh (no nft, ip or nsenter here)"
+fi
 echo "kiwi-stack checks: ok"

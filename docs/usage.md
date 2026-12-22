@@ -7,7 +7,7 @@ Every command runs on the machine, as root.
 | `kiwi-stack apply DIR` | Installs the bundle in `DIR` and starts the stack. [What apply does](apply.md) lists the steps. A bundle that needs a newer kiwi-stack is refused before anything changes. |
 | `kiwi-stack status` | Shows the containers and the host units, and names every container that is not running or not healthy. It looks once and does not wait: a container whose health check has not passed yet is named as still starting. It also names every container an update [went back](#when-a-new-image-does-not-work) for, or left on a new image it is not well on. |
 | `kiwi-stack verify` | Checks that every container of the stack is running, and healthy where it has a health check of its own. [How verify waits](#how-verify-waits) says how long it waits. It exits with 1 and names each container that is not running or not healthy; for an unhealthy one it also shows the last line its health check wrote. |
-| `kiwi-stack start` | Starts the whole stack, then the host units. |
+| `kiwi-stack start` | Starts the whole stack, then the host units. A calendar timer among them whose time passed while the stack was stopped waits for its next time, unless its unit sets `Persistent=true`, as the backup does: that one runs now. |
 | `kiwi-stack stop` | Stops the host units and the stack. |
 | `kiwi-stack restart` | Stops and starts the stack. |
 | `kiwi-stack logs [service]` | Follows the log of one container, or of all of them. |
@@ -15,12 +15,13 @@ Every command runs on the machine, as root.
 | `kiwi-stack update --go-back NAME` | Puts the container `NAME` back on the image it had before an update that left it on a new image it was not well on, and checks it there. |
 | `kiwi-stack update --forget NAME` | Forgets what an update noted for the container `NAME`. The next update takes the newest image for it again. |
 | `kiwi-stack vpn-restart` | Restarts the VPN client and the containers that depend on it. A daily timer runs this when the bundle asks for it. |
-| `kiwi-stack held` | Restarts the services a change left waiting (`/etc/kiwi-server/restart-pending`) and runs the parts' own scripts that waited with them. kiwi-server's agent runs it in the machine's update window, or when a person says so. Says `nothing is held` when nothing waits. |
+| `kiwi-stack held` | Restarts the services a change left waiting (`/etc/kiwi-server/restart-pending`) and runs the parts' own scripts that waited with them. An app that gets a new version is backed up first; if that fails, it [waits](apply.md#an-app-that-waits-for-its-backup) and the others restart. kiwi-server's agent runs it in the machine's update window, or when a person says so. Says `nothing is held` when nothing waits. |
 | `kiwi-stack old-images` | Removes the images of the stack's own repositories that nothing needs any more, and says what went and how much room that gave. An update and an apply that ended well do this themselves ([Old images](#old-images)). |
 | `kiwi-stack endpoint` | For a master that is named, not numbered: resolves the name in `wg0.conf` and, when the address is another than before, writes `wg0.resolved.conf` anew and restarts the VPN client. `kiwi-stack-endpoint.timer` runs it every minute. Does nothing when the config gives an address. |
 | `kiwi-stack mesh-route` | Sets the machine's route of the mesh again: through the container its stack routes the mesh through (the VPN server on a master, the VPN client on a node). That container's unit runs it after each start, so a restart of it alone, by hand, after a crash or by an update, keeps the machine in the mesh. Does nothing where the stack routes no mesh. |
 | `kiwi-stack names [ZONE]` | Writes how this machine answers the network's names into the folder its Pi-hole reads (`names/zone.hosts`), from the zone kiwi-server's agent keeps (`/var/lib/kiwi-server/engine/names/zone.tsv`, or `ZONE`). Only when the bundle says how it answers (`STACK_NAMES_VIEW`): every name at its one address, the same on a master and on a site's gateway; a second master in use also at the name's place in its range for phones. Without it, it does nothing; a view it wrote before goes. kiwi-server's agent runs it at every report; an apply writes the view too. |
 | `kiwi-stack ready [list\|start\|stop] [CONTAINER...]` | The containers of parts this machine keeps ready for another one (a standby): `list` says each one's state; `start` starts them (kiwi-server's switch does), `stop` stops them. An apply makes them and never starts them. |
+| `kiwi-stack wg-key make` | Makes a WireGuard key for this machine and prints its public half; the private half stays in `/etc/kiwi-server/wireguard/`. kiwi-server asks for it (`kiwi-server rotate NETWORK machine-key NAME`). `kiwi-stack wg-key has PUBLIC` says whether the machine holds a key, `state` which key each tunnel has and whether its master answered with it, `tidy` removes the keys no config names. See [WireGuard keys made on the machine](#wireguard-keys-made-on-the-machine). |
 | `kiwi-stack backup` | Saves the machine's data now. |
 | `kiwi-stack snapshots` | Lists the saved states. |
 | `kiwi-stack restore` | Brings data back from a saved state. |
@@ -29,6 +30,20 @@ Every command runs on the machine, as root.
 
 A *host unit* is a systemd unit that a module needs on the host itself and
 not in a container, for example the routing of a gateway.
+
+## WireGuard keys made on the machine
+
+A VPN config whose private key was made on this machine comes without it: its
+`PrivateKey` line is empty and `# PublicKey = …` names the key. An apply fills
+the line in. When the machine does not hold that key (it was installed anew),
+the apply stops before it changes anything.
+
+When a config with another private key takes the place of the one a tunnel had,
+both are kept in `/etc/kiwi-server/wireguard/trial/` until the master answers a
+ping through the tunnel. `kiwi-wg-key.timer` looks every minute. After 150
+seconds of silence the tunnel takes the other config and starts again, and so
+on, waiting twice as long each time (at most an hour). A restart that waits for
+the update window is not a silence: the tunnel still runs with the key it had.
 
 ## How verify waits
 
@@ -67,8 +82,22 @@ and fails at its end.
 
 `kiwi-stack update` only fetches images when the bundle allows automatic
 updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
-change with the next apply. When the bundle asks for a weekly update, a timer
+change with an apply: it asks the registry for every image and restarts the
+containers that run an earlier one. When kiwi-server holds restarts for the
+machine's maintenance window, these restarts wait for it too. When the bundle asks for a weekly update, a timer
 runs this command.
+
+After an update that restarted a container of the stack, kiwi-stack starts the
+host units again: a host unit can work inside a container, and that container
+is another one now. An update that restarted no container leaves the host
+units and their timers as they run.
+
+An update makes a backup first, on a machine that has the `backup` module.
+With podman it asks beforehand whether any image is newer
+(`podman auto-update --dry-run`, which pulls nothing). When none is, it makes
+no backup and updates nothing; what comes later is taken by the next update,
+with its backup. It makes the backup whenever that question has no clear
+answer, and always with docker.
 
 An update waits while an apply runs on the machine. Both take the lock
 `/run/kiwi-apply.lock`, which kiwi-server's apply and its machine agent use too.
