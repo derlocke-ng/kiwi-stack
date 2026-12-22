@@ -320,7 +320,8 @@ set +e; (set -e; verify >/dev/null); rc=$?; set -e
     set +e
     tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
     FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
-    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    # (its end a moment ahead: made before the look, it was the second before when the clock went on in between)
+    during() { touch -d "+2 seconds" "$KS_RESTORING.ended"; verify_settled; }
     FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
     FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
     running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
@@ -432,7 +433,21 @@ set -euo pipefail
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80" "192.168.30.0/24 none" "192.168.40.0/24 all" "bad x")
 out=$(ks_lan_nft 2>/dev/null)
 grep -q "^delete table inet kiwi_lan$" <<<"$out"
-grep -q "fib daddr type != local accept" <<<"$out"
+# two chains with the same rules: what is addressed to the machine itself, before a published port is rewritten
+# (prerouting), and what is sent to everybody or to an anycast address of the machine, where only its own copy passes
+# (input: on a bridge of the machine, prerouting sees the frames it only carries too)
+chain() { sed -n "/^  chain $1 {/,/^  }/p" <<<"$out"; }
+[[ $(grep -c "^  chain " <<<"$out") == 2 ]]
+chain pre | grep -q "^    type filter hook prerouting priority -160; policy accept;$"
+chain pre | grep -q "^    fib daddr type != local accept$"
+chain everybody | grep -q "^    type filter hook input priority -160; policy accept;$"
+chain everybody | grep -q "^    fib daddr type != { broadcast, multicast, anycast } accept$"
+[[ $(chain pre | sed "1,/^    fib daddr type != local accept$/d") == "$(chain everybody | sed "1,/^    fib saddr type local accept$/d")" ]]
+# what the machine sends to everybody itself is no group (the line before the rules); what only claims its address over
+# IPv6 goes before, while IPv6 is limited
+[[ $(chain everybody | sed -n 4p) == "    fib saddr type local accept" ]]
+[[ $(chain pre | sed -n 3p) == "    meta nfproto ipv6 meta l4proto != ipv6-icmp fib daddr type { multicast, anycast } fib saddr type local fib saddr . iif oif missing drop" ]]
+out=$(chain everybody)
 grep -q "ip saddr 192.168.20.0/24 tcp dport 443 accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
@@ -441,16 +456,16 @@ if grep -q "bad" <<<"$out"; then exit 1; fi
 # over IPv6 no group is known: only what every group may open. Here one group may open nothing
 grep -q "^    iifname \"lo\" accept$" <<<"$out"
 grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
-[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 3 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 2 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
-out=$(ks_lan_nft)
+out=$(ks_lan_nft); out=$(chain pre)
 [[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
     meta nfproto ipv6 udp dport 5000-5010 accept
     meta nfproto ipv6 drop" ]]
 if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
 # every group may open everything: nothing to keep from IPv6
 KS_STACK_LAN_RULES=("192.168.40.0/24 all")
-if ks_lan_nft | grep -q "nfproto ipv6 drop"; then exit 1; fi
+if ks_lan_nft | grep -q "nfproto ipv6 drop\|oif missing"; then exit 1; fi
 '
 # the same table on this kernel, with a device beside it that tries the ports over both families
 # (tests/lan-netns.sh), wherever a network namespace can be made
