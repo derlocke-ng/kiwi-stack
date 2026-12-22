@@ -380,6 +380,35 @@ ks_unit() { # NAME   — unit file on stdin; systemd reads its units again when 
     ks_write "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1" 0644
     ks_reload
 }
+# A calendar timer on stdin, as ks_unit. One that runs and gets another time fires AT ONCE when that time lies between
+# its last run and now: systemd counts from the last run it has in memory, with the calendar the timer has now, as soon
+# as it reads its units again. A weekly update set to another day started in the middle of the day (within its random
+# two hours), a daily VPN restart set to an hour that had passed restarted the VPN client at once (kiwi-server's pull
+# request 998 found it with its own timer; tests/timer-systemd.sh shows both with systemd itself). So a timer that runs
+# is stopped before systemd reads the other unit, and started again so that it counts from now:
+#   - a persistent one (the weekly update) reads its last run from its stamp at its start: the stamp is set to now;
+#   - any other (the daily VPN restart) counts from the moment it was started before, which systemd keeps for as long as
+#     it holds the unit, also across a stop: it is disabled too, so that systemd lets go of the unit when it reads its
+#     units again, and enabled anew.
+KS_TIMER_STAMPS=${KS_TIMER_STAMPS:-/var/lib/systemd/timers}
+ks_timer() { # NAME.timer
+    local unit=$1 dest=${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1 text ran=0 kept=0
+    text=$(cat)
+    if [[ -f $dest && $(< "$dest") != "$text" ]] && systemctl is-active -q "$unit" 2>/dev/null; then
+        ran=1
+        if grep -qix 'Persistent=\(true\|yes\|1\|on\)' <<<"$text"; then kept=1; systemctl stop "$unit" 2>/dev/null || true
+        else systemctl disable -q --now "$unit" 2>/dev/null || true; fi
+        KS_RELOAD_DUE=1
+    fi
+    ks_unit "$unit" <<<"$text"
+    (( ran )) || return 0
+    if (( kept )); then
+        [[ ! -e $KS_TIMER_STAMPS/stamp-$unit ]] || touch "$KS_TIMER_STAMPS/stamp-$unit" 2>/dev/null || true
+        systemctl start "$unit" || true
+    else
+        systemctl enable -q --now "$unit" || true
+    fi
+}
 # What firewalld holds, asked over D-Bus: busctl answers in a hundredth of a second, firewall-cmd
 # starts Python each time (0.7 s on a small machine, and an apply asked seven times: 28 Nov 2026).
 # firewall-cmd when busctl is not there or does not answer. Changes still go through firewall-cmd.
@@ -2538,7 +2567,7 @@ $rt_requires
 Type=oneshot
 ExecStart=/usr/local/bin/kiwi-stack vpn-restart
 UNIT
-        ks_unit kiwi-stack-vpn-restart.timer <<UNIT
+        ks_timer kiwi-stack-vpn-restart.timer <<UNIT
 [Unit]
 Description=Kiwi Server: daily VPN client restart
 
@@ -2600,7 +2629,7 @@ ExecStart=/usr/local/bin/kiwi-stack update
 # 75: an apply had the machine for 15 minutes; the update runs again in 6 hours (not a failed unit)
 SuccessExitStatus=75
 UNIT
-        ks_unit kiwi-stack-update.timer <<UNIT
+        ks_timer kiwi-stack-update.timer <<UNIT
 [Unit]
 Description=Kiwi Server: weekly stack update
 
