@@ -2292,34 +2292,6 @@ ks_image_here() { # IMAGE
     fi
 }
 
-ks_stack_prune() {
-    # Images nothing here uses any more, once the disk under them runs full: a master in RAM
-    # (crumble, 18 Nov 2026) had 690 MB of images in its 913 MB, two of them from modules it no
-    # longer ran. What a container or a module of the stack uses stays; an image a script pulls
-    # for itself comes back by itself when it is needed. Old copies go always (as `update` does).
-    [[ $KS_STACK_RUNTIME == podman ]] || return 0
-    podman image prune -f >/dev/null 2>&1 || true
-    local root use keep img id gone=0
-    root=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) || return 0
-    use=$(df --output=pcent "$root" 2>/dev/null | tail -1 | tr -dc 0-9)
-    (( ${use:-0} >= 75 )) || return 0
-    keep=" $(podman ps -a --format '{{.ImageID}}' 2>/dev/null | tr '\n' ' ' || true) "
-    for img in "${KS_STACK_IMAGES[@]}"; do
-        keep+="$(podman image inspect --format '{{.Id}}' "$img" 2>/dev/null || true) "
-    done
-    # (and the image a container had before an update kept it on a new one: for kiwi-stack update --go-back)
-    if [[ -s $KS_WENT_BACK ]]; then keep+="$(awk '$6 == "kept" {print $4}' "$KS_WENT_BACK" | tr '\n' ' ') "; fi
-    while read -r id; do
-        id=${id#sha256:}
-        [[ -n $id && $keep != *" $id "* ]] || continue
-        podman rmi "$id" >/dev/null 2>&1 && gone=$((gone + 1))
-    done < <(podman images -q --no-trunc)
-    if (( gone )); then
-        ks_say "the disk under the images was ${use}% full: $gone image(s) that nothing here uses removed"
-    fi
-    return 0
-}
-
 ks_same_repo() { # IMAGE IMAGE   — the same software, another tag or digest of it (nginx:1 and nginx:1-alpine)
     local a=${1%%@*} b=${2%%@*}
     [[ ${a##*/} != *:* ]] || a=${a%:*}
@@ -2398,7 +2370,8 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
             ks_warn "cannot pull $want: $name runs on its earlier image again"
             continue
         fi
-        podman image prune -f >/dev/null 2>&1 </dev/null || true        # (what a broken pull left)
+        # (room for it: the stack's own old images, which go while a container is not well on a disk this full)
+        /usr/local/bin/kiwi-stack old-images quiet >/dev/null 2>&1 </dev/null || true
         if podman pull -q "$old" >/dev/null 2>&1 </dev/null && podman tag "$old" "$want" >/dev/null 2>&1; then
             ks_warn "cannot pull $want: $name runs on its earlier image again"
         fi
@@ -3004,7 +2977,7 @@ ks_stack_apply() {
     if (( restarted )); then ks_stack_verify all; else ks_stack_verify "${touched[@]}"; fi
     ks_stack_stay
     ks_took "kiwi-stack verify"
-    for step in ks_stack_ready ks_stack_leased ks_stack_prune; do "$step"; ks_took "$step"; done
+    for step in ks_stack_ready ks_stack_leased; do "$step"; ks_took "$step"; done
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
     (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
     # what was just written, forced to the disk: after a power cut in the next minute the
