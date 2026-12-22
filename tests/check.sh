@@ -52,7 +52,8 @@ echo new | ks_write "$d/f" 0640 "$(id -u):$(id -g)"
 printf x > "$d/t"; ks_replace "$d/t" "$d/f"; [[ $(cat "$d/f") == x && ! -e $d/t ]]
 '
 # what becomes a file lies hidden beside it: whoever watches the folder (dnsmasq: a hostsdir) reads whole files only, and
-# loses nothing when it goes; and the DNS names are put in their place once more, so that a running Pi-hole has them all
+# loses nothing when it goes. (From 0.9.66 on every apply also put each names file in its place once more, for a Pi-hole
+# that had lost names before that release: nothing loses any now, and an apply that changes nothing writes none of them.)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
 . ./lib.sh
@@ -61,10 +62,9 @@ ks_put() { ls -A "$d" >> "$KS_TMP/hosts/seen"; mv -f "$1" "$2"; }
 echo "10.0.0.1 a.home" | ks_write "$d/kiwi.hosts" 0644 "$me"
 declare -A KS_FILES=([stack/x]="$(printf y | base64)"); ks_file stack/x "$d/x" 0600 "$me"
 [[ $(grep -vc "^\." "$KS_TMP/hosts/seen" || true) == 1 ]]       # (kiwi.hosts, there when x came)
-a=$(stat -c %i "$d/kiwi.hosts"); ks_names_again; [[ $(cat "$d/kiwi.hosts") == "10.0.0.1 a.home" && $(stat -c %i "$d/kiwi.hosts") != "$a" ]]
 [[ $(ls -A "$d" | grep -c "^\." || true) == 0 ]]
-KS_STACK_DIR=$KS_TMP/nothing; ks_names_again
 '
+if grep -q "ks_names_again" lib.sh; then echo "an apply must not put the names files in their place again when nothing changed"; exit 1; fi
 # an embedded file that is empty is written; one that nobody provided stops the role
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -193,6 +193,27 @@ ks_stack_drop_files "$KS_TMP/elsewhere"
 ks_stack_drop_files "$d"
 [[ ! -e $d/kiwi/backup.sh && ! -e $d/kn-vault/config.hcl ]]
 [[ -f $d/kiwi/gw.sh && -f $d/kn-vault/data.db ]]
+'
+# a unit whose module left is stopped while its script is still there: what the script does at the stop (the rules of a gateway,
+# of apps through the VPN) was left undone, the unit failed with "No such file" (a lab VM, 22 Dec 2026)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }; ks_reload() { :; }
+d=$KS_TMP/leaves; mkdir -p "$d/stack/kiwi" "$d/units"
+echo "echo gone >> $d/said" > "$d/stack/kiwi/gw.sh"
+echo "ExecStopPost=/usr/bin/env bash $d/stack/kiwi/gw.sh stop" > "$d/units/kn-gateway.service"
+KS_STACK_ENV=$d/stack.env KS_SYSTEMD_DIR=$d/units KS_STACK_FILES=() KS_STACK_UNITS=()
+printf "STACK_DIR=%s\nSTACK_FILES=\"kiwi/gw.sh\"\nSTACK_UNITS=\"kn-gateway.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+systemctl() { [[ $1 != is-active ]] || return $stopped; [[ -f $d/stack/kiwi/gw.sh ]] && echo "$*" >> "$d/said"; }
+cp -r "$d/stack" "$d/units" "$d/said" "$KS_TMP/" 2>/dev/null || true
+stopped=0 ks_stack_drop_old "$d/stack"
+[[ $(cat "$d/said") == "disable --now kn-gateway.service" ]]
+[[ ! -e $d/stack/kiwi/gw.sh && ! -e $d/units/kn-gateway.service ]]
+# the same when it had been stopped with the stack: systemd does not run its ExecStopPost again
+rm "$d/said"; mkdir -p "$d/stack/kiwi"; cp "$KS_TMP/stack/kiwi/gw.sh" "$d/stack/kiwi/"; cp "$KS_TMP/units/kn-gateway.service" "$d/units/"
+stopped=3 ks_stack_drop_old "$d/stack"
+[[ $(tr "\n" " " < "$d/said") == "disable --now kn-gateway.service gone " ]]
 '
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '
@@ -885,6 +906,67 @@ ks_log_open 2>/dev/null
 case $- in *x*) echo traced ;; *) echo quiet ;; esac
 stat -c %a "$KS_LOG"' _ "$tmp/role.log" 2>/dev/null)
 [[ $out == $'quiet\n600' ]]
+# Two more steps of an apply that changes nothing do nothing (kiwi-server's backlog 269). The tagged interfaces: their
+# two files are written, and their script run, only when a file differs or an interface is not as its line says. The
+# parts that run by a permission: asked about again only when one of them changed, the list of them did, or the stack
+# started from nothing. Each said only when it was done.
+mkdir -p "$tmp/steps/bin" "$tmp/steps/sbin" "$tmp/steps/run"
+cat > "$tmp/steps/bin/ip" <<EOF
+#!/bin/bash
+R=$tmp/steps
+case "\$*" in
+    "-o -4 route show default") echo "default via 192.168.1.1 dev eth0 proto dhcp" ;;
+    "-o link show dev "*" up") grep -q "^\$5 " \$R/links 2>/dev/null && echo "7: \$5: <BROADCAST,UP>" ;;
+    "-o -4 addr show dev "*) awk -v n="\$6" '\$1 == n {print "7: " n "    inet " \$2 " brd x scope global " n}' \$R/links 2>/dev/null ;;
+    "link show dev "*) grep -q "^\$4 " \$R/links 2>/dev/null ;;
+    "link add link "*) echo "\$6 -" >> \$R/links; echo "ip \$*" >> \$R/log ;;
+    "addr replace "*) sed -i "s|^\$5 .*|\$5 \$3|" \$R/links; echo "ip \$*" >> \$R/log ;;
+    "link del dev "*) sed -i "/^\$4 /d" \$R/links; echo "ip \$*" >> \$R/log ;;
+    *) echo "ip \$*" >> \$R/log ;;
+esac
+EOF
+printf '#!/bin/bash\necho "kiwi-lease $*" >> %s\n' "$tmp/steps/log" > "$tmp/steps/sbin/kiwi-lease"; chmod +x "$tmp/steps/bin/ip" "$tmp/steps/sbin/kiwi-lease"
+out=$(KS_TMP=$tmp PATH=$tmp/steps/bin:$PATH bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+R=$KS_TMP/steps; me=$(id -un):$(id -gn); log=$R/log; : > "$log"; : > "$R/links"
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }
+ks_unit() { cat > /dev/null; }; ks_enable() { :; }; ks_disable() { :; }
+did() { { grep -o "link add link [^ ]* name [^ ]*\|link del dev [^ ]*\|addr replace [^ ]*\|kiwi-lease .*" "$log" || true; } | tr "\n" ";"; : > "$log"; }
+echo "-- tagged interfaces"
+KS_VLANS_FILE=$R/etc/vlans KS_VLANS_BIN=$R/sbin/kiwi-vlans KS_STACK_VLANS=("20 10.0.20.1/24" "30 10.0.30.1/24 eth1")
+ks_vlans; did; echo
+was=$(stat -c %i "$KS_VLANS_FILE" "$KS_VLANS_BIN" | tr "\n" " ")
+ks_vlans; echo "again: $(did)$([[ $(stat -c %i "$KS_VLANS_FILE" "$KS_VLANS_BIN" | tr "\n" " ") == "$was" ]] || echo "a file was written anew")"
+sed -i "/^eth0.20 /d" "$R/links"; ks_vlans >/dev/null; echo "one of them is gone: $(did)"
+sed -i "s|^eth1.30 .*|eth1.30 10.9.9.9/24|" "$R/links"; ks_vlans >/dev/null; echo "one has another address: $(did)"
+KS_STACK_VLANS=("20 10.0.20.1/24"); ks_vlans >/dev/null; echo "one fewer in the bundle: $(did)"
+ks_vlans; echo "again: $(did)"
+echo "-- the parts that run by a permission"
+KS_LEASE_BIN=$R/sbin/kiwi-lease KS_LEASE_RUN=$R/run KS_STACK_RUNTIME=podman
+KS_STACK_LEASED=(kn-cloud kn-cloud-db) KS_LEASED_BEFORE="kn-cloud kn-cloud-db"; touch "$R/run/state-kn-cloud"
+ks_stack_leased 0 kn-nginx; echo "nothing of them changed: $(did)$(ls "$R/run")"
+ks_stack_leased 0 kn-nginx kn-cloud-db; echo "one of them restarted: $(did)$(ls "$R/run")"
+KS_LEASED_BEFORE="kn-cloud"; ks_stack_leased 0 >/dev/null; echo "another list of them: $(did)"
+KS_LEASED_BEFORE="kn-cloud kn-cloud-db"; ks_stack_leased 1 >/dev/null; echo "the stack started from nothing: $(did)"
+KS_STACK_LEASED=(); ks_stack_leased 1; echo "none: $(did)"' 2>&1) || { echo "the steps of an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+[[ $out == "-- tagged interfaces
+say: tagged interfaces (VLANs): eth0.20 10.0.20.1/24, eth1.30 10.0.30.1/24
+link add link eth0 name eth0.20;addr replace 10.0.20.1/24;link add link eth1 name eth1.30;addr replace 10.0.30.1/24;
+again: 
+one of them is gone: link add link eth0 name eth0.20;addr replace 10.0.20.1/24;addr replace 10.0.30.1/24;
+one has another address: addr replace 10.0.20.1/24;addr replace 10.0.30.1/24;
+one fewer in the bundle: link del dev eth1.30;addr replace 10.0.20.1/24;
+again: 
+-- the parts that run by a permission
+nothing of them changed: state-kn-cloud
+say: run by their permission (kiwi-lease show): kn-cloud kn-cloud-db
+one of them restarted: kiwi-lease tick;
+another list of them: kiwi-lease tick;
+the stack started from nothing: kiwi-lease tick;
+none: " ]] || { echo "the steps of an apply that changes nothing:"; echo "$out"; exit 1; }
 # A part's word on its new settings (KS_STACK_CHECKS) before the stack is written: asked in a
 # throwaway container with the new files from a copy; not asked without its image, or when nothing
 # of it changes; its no stops the apply while every file on the machine is still the old one
