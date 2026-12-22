@@ -615,6 +615,77 @@ failed: none; noted still: no
 after a cut-off run, due: kn-app " ]]
 [[ $(cat "$tmp/nm/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.9\tkn-app\n172.128.0.5\tcloud.m.home\n172.128.0.5\tvault.m.home' ]]
 [[ $(stat -c %i "$tmp/nm/hosts") == "$inode" ]]                   # written in place: the container sees it
+# An apply that changes nothing restarts, reloads and rewrites nothing (kiwi-server's backlog 269). systemd-resolved
+# restarts only for a setting it has not read; the kernel's settings and modules files are written whole and only when
+# they differ; the home network's rules are loaded only when they differ or are not loaded; the network's CA goes into
+# the trust store once. Each said only when it was done.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+R=$KS_TMP/unchanged; mkdir -p "$R/state" "$R/etc"; me=$(id -un):$(id -gn); log=$R/log; : > "$log"
+ks_say() { echo "say: ${*%% (*}"; }
+ks_write() { mkdir -p "$R$(dirname "$1")"; cat > "$R$1.tmp"; ks_put "$R$1.tmp" "$R$1" "${2:-0644}" "$me"; echo "write $1 $KS_WROTE" >> "$log"; }
+install() { :; }; modprobe() { :; }; sysctl() { echo "sysctl $*" >> "$log"; }
+systemctl() { case $1 in is-active) return 0 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+did() { grep -v "^write .* 0$" "$log" | tr "\n" ";" || true; : > "$log"; }
+echo "-- systemd-resolved"
+KS_RESOLVED_OWN=/etc/systemd/resolved.conf.d/90-kiwi-stack.conf KS_RESOLV_CONF=$R/etc/resolv.conf
+ss() { cat "$R/listening" 2>/dev/null || true; }
+KS_STACK_NO_RESOLVED_STUB=1 KS_STACK_DNS_IP=172.128.0.2
+ks_resolved_setup; did; echo
+ks_resolved_setup; echo "again: $(did)"
+echo "UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*" > "$R/listening"; ks_resolved_setup >/dev/null; echo "its listener is still there: $(did)"; rm "$R/listening"
+rm "$KS_RESOLV_CONF"; ks_resolved_setup >/dev/null; echo "its resolv.conf is another: $(did)"
+KS_STACK_NO_RESOLVED_STUB=0; ks_resolved_setup >/dev/null; echo "another setting: $(did)"; ks_resolved_setup; echo "again: $(did)"
+echo "-- the kernel"
+KS_STACK_RUNTIME=docker KS_STACK_NO_RESOLVED_STUB=0 KS_STACK_DNS_IP= KS_STACK_KMODS=(wireguard) KS_STACK_SYSCTL=(net.ipv4.ip_forward=1)
+ks_resolved_setup() { :; }; systemctl() { case $1 in is-active) return 1 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+ks_stack_host_prep; did; echo; ks_stack_host_prep; echo "again: $(did)"
+KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_MESH_VIA=172.128.0.3
+ks_firewall_trust_mesh; did; echo; ks_firewall_trust_mesh; echo "again: $(did)"
+echo "-- the rules of the home network"
+KS_LAN_FILE=$R/etc/lan.nft KS_STACK_LAN_RULES=("192.168.1.0/24 all" "192.168.20.0/24 tcp:443")
+nft() { case $1 in list) [[ -e $R/loaded ]] ;; -c) return 0 ;; -f) echo "nft $*" >> "$log"; touch "$R/loaded" ;; esac; }
+ks_unit() { cat > /dev/null; }; ks_enable() { :; }
+ks_firewall_lan; did | sed "s|$R||g"; echo; ks_firewall_lan; echo "again: $(did)"
+rm "$R/loaded"; ks_firewall_lan >/dev/null; echo "not loaded any more: $(did | sed "s|$R||g")"
+KS_STACK_LAN_RULES=("192.168.1.0/24 all"); ks_firewall_lan >/dev/null; echo "other rules: $(did | sed "s|$R||g")"
+echo "-- the CA"
+KS_STATE_DIR=$R/state; declare -A KS_FILES=([ca_cert]="$(printf one | base64)")
+ks_file() { KS_WROTE=$KS_WROTE_NEXT; }; ks_is_debian() { return 0; }; ks_apt() { :; }
+update-ca-trust() { echo "trust store" >> "$log"; return "${rc:-0}"; }; update-ca-certificates() { update-ca-trust; }
+KS_WROTE_NEXT=1; ks_trust_ca; did; echo; KS_WROTE_NEXT=0; ks_trust_ca; echo "again: $(did)"
+rm "$KS_STATE_DIR/ca.trusted"; ks_trust_ca >/dev/null; echo "cut off before the trust store had it: $(did)"
+KS_FILES[ca_cert]=$(printf two | base64); rc=1; ks_trust_ca >/dev/null; echo "another CA, and the trust store fails: $(did)"
+rc=0; ks_trust_ca >/dev/null; echo "the next apply: $(did)"; ks_trust_ca; echo "again: $(did)"' 2>&1) || { echo "an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+[[ $out == "-- systemd-resolved
+say: systemd-resolved: the host resolves through this stack's Pi-hole at 172.128.0.2 while the stack runs
+write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+its listener is still there: systemctl restart systemd-resolved;
+its resolv.conf is another: systemctl restart systemd-resolved;
+another setting: write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+-- the kernel
+write /etc/modules-load.d/kiwi-wireguard.conf 1;write /etc/sysctl.d/90-kiwi-stack.conf 1;sysctl -q -w net.ipv4.ip_forward=1;
+again: sysctl -q -w net.ipv4.ip_forward=1;
+write /etc/modules-load.d/kiwi-br_netfilter.conf 1;write /etc/sysctl.d/91-kiwi-mesh.conf 1;sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+again: sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+-- the rules of the home network
+say: the groups of the home network: 2 kept on this machine
+nft -f /etc/lan.nft;
+again: 
+not loaded any more: nft -f /etc/lan.nft;
+other rules: nft -f /etc/lan.nft;
+-- the CA
+say: fleet CA trusted
+trust store;
+again: 
+cut off before the trust store had it: trust store;
+another CA, and the trust store fails: trust store;
+the next apply: trust store;
+again: " ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
 # A file that is there already as it should be is left alone (the same inode: a container has it
 # mounted), one whose content or mode differs is replaced; a unit that did not change costs no
 # reload of systemd
@@ -1388,6 +1459,7 @@ upd() { ( set -euo pipefail; . "$d/stack.env"; eval "${block//\"\$0\"/\"$d/kiwi-
 upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; grep -q "^sleep 35" "$d/log"
 '
 grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
+[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
 set -euo pipefail
@@ -1429,6 +1501,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 kn-db.service|db:1|true
 kn-web.service|web:1|false
@@ -1636,6 +1712,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 (pulled)
 update: new images for kn-db: waiting until they are well
@@ -1940,6 +2020,10 @@ echo "-- an apply that pulls it (auto_update off)"; (
 echo "-- a newer image comes"; slept >/dev/null
 registry web:1 w4
 update; echo "waited $(slept)s, runs $(runs kn-web), $(notes)"
+echo "-- the stack's own units start again after an update only when a container of the stack restarted in it"
+echo "after that one: $(any_restarted && echo yes || echo no)"
+update >/dev/null; echo "after one that found nothing newer: $(any_restarted && echo yes || echo no)"
+( REMEMBERED=0; echo "after one that did not look at the images (auto_update off): $(any_restarted && echo yes || echo no)" )
 echo "-- one without a check that restarts on its new image, one that stays up"
 registry db:1 d2
 update; echo "waited $(slept)s, runs $(runs kn-db)"

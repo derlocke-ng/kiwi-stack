@@ -479,10 +479,10 @@ ks_firewall_trust_mesh() { # the mesh is as trusted as the stack network itself
     # tracks the bridged traffic too, and where firewalld is, the mesh is a
     # trusted source like the stack network netavark already put there.
     modprobe br_netfilter 2>/dev/null || true
-    install -d -m 0755 /etc/modules-load.d /etc/sysctl.d
-    echo br_netfilter > /etc/modules-load.d/kiwi-br_netfilter.conf
+    # (whole, and only when they differ, as the stack's own two: ks_stack_host_prep)
+    echo br_netfilter | ks_write /etc/modules-load.d/kiwi-br_netfilter.conf 0644
     printf '%s\n' '# kiwi-server stack: the host tracks bridged container traffic (problem 57)' \
-        'net.bridge.bridge-nf-call-iptables = 1' > /etc/sysctl.d/91-kiwi-mesh.conf
+        'net.bridge.bridge-nf-call-iptables = 1' | ks_write /etc/sysctl.d/91-kiwi-mesh.conf 0644
     sysctl -q -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true
     systemctl is-active -q firewalld 2>/dev/null || return 0
     ks_fw_trust_mesh_source
@@ -525,7 +525,7 @@ ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in 
 }
 
 ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.service; none: gone
-    local f=/etc/kiwi-server/lan.nft nft
+    local f=${KS_LAN_FILE:-/etc/kiwi-server/lan.nft} nft
     nft=$(command -v nft || true)
     if [[ ${#KS_STACK_LAN_RULES[@]} -eq 0 ]]; then
         if [[ -f $f ]]; then
@@ -537,16 +537,21 @@ ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.servic
         return 0
     fi
     [[ -n $nft ]] || { ks_warn "no nft here: the groups of the home network are not kept on this machine"; return 0; }
-    install -d -m 0755 /etc/kiwi-server
+    install -d -m 0755 "$(dirname "$f")"
     ks_lan_nft > "$f.new"
-    if ! "$nft" -c -f "$f.new"; then
+    # As they are, and loaded: left alone. Until 0.9.86 every apply wrote the file and replaced the table, changed or not
+    if cmp -s "$f.new" "$f" && "$nft" list table inet kiwi_lan >/dev/null 2>&1; then
         rm -f "$f.new"
-        ks_warn "the rules for the groups of the home network do not load: left as they were"
-        return 0
+    else
+        if ! "$nft" -c -f "$f.new"; then
+            rm -f "$f.new"
+            ks_warn "the rules for the groups of the home network do not load: left as they were"
+            return 0
+        fi
+        ks_replace "$f.new" "$f"         # (on the disk before it counts: a power cut left the home's group rules empty)
+        "$nft" -f "$f"
+        ks_say "the groups of the home network: ${#KS_STACK_LAN_RULES[@]} kept on this machine (nftables kiwi_lan)"
     fi
-    ks_replace "$f.new" "$f"         # (on the disk before it counts: a power cut left the home's group rules empty)
-    "$nft" -f "$f"
-    ks_say "the groups of the home network: ${#KS_STACK_LAN_RULES[@]} kept on this machine (nftables kiwi_lan)"
     ks_unit kiwi-lan.service <<UNIT
 [Unit]
 Description=kiwi-server: what the groups of the home network may open here
@@ -677,14 +682,14 @@ KS_SYSTEMD_DIR=/etc/systemd/system
 
 ks_stack_host_prep() {
     local m kv
+    # The two files whole, and only when they differ (ks_write). Until 0.9.86 every apply wrote them anew, into the files
+    # themselves: a power cut in that moment left one empty, and the machine came back without its kernel settings
     for m in "${KS_STACK_KMODS[@]}"; do
         modprobe "$m" 2>/dev/null || ks_warn "kernel module $m did not load"
-        install -d -m 0755 /etc/modules-load.d
-        echo "$m" > "/etc/modules-load.d/kiwi-$m.conf"
+        echo "$m" | ks_write "/etc/modules-load.d/kiwi-$m.conf" 0644
     done
     if [[ ${#KS_STACK_SYSCTL[@]} -gt 0 ]]; then
-        install -d -m 0755 /etc/sysctl.d
-        printf '%s\n' "# kiwi-server stack" "${KS_STACK_SYSCTL[@]}" > /etc/sysctl.d/90-kiwi-stack.conf
+        printf '%s\n' "# kiwi-server stack" "${KS_STACK_SYSCTL[@]}" | ks_write /etc/sysctl.d/90-kiwi-stack.conf 0644
         for kv in "${KS_STACK_SYSCTL[@]}"; do sysctl -q -w "$kv" || true; done
     fi
     if [[ $KS_STACK_RUNTIME == podman && -n ${KS_STACK_DNS_IP:-} ]]; then
@@ -721,29 +726,40 @@ ks_stack_host_prep() {
     ks_resolved_setup
 }
 
+KS_RESOLVED_OWN=/etc/systemd/resolved.conf.d/90-kiwi-stack.conf
 ks_resolved_setup() {
     # Pi-hole wants port 53 on the host; systemd-resolved's stub listener (Fedora
     # CoreOS, uCore) sits on 127.0.0.53:53 and would block it. Debian's default
     # install has no systemd-resolved, so nothing happens there (until a machine asks
     # the network's DNS servers for its names: ks_names_resolved installs it, then runs this).
+    local due=0
     if systemctl is-active -q systemd-resolved 2>/dev/null && { (( KS_STACK_NO_RESOLVED_STUB )) || [[ -n ${KS_STACK_DNS_IP:-} ]]; }; then
         # the stub listener on 127.0.0.53:53 would block the dns module's port 53; and the
         # host itself asks this stack's Pi-hole (a public resolver behind it while the stack is down),
         # so the fleet's names and the blocklist hold for the host, not only its containers
+        local conf='[Resolve]'
+        # not the Pi-hole here: set for good, the machine had nobody to ask at boot until the
+        # stack was up (kiwi-stack sets it in /run while the stack runs)
+        if (( KS_STACK_NO_RESOLVED_STUB )); then conf+=$'\nDNSStubListener=no'
+        else conf+=$'\n# nothing set for good: see /run/systemd/resolved.conf.d'; fi
+        ks_write "$KS_RESOLVED_OWN" 0644 <<<"$conf"      # (not through a pipe: KS_WROTE is this shell's)
+        (( ! KS_WROTE )) || due=1
+        if (( KS_STACK_NO_RESOLVED_STUB )); then
+            case $(readlink "${KS_RESOLV_CONF:-/etc/resolv.conf}" 2>/dev/null || true) in
+                /run/systemd/resolve/resolv.conf|../run/systemd/resolve/resolv.conf) ;;      # (the second: ks_names_resolved)
+                *) ln -sf /run/systemd/resolve/resolv.conf "${KS_RESOLV_CONF:-/etc/resolv.conf}"; due=1 ;;
+            esac
+            # (its listener still there: it has not read the setting, an apply was cut off before its restart)
+            if ss -Hlun 2>/dev/null | grep -Eq '(^|[[:space:]])127\.0\.0\.5[34](%[^:[:space:]]+)?:53[[:space:]]'; then due=1; fi
+        fi
+        # As it was, and read: left alone. Until 0.9.86 every apply restarted systemd-resolved, changed or not: what it
+        # had learnt was gone, and a name asked in that moment had no answer
+        (( due )) || return 0
         if [[ -n ${KS_STACK_DNS_IP:-} ]]; then
             ks_say "systemd-resolved: the host resolves through this stack's Pi-hole at $KS_STACK_DNS_IP while the stack runs (its own resolvers before and after); stub listener off"
         else
             ks_say "turning off systemd-resolved's stub listener (port 53 goes to the dns module)"
         fi
-        install -d -m 0755 /etc/systemd/resolved.conf.d
-        {
-            echo '[Resolve]'
-            if (( KS_STACK_NO_RESOLVED_STUB )); then echo 'DNSStubListener=no'; fi
-            # not the Pi-hole here: set for good, the machine had nobody to ask at boot until the
-            # stack was up (kiwi-stack sets it in /run while the stack runs)
-            if (( ! KS_STACK_NO_RESOLVED_STUB )); then echo '# nothing set for good: see /run/systemd/resolved.conf.d'; fi
-        } | ks_write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 0644
-        (( KS_STACK_NO_RESOLVED_STUB )) && ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
         systemctl restart systemd-resolved
     fi
 }
@@ -2718,14 +2734,24 @@ ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a r
 # ---- base -----------------------------------------------------------------------------
 ks_trust_ca() { # install the fleet CA (KS_FILES[ca_cert]) into the system trust store
     ks_has_file ca_cert || return 0
+    # The trust store is made anew for a certificate it does not have yet: $mark holds the one it has. Until 0.9.86 every
+    # apply made it anew (every bundle of certificates of the system written again). A run cut off before the store had it
+    # leaves no mark, and the next one makes it
+    local mark=$KS_STATE_DIR/ca.trusted sum wrote=0
+    sum=$(ks_fetch ca_cert /dev/stdout | sha256sum)
     if [[ -d /etc/pki/ca-trust/source/anchors ]]; then
-        ks_file ca_cert /etc/pki/ca-trust/source/anchors/kiwiCA.pem 0644
-        update-ca-trust 2>/dev/null || true
+        ks_file ca_cert /etc/pki/ca-trust/source/anchors/kiwiCA.pem 0644; wrote=$KS_WROTE
+        if (( ! wrote )) && [[ $(cat "$mark" 2>/dev/null || true) == "$sum" ]]; then return 0; fi
+        update-ca-trust 2>/dev/null || return 0
     elif [[ -d /usr/local/share/ca-certificates ]] || ks_is_debian; then
         ks_apt ca-certificates
-        ks_file ca_cert /usr/local/share/ca-certificates/kiwiCA.crt 0644
-        update-ca-certificates >/dev/null 2>&1 || true
+        ks_file ca_cert /usr/local/share/ca-certificates/kiwiCA.crt 0644; wrote=$KS_WROTE
+        if (( ! wrote )) && [[ $(cat "$mark" 2>/dev/null || true) == "$sum" ]]; then return 0; fi
+        update-ca-certificates >/dev/null 2>&1 || return 0
+    else
+        return 0
     fi
+    printf '%s\n' "$sum" > "$mark.new" && ks_replace "$mark.new" "$mark"
     ks_say "fleet CA trusted (kiwiCA)"
 }
 

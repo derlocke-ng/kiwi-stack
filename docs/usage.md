@@ -76,6 +76,11 @@ it gives up, exits with 75 and is tried again six hours later; the update timer
 does not count that as a failure. `--go-back` and `--forget` wait the same way,
 but nothing is tried again for them.
 
+After an update that restarted a container of the stack, kiwi-stack starts the
+host units again: a host unit can work inside a container, and that container
+is another one now. An update that restarted no container leaves the host
+units and their timers as they run.
+
 ### When a new image does not work
 
 After an update, kiwi-stack checks every container that got a new image. It

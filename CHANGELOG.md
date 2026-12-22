@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **An update that restarts no container restarts nothing else:** `kiwi-stack update` restarted every host unit and every timer of the stack each time, also when no image was newer. On a master that was the blocklist and fail2ban timers and the conntrack and sshd-log services, at every update of an unchanged network. They start again only after an update that restarted a container.
+- **An apply that changes nothing leaves the system alone:** systemd-resolved is restarted only for a setting it has not read (every apply of a machine with a Pi-hole restarted it), the rules for the groups of the home network are loaded only when they differ or are not loaded, and the network's CA goes into the trust store once, not at every apply.
+- **The kernel settings survive a power cut:** the files with the kernel settings and modules were written anew at every apply, into the files themselves. They are written whole, and only when they differ.
+
 ## 0.9.86 — Masters that leave quietly
 
 - **A master that is about to stop answers no ping.** A machine asks its DNS server whether it stops only then. Asked every few seconds, the question went into Pi-hole's log, which keeps 91 days: 48 MB for each machine.
