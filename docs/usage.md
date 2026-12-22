@@ -70,6 +70,11 @@ updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
 change with the next apply. When the bundle asks for a weekly update, a timer
 runs this command.
 
+After an update that restarted a container of the stack, kiwi-stack starts the
+host units again: a host unit can work inside a container, and that container
+is another one now. An update that restarted no container leaves the host
+units and their timers as they run.
+
 An update waits while an apply runs on the machine. Both take the lock
 `/run/kiwi-apply.lock`, which kiwi-server's apply and its machine agent use too.
 The update makes its backup first and then waits for the lock. After 15 minutes
