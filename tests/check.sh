@@ -741,7 +741,7 @@ i3" ]]
 echo "services ${KS_STACK_SERVICES[*]}"; echo "files ${KS_STACK_FILES[*]}"; echo "images ${KS_STACK_IMAGES[*]}"; echo "units ${KS_STACK_UNITS[*]}"
 ks_content stack/kiwi/immich.sh; ks_content unit/kn-immich-admin.service; ks_content stack/kiwi/backup.sh | grep -n "immich\]\|dump\|paperless\]"
 for s in kn-immich kn-immich-db kn-paperless-db kn-sync-db; do ks_app_unit bundle "$KS_STACK_RUNTIME" "$W/here" $s | ks_unit_image; done
-ks_content stack/docker-compose.yml | tail -n 3; echo "due: $(ks_stack_restart_due)"; ks_stack_restarted; cat "$KS_PENDING"; cut -d" " -f1,3- "$KS_WAITING"; ks_stack_waits')
+ks_content stack/docker-compose.yml | tail -n 3; echo "due: $(ks_stack_restart_due)"; ks_stack_restarted; cat "$KS_PENDING"; cut -d" " -f1,3- "$KS_WAITING"; (KS_VERIFY_FAILED=1; ks_stack_verified) || true; ks_stack_waits')
     [[ $out == "$abi
 say: kn-paperless-db gets another image: postgres:18 (g18) goes, postgres:19 comes
 say: a backup of immich first
@@ -772,7 +772,8 @@ networks:
 due: 
 kn-immich
 immich no server answers
-not up: immich waits for its backup (no server answers). It stays on the version it runs until a backup of it works; the rest of this apply is done. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP" ]] || { echo "an app whose backup failed ($rt):"; echo "$out"; exit 1; }
+not up: the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>). And immich waits for its backup and stays on the version it runs (no server answers). Without a backup, this once: KIWI_NO_BACKUP_FOR=APP
+not up: immich waits for its backup and stays on the version it runs (no server answers). Without a backup, this once: KIWI_NO_BACKUP_FOR=APP" ]] || { echo "an app whose backup failed ($rt):"; echo "$out"; exit 1; }
     # the next apply: its backup works again, and nothing waits any more
     [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; bundle immich:4; go; ls "$W/etc"' | tail -n 1) == "goes on" ]]
     [[ $(ab $rt 'echo "immich 2026-12-01T00:00:00Z no server" > "$KS_WAITING"; export BACKUP_FAILS=immich; bundle immich:4; go; cat "$KS_WAITING"' | tail -n 1) == "immich 2026-12-01T00:00:00Z no server answers" ]]

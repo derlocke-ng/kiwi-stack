@@ -2088,11 +2088,13 @@ ks_waits_noted() { # KS_WAITING: since when an app waits stays as it was
         echo "${w%%|*} ${since:-$(date -u +%FT%TZ)} ${w#*|}"
     done > "$KS_WAITING.tmp" && ks_replace "$KS_WAITING.tmp" "$KS_WAITING"
 }
-ks_stack_waits() { # the end of an apply that left an app on its version
+ks_waits_said() {
     local w said=''
-    for w in "${KS_WAITS[@]}"; do said+="${said:+; }${w%%|*} waits for its backup (${w#*|})"; done
-    [[ -z $said ]] || ks_not_up "$said. It stays on the version it runs until a backup of it works; the rest of this apply is done." \
-                                "Without a backup, this once: KIWI_NO_BACKUP_FOR=APP"
+    for w in "${KS_WAITS[@]}"; do said+="${said:+; }${w%%|*} waits for its backup and stays on the version it runs (${w#*|})"; done
+    [[ -z $said ]] || echo "$said. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP"
+}
+ks_stack_waits() { # the end of an apply that left an app on its version (one that found more wrong names it with that)
+    (( ! ${#KS_WAITS[@]} )) || ks_not_up "$(ks_waits_said)"
 }
 
 # KS_STACK_APPS says what of the bundle is each app's: "APP|its containers|its files|its host units"; stack.env keeps the last
@@ -2806,7 +2808,7 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
     return 0
 }
 ks_stack_verified() {
-    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)"
+    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)${KS_WAITS[0]:+. And $(ks_waits_said)}"
 }
 
 # After an apply that ended well, the images of the stack's own repositories that nothing needs any more go (kiwi-stack
@@ -3354,7 +3356,7 @@ ks_stack_apply() {
     # (for an update that made its backup while this ran: kiwi-stack update)
     mkdir -p "${KS_APPLIED%/*}" && touch "$KS_APPLIED"
     if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then
-        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?"
+        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?${KS_WAITS[0]:+ And $(ks_waits_said)}"
     fi
     ks_stack_verified
     ks_stack_old_images; ks_took ks_stack_old_images
