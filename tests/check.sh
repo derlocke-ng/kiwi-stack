@@ -578,6 +578,15 @@ ks_firewall_trust_stack')
 -q --add-port=2456-2458/udp
 -q --permanent --zone=trusted --add-source=172.128.0.0/24
 -q --zone=trusted --add-source=172.128.0.0/24" ]]
+# docker as it is (tried on 22 Dec 2026, 26.1.5): inspect prints an empty line for a container that is not there; it knows .ID and
+# not .Id; and one that was paused is unhealthy until its next check, with no check failed
+looks=$(sed -n '/^LOOK=/,/^}$/p; /^docker_state() /p; /^ctr() /p' kiwi-stack)
+[[ $(bash -c "set -euo pipefail; $looks"'
+docker() { echo; return 1; }; STACK_RUNTIME=docker; docker_state kn-x') == missing ]]
+[[ $(bash -c "$looks"'
+docker() { echo "$4"; }; podman() { echo "$4"; }; for STACK_RUNTIME in docker podman; do look kn-x; done' | grep -c '{{\.ID}}') == 2 ]]
+[[ $(bash -c "$looks"'
+docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Health.FailingStreak 0)}}starting{{else}}{{.State.Health.Status}}{{end}}{{end}}|'* ]]
 # An apply that brings another image to an app with a backup makes that app's backup first; a failed one stops it before the
 # stack is touched, unless last night's is there.
 mkdir -p "$tmp/ab/kiwi/backup"
@@ -2113,7 +2122,7 @@ done
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }

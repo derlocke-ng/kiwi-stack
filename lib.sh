@@ -2102,7 +2102,8 @@ ks_stack_snapshot() { # — each container of the stack now: "NAME ID STATE HEAL
                 esac
             fi
         else
-            line=$(docker container inspect -f '{{.Id}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$s" 2>/dev/null || true)
+            # (unhealthy with no check failed: only paused a moment ago, by a backup)
+            line=$(docker container inspect -f '{{.ID}} {{.State.Status}} {{if .State.Health}}{{if or (ne .State.Health.Status "unhealthy") .State.Health.FailingStreak}}{{.State.Health.Status}}{{end}}{{end}}' "$s" 2>/dev/null || true)
             [[ -n $line ]] || line="- absent"
         fi
         id='' st='' hs=''

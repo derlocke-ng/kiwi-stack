@@ -165,7 +165,7 @@ ready() {     # VERB [CONTAINER...]: those of the ready ones, or all of them
     if [[ $verb == list ]]; then
         for s in "$@"; do
             if [[ $STACK_RUNTIME == podman ]]; then printf '%s %s\n' "$s" "$(systemctl is-active "$s.service" 2>/dev/null)"
-            else printf '%s %s\n' "$s" "$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)"; fi
+            else printf '%s %s\n' "$s" "$(docker_state "$s")"; fi
         done
         return 0
     fi
@@ -203,7 +203,7 @@ lease() {     # VERB [CONTAINER...]: those of the leased ones, or all of them
     if [[ $verb == list ]]; then
         for s in "$@"; do
             if [[ $STACK_RUNTIME == podman ]]; then printf '%s %s\n' "$s" "$(systemctl is-active "$s.service" 2>/dev/null)"
-            else printf '%s %s\n' "$s" "$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)"; fi
+            else printf '%s %s\n' "$s" "$(docker_state "$s")"; fi
         done
         return 0
     fi
@@ -376,14 +376,20 @@ own_dns() { # on|off
 # each container that got a new image. Going back to the image it had is the container's own choice (the label
 # kiwi.update.go-back=true): a part with data never moves by itself. Both runtimes answer the same templates.
 ctr() { if [[ $STACK_RUNTIME == podman ]]; then podman "$@"; else docker "$@"; fi; }
+docker_state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | grep . || echo missing; }     # (it prints an empty line for one that is not there)
 # STATE|HEALTH|START INTERVAL RETRIES (ns)|ID|STARTED|NETWORK|ERROR: HEALTH is healthy, unhealthy or starting, empty
 # without a check; STARTED in seconds (podman) or as docker writes it; NETWORK is container:ID for one in another's
 # network; ERROR what the runtime said when it could not start it
-LOOK='{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{with .Config.Healthcheck}}{{printf "%d %d %d" .StartPeriod .Interval .Retries}}{{end}}|{{.Id}}|'
+# (.ID, not .Id: docker does not know that one, takes its raw JSON instead, and no number in there is one for printf: every
+# container had KS_HEALTH_DEFAULT then, whatever its start period)
+LOOK='{{.State.Status}}|HEALTH|{{with .Config.Healthcheck}}{{printf "%d %d %d" .StartPeriod .Interval .Retries}}{{end}}|{{.ID}}|'
+# docker says unhealthy of one that was paused (a backup's freeze) until its next check, with no check failed: that is starting
+HEALTH='{{.State.Health.Status}}'
+HEALTH_DOCKER='{{if and (eq .State.Health.Status "unhealthy") (eq .State.Health.FailingStreak 0)}}starting{{else}}'$HEALTH'{{end}}'
 look() {
-    local started='{{.State.StartedAt}}'
-    if [[ $STACK_RUNTIME == podman ]]; then started='{{.State.StartedAt.Unix}}'; fi
-    ctr container inspect -f "$LOOK$started|{{.HostConfig.NetworkMode}}|{{.State.Error}}" "$1" 2>/dev/null
+    local started='{{.State.StartedAt}}' health=$HEALTH_DOCKER
+    if [[ $STACK_RUNTIME == podman ]]; then started='{{.State.StartedAt.Unix}}' health=$HEALTH; fi
+    ctr container inspect -f "${LOOK/HEALTH/"{{if .State.Health}}$health{{end}}"}$started|{{.HostConfig.NetworkMode}}|{{.State.Error}}" "$1" 2>/dev/null
 }
 epoch() { if [[ $1 =~ ^[0-9]+$ ]]; then echo "$1"; elif [[ -n $1 ]]; then date -d "$1" +%s 2>/dev/null || true; fi; }
 image_id() { local id; id=$(ctr image inspect -f '{{.Id}}' "$1" 2>/dev/null) || return 1; [[ -n $id ]] || return 1; echo "${id#sha256:}"; }
@@ -852,7 +858,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
                 state=$(systemctl is-active "$s.service" 2>/dev/null || true)
                 if [[ $state == active ]]; then up+=("$s"); elif from_before "$s" -; then was+=("$s ($state)"); else down+=("$s ($state)"); fi
             else
-                state=$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)
+                state=$(docker_state "$s")
                 if [[ $state == running ]]; then up+=("$s"); elif from_before "$s" -; then was+=("$s ($state)"); else down+=("$s ($state)"); fi
             fi
         done
