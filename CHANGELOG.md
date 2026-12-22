@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.87 — A backup before a new version, quiet applies, only the stack's own images
 
 - **A backup before an update only when an image is newer:** a weekly update that found nothing newer still made its backup first, and the backup stops the apps that must stand still for it. With podman the update asks first; nothing newer, no backup and no update.
 - **Three more steps of an apply that changes nothing do nothing:** the names files of the Pi-hole are no longer put in their place again at every apply (a repair from 0.9.66 that nothing needs any more), the tagged interfaces' files are written and their script run only when something differs, and the parts that run by a permission are asked about again only when one of them changed.
