@@ -7,6 +7,7 @@
 #   kiwi-stack endpoint           a master that is named: where its name points now
 #   kiwi-stack mesh-route         the host's route of the mesh, set again (the unit of the container it goes through runs it)
 #   kiwi-stack names [ZONE]       a master's or a site gateway's view of the network's zone, for its Pi-hole (when its bundle says so)
+#   kiwi-stack wg-key make|has PUBLIC|state|tidy   WireGuard keys made on this machine (kiwi-server rotate NETWORK machine-key)
 #   kiwi-stack backup|snapshots|restore MODULE...   this machine's data (the backup module)
 #   kiwi-stack apply DIR          a rendered stack bundle, without a role script
 #   kiwi-stack address [ADDRESS/PREFIX GATEWAY [DNS...]]   this machine's fixed address at home
@@ -120,6 +121,22 @@ fi
 # shellcheck disable=SC1091
 . /etc/kiwi-server/stack.env
 cd "$STACK_DIR"
+if [[ ${1:-} == wg-key ]]; then
+    # this machine's own WireGuard keys: kiwi-server rotate NETWORK machine-key asks for them (lib.sh, ks_wg_script)
+    lib=${KIWI_STACK_LIB:-/usr/local/lib/kiwi-stack/lib.sh}
+    [[ -f $lib ]] || { echo "kiwi-stack: $lib is missing — reinstall kiwi-stack" >&2; exit 1; }
+    # shellcheck disable=SC1090
+    . "$lib"
+    if [[ ${2:-} == make ]]; then
+        ks_wg_install
+        pub=$("$KS_WG_SCRIPT" make)
+        ks_enable --now kiwi-wg-key.timer
+        echo "$pub"
+        exit 0
+    fi
+    if [[ ! -x $KS_WG_SCRIPT ]]; then [[ ${2:-} != has ]] || exit 1; ks_wg_script | bash -s -- "${@:2}"; exit; fi
+    exec "$KS_WG_SCRIPT" "${@:2}"
+fi
 case "${1:-}" in
     backup|snapshots|restore)
         [[ -x $STACK_DIR/kiwi/backup.sh ]] || { echo "kiwi-stack: this machine has no backup module" >&2; exit 1; }
@@ -544,6 +561,7 @@ remember_images() {   # [NAME...]: before an update, each running container's im
         WAS_IMAGE[$s]=$id WAS_REF[$s]=$ref WAS_GOOD[$s]=$id WAS_GOBACK[$s]=$gb WAS_HEALTH[$s]=$hs
         WAS_LIFE[$s]="${cid:--} $(epoch "$started")"
     done
+    REMEMBERED=1
     # one an earlier update kept on its new image: to go back is to the image it had before that one
     [[ -s $WENT_BACK ]] || return 0
     mapfile -t lines < "$WENT_BACK"
@@ -552,6 +570,27 @@ remember_images() {   # [NAME...]: before an update, each running container's im
         if [[ $kind == kept && ${WAS_REF[$n]:-} == "$r" ]]; then WAS_GOOD[$n]=$old; fi
     done
     return 0
+}
+# After an update the stack's own units (a part's script on the machine) start again: one may work inside a container that
+# is another one now. Only then: until 0.9.86 every update restarted every one of them, and every timer, also when no
+# image was newer (a master's blocklist and fail2ban timers, its conntrack and sshd-log services at every update of an
+# unchanged network, 22 Dec 2026; the sshd log fail2ban reads began empty each time). True when a container of the stack
+# is another one than when the update began, is gone, or is new; false for an update that did not look at the images at
+# all (auto_update off).
+REMEMBERED=0     # remember_images ran: the update looked at the containers before it changed anything
+any_restarted() {
+    local s seen cid started life
+    (( REMEMBERED )) || return 1
+    for s in $STACK_SERVICES; do
+        life=''
+        if seen=$(look "$s"); then
+            cid='' started=''
+            IFS='|' read -r _ _ _ cid started _ <<<"$seen" || true
+            life="${cid:--} $(epoch "$started")"
+        fi
+        [[ $life == "${WAS_LIFE[$s]:-}" ]] || return 0
+    done
+    return 1
 }
 moved() {   # the remembered containers that run another image now (or are gone, and their name points elsewhere)
     local s id
@@ -1391,7 +1430,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
                  systemctl start kiwi-stack.target; mesh_route; own_dns on ;;
         stop)    "$0" leave || true; own_dns off; host_units_stop; systemctl stop kiwi-stack.target; mapfile -t u < <(units); systemctl stop "${u[@]}" ;;
         restart) "$0" stop; "$0" start ;;
-        update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; host_units restart --no-block; exit "$UPDATE_RC" ;;
+        update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;
         status)  went_back_tidy; went_back_said; podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; unit_status | quiet_conmon; verify now || true ;;
         verify)  verify_settled ;;
         logs)    if [[ -n ${2:-} ]]; then journalctl -f -u "$2.service"; else mapfile -t u < <(units); journalctl -f "${u[@]/#/-u}"; fi ;;
@@ -1400,7 +1439,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 else
     case "${1:-}" in
@@ -1408,7 +1447,7 @@ else
         up)      "$0" stay || true; vpn_endpoint || true; up_all; mesh_route; own_dns on ;;
         stop)    "$0" leave || true; own_dns off; host_units_stop; compose down ;;
         restart) "$0" stop; "$0" start ;;
-        update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; docker image prune -f >/dev/null 2>&1 || true; host_units restart --no-block; exit "$UPDATE_RC" ;;
+        update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; docker image prune -f >/dev/null 2>&1 || true; if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;
         status)  went_back_tidy; went_back_said; compose ps; unit_status; verify now || true ;;
         verify)  verify_settled ;;
         logs)    compose logs --follow "${@:2}" ;;
@@ -1417,6 +1456,6 @@ else
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 fi
