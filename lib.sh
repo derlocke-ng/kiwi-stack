@@ -2670,11 +2670,23 @@ ks_stack_parts() {
     return 0
 }
 
+# A bundle from a newer kiwi-modules can set something this kiwi-stack has never heard of. It was left out without a word (a
+# container without its health check, a data folder made too late). Refused before anything is touched; a bundle from an
+# older one leaves things out, and those have their defaults. In kiwi-server's role script both come from one release.
+ks_bundle_known() { # STACK.SH
+    local v own=${BASH_SOURCE[0]} unknown=()
+    while read -r v; do
+        grep -qw -- "$v" "$own" || unknown+=("$v")
+    done < <(grep -oE '^KS_STACK_[A-Z0-9_]+' "$1" | sort -u)
+    (( ! ${#unknown[@]} )) || ks_die "this bundle needs a newer kiwi-stack than the one installed here: it sets ${unknown[*]}, which this one does not know. Nothing was changed"
+}
+
 ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a role script
     local dir=$1
     [[ $EUID -eq 0 ]] || ks_die "this must run as root"
     [[ -f $dir/stack.sh ]] || ks_die "$dir is not a stack bundle (no stack.sh) — kiwi-modules render writes one"
     KS_BUNDLE_DIR=$(readlink -f "$dir")
+    ks_bundle_known "$KS_BUNDLE_DIR/stack.sh"
     # shellcheck disable=SC1091
     . "$KS_BUNDLE_DIR/stack.sh"
     KS_OS=$(ks_detect_os)

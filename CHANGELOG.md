@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A bundle from a newer kiwi-modules** that sets something this kiwi-stack does not know is refused by `kiwi-stack apply DIR` before anything is touched. It was left out without a word.
+
 ## 0.9.85 — a master says that it stops
 
 - **A master says that it stops:** with two masters in use, one that stops on purpose (a restart of the machine, an update or an apply that restarts its VPN server or DNS, `kiwi-stack stop`) first answers every name with the other master's address for 35 seconds, and `_kiwi-leaving.DOMAIN` for the agents that ask. Every device is on the other master before it goes, a phone with any WireGuard app too. Not with one master, or while nobody is connected.

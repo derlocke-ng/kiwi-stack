@@ -17,6 +17,13 @@ grep -q 'usage: kiwi-stack apply DIR' "$tmp/err"
 mkdir -p "$tmp/nobundle"
 if KIWI_STACK_LIB=$PWD/lib.sh ./kiwi-stack apply "$tmp/nobundle" 2>"$tmp/err"; then echo "apply on a non-bundle must fail"; exit 1; fi
 grep -Eq 'must run as root|not a stack bundle' "$tmp/err"
+# a bundle that sets something this kiwi-stack does not know is refused by name; what it knows, and what is only said, passes
+known() { ( . ./lib.sh; ks_die() { echo "$*"; exit 1; }; ks_bundle_known "$tmp/stack.sh" ); }
+printf '%s\n' "KS_VERSION='kiwi-modules 9'" "KS_ROLE_PRESET='x'" "KS_STACK_DIR='/x'" 'KS_STACK_UNITS=(a b)' "KS_STACK_RUNTIME='podman'" > "$tmp/stack.sh"
+known > "$tmp/err" || { echo "a bundle of today is refused: $(cat "$tmp/err")"; exit 1; }
+printf '%s\n' "KS_STACK_TELEPORT='yes'" 'KS_STACK_WARP=(1 2)' >> "$tmp/stack.sh"
+if known > "$tmp/err"; then echo "a bundle with a setting nobody here knows must be refused"; exit 1; fi
+grep -q 'it sets KS_STACK_TELEPORT KS_STACK_WARP, which' "$tmp/err" || { cat "$tmp/err"; exit 1; }
 # any other verb without a stack on this machine: says so, exit 1
 if [[ ! -f /etc/kiwi-server/stack.env ]]; then
     if ./kiwi-stack status 2>"$tmp/err"; then echo "status without a stack must fail"; exit 1; fi
