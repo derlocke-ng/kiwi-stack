@@ -880,7 +880,7 @@ forget_note() {   # NAME (kiwi-stack update --forget): the note goes; the next u
 # image pulled by its digest the same way). One that nothing is known of (made on the machine) is never touched.
 # Nothing is removed by force: name by name, one without a name by its ID, and the runtime refuses what something uses
 # after all.
-# Nothing else removes an image. Until 0.9.86 an update ran the runtime's own prune, and an apply removed every image
+# Nothing else removes an image. Until 0.9.87 an update ran the runtime's own prune, and an apply removed every image
 # nothing used once the disk was 75 % full: both took images of any repository on the machine, which is more than a tool
 # may do on somebody's server. And the prune took the image before a release built anew under the same name, the one to
 # go back to.
