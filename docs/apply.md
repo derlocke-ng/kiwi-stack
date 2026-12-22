@@ -108,15 +108,20 @@ that name the new image. Then the apply stops before it changes the stack.
 With `auto_update` off, an apply also fetches newer images under the same names. It asks for those
 of the apps with a backup first, so a newer one counts as a new version here.
 
-## New certificates
+## A new configuration or certificate of the reverse proxy
 
-A new TLS certificate chain or private key of the reverse proxy (the `.pem` files in its
-`PREFIX-nginx` folder) restarts nothing. The apply writes the file in place, so the running
-container sees it, and nginx reloads: it checks its configuration with the new files and its
-workers finish their connections. This happens at once, also while other restarts wait. If
-nginx refuses, it restarts instead, or waits with the held restarts. An apply that ends before
-the reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts
-the proxy's certificate, such as Kanidm's, restarts for it as before.
+A new `nginx.conf`, TLS certificate chain or private key of the reverse proxy (`nginx.conf` and the
+`.pem` files in its `PREFIX-nginx` folder) restarts nothing. The apply writes the file in place, so
+the running container sees it, and nginx reloads: it checks its configuration with the new files and
+its workers finish their connections. This happens at once, also while other restarts wait. An apply
+that ends before the reload does it at the next run. Another container that mounts the proxy's
+certificate, such as Kanidm's, restarts for it as before. A new image, unit file or mounted file of
+the proxy still restarts it.
+
+If nginx refuses a new configuration, the file it runs with goes back in place. The apply prints
+nginx's reason, runs its other steps and returns the exit code 76. While a restart of the proxy waits
+anyway, the new configuration waits with it. If nginx refuses a new certificate, it restarts, or waits
+with the held restarts.
 
 ## Another name for the same image
 

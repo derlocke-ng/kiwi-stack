@@ -1478,9 +1478,15 @@ ks_stack_compare
 KS_STACK_FILES=("${KS_STACK_FILES[@]:0:3}"); ks_stack_remember; echo new2 > "$d/t"
 ks_put "$d/t" "$d/stack/kn-nginx/fullchain.pem" 0644 "$me"; ks_stack_compare
 [[ $(ks_stack_changed_services) == kn-accounts && $(ks_stack_reload_due) == kn-nginx ]]     # the proxy reloads; Kanidm restarts
-echo conf > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/nginx.conf" 0644 "$me"     # its config: a rename, and a restart
-[[ $(stat -c %i "$d/stack/kn-nginx/nginx.conf") != "$conf" ]]
-ks_stack_compare; [[ $(ks_stack_changed_services | tr "\n" " ") == "kn-nginx kn-accounts " ]]
+rm -f "$d/reload-pending"; ks_stack_remember
+echo conf > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/nginx.conf" 0644 "$me"     # its configuration: in place too, and a reload
+[[ $(stat -c %i "$d/stack/kn-nginx/nginx.conf") == "$conf" && $(cat "$d/stack/kn-nginx/nginx.conf") == conf && $(cat "$d/nginx.conf-before") == old ]]
+KS_TLS_CHANGED=(); [[ $(ks_stack_reload_due) == kn-nginx ]]      # (an apply that ended right here: the next one reloads)
+echo conf2 > "$d/t"; ks_put "$d/t" "$d/stack/kn-nginx/nginx.conf" 0644 "$me"
+[[ $(cat "$d/nginx.conf-before") == old ]]                       # what nginx runs, not what an earlier apply wrote
+ks_stack_compare; [[ -z $(ks_stack_changed_services) && $(ks_stack_reload_due) == kn-nginx ]]
+printf "PublishPort=8443:8443\n" >> "$q/kn-nginx.container"; ks_stack_compare     # its quadlet: a restart, as before
+[[ $(ks_stack_changed_services) == kn-nginx ]]
 ks_stack_note_pending
 [[ $(cat "$d/reload-pending") == kn-nginx ]]
 ks_stack_remember; ks_stack_compare                             # the next run, nothing new: the reload is still due
@@ -1493,9 +1499,10 @@ set -euo pipefail
 . ./lib.sh
 ks_say() { echo "say: $*" >> "$KS_TMP/rl/log"; }; ks_warn() { echo "warn: $*" >> "$KS_TMP/rl/log"; }
 d=$KS_TMP/rl; mkdir -p "$d"; log=$d/log
-KS_PENDING=$d/restart-pending KS_STACK_SERVICES=(kn-nginx kn-paste)
+KS_PENDING=$d/restart-pending KS_STACK_SERVICES=(kn-nginx kn-paste) KS_STACK_PREFIX=kn KS_STACK_DIR=$d; mkdir -p "$d/kn-nginx"
 REFUSE=0
-podman() { echo "podman $*" >> "$log"; [[ $REFUSE == 0 ]]; }
+podman() { echo "podman $*" >> "$log"; [[ $REFUSE != 1 && ( $REFUSE != conf || $(cat "$d/kn-nginx/nginx.conf") != new ) ]] || { echo "nginx: [warn] w"; echo "nginx: [emerg] unknown directive"; return 1; }; }
+docker() { if [[ $1 == inspect ]]; then echo true; else podman "$@"; fi; }
 systemctl() { echo "systemctl $*" >> "$log"; return 0; }
 ks_stack_reload_due() { echo kn-nginx; }
 again() { : > "$log"; echo kn-nginx > "$d/reload-pending"; }
@@ -1511,6 +1518,22 @@ again; REFUSE=1; ks_stack_tls_reload                             # refused: rest
 grep -qx "systemctl restart kn-nginx.service" "$log"
 again; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload || rc=$?     # refused while restarts are held: it waits with them
 [[ $rc == 1 && $(cat "$KS_PENDING") == kn-nginx && ${KS_HELD:-0} == 1 ]] && ! grep -q "systemctl restart" "$log"
+# a new configuration, the same way: at once, also while restarts are held
+conf() { again; rm -f "$KS_PENDING"; echo old > "$d/nginx.conf-before"; echo new > "$d/kn-nginx/nginx.conf"; KS_TLS_CHANGED=("$d/kn-nginx/nginx.conf" "$@"); }
+for rt in podman docker; do
+    KS_STACK_RUNTIME=$rt REFUSE=0; conf; KS_HOLD_RESTARTS=1 ks_stack_tls_reload kn-control
+    grep -qx "say: kn-nginx took its new configuration with a reload, without a restart" "$log"; ! grep -q "restart kn" "$log"
+    [[ $(cat "$d/kn-nginx/nginx.conf") == new && ! -e $d/nginx.conf-before && ! -e $d/reload-pending && ! -e $KS_PENDING ]]
+    conf "$d/kn-nginx/fullchain.pem"; ks_stack_tls_reload
+    grep -q "took its new configuration and its new TLS certificate with" "$log"
+    REFUSE=conf; conf "$d/kn-nginx/fullchain.pem"; ks_stack_tls_reload      # refused: the one it had is back, and the certificate is taken
+    grep -qx "warn: kn-nginx refused its new configuration and goes on with the one it had: nginx: \[emerg\] unknown directive" "$log"
+    grep -q "took its new TLS certificate with" "$log"; ! grep -q "restart kn" "$log"
+    [[ $(cat "$d/kn-nginx/nginx.conf") == old && ! -e $d/nginx.conf-before && $KS_PROXY_REFUSED == kn-nginx ]]
+    if (KS_VERIFY_FAILED=0; ks_stack_verified) 2>/dev/null; then echo "a refused configuration must fail the apply at its end"; exit 1; fi
+    conf; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload kn-nginx || rc=$?      # it waits for a restart anyway: both wait
+    [[ $rc == 1 && $(cat "$d/kn-nginx/nginx.conf") == new && $(cat "$KS_PENDING") == kn-nginx && -z $KS_PROXY_REFUSED ]]
+done
 '
 # the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
 KS_TMP=$tmp bash -c '

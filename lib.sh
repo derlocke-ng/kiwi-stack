@@ -138,7 +138,8 @@ ks_put() { # TMP DEST MODE OWNER   — TMP becomes DEST; KS_WROTE: 1 when DEST w
             && [[ $(stat -c '%a %U:%G' -- "$dest" 2>/dev/null) == "$(printf '%o' "$((8#$mode))") $o:$g" ]]; then
         rm -f -- "$tmp"; KS_WROTE=0; return 0
     fi
-    if [[ -f $dest && ! -L $dest ]] && ks_tls_file "$dest"; then
+    if [[ -f $dest && ! -L $dest ]] && ks_proxy_file "$dest"; then
+        if ks_proxy_conf "$dest"; then ks_conf_keep "$dest"; fi
         # in place: the running proxy mounts this very file, and a bind mount keeps the inode it had
         # (a rename would leave it the old certificate until its restart). Mode and owner first: a
         # private key is never readable by others, not even for a moment
@@ -1269,7 +1270,7 @@ KS_NAMES_ONLY=()        # quadlets that changed in nothing but the names they gi
 KS_IMAGE_ONLY=()        # quadlets that changed in nothing but the name of their image (and those names)
 KS_IMAGES_MOVED=()      # of those, the services that restart after all (ks_stack_images_now)
 KS_LIVE_CHANGED=()      # files that changed and that their part reads again by itself (KS_STACK_LIVE)
-KS_TLS_CHANGED=()       # the reverse proxy's certificates and keys that changed: a reload takes them (ks_tls_file)
+KS_TLS_CHANGED=()       # the reverse proxy's certificates, keys and configuration that changed: a reload takes them (ks_proxy_file)
 KS_NAMES_FAILED=()
 
 # A quadlet without the names it gives its container (its AddHost lines). A new site on the machine
@@ -1333,6 +1334,22 @@ ks_tls_file() { # PATH
     [[ -n ${KS_STACK_PREFIX:-} && -n ${KS_STACK_DIR:-} && $1 == *.pem && ${1%/*} == "$KS_STACK_DIR/$KS_STACK_PREFIX-nginx" ]]
 }
 
+# And its configuration, PREFIX-nginx/nginx.conf, the same way. A control page got a new name, the nginx.conf that knows it was
+# written and the restart held for the update window: until then the running nginx answered nobody under that name, no
+# machine's report came through, and an update with two masters stopped at the first (22 Dec 2026, 2.416.0).
+# What the running nginx was started with is kept until it took the new one (conf-before): one it refuses goes back to that,
+# and an apply that ends in between leaves the reload to the next
+ks_proxy_conf() { # PATH
+    [[ -n ${KS_STACK_PREFIX:-} && -n ${KS_STACK_DIR:-} && $1 == "$KS_STACK_DIR/$KS_STACK_PREFIX-nginx/nginx.conf" ]]
+}
+ks_proxy_file() { ks_tls_file "$1" || ks_proxy_conf "$1"; }
+ks_conf_before() { echo "${KS_PENDING%/*}/nginx.conf-before"; }
+ks_conf_keep() { # PATH: as it is now, before the new one is written; one an earlier apply kept is what nginx still runs
+    local keep; keep=$(ks_conf_before)
+    [[ ! -e $keep ]] || return 0
+    install -d -m 0755 "${keep%/*}"
+    install -m 0600 -- "$1" "$keep.tmp" && ks_replace "$keep.tmp" "$keep"
+}
 ks_stack_compare() {    # KS_CHANGED: every file or quadlet that is new or different now
     local entry p q
     KS_CHANGED=(); KS_LIVE_CHANGED=(); KS_TLS_CHANGED=()
@@ -1341,7 +1358,7 @@ ks_stack_compare() {    # KS_CHANGED: every file or quadlet that is new or diffe
         [[ -f $p && ${KS_BEFORE[$p]:-} == "$(sha256sum < "$p")" ]] && continue
         if [[ -f $p ]] && ks_live "$p"; then KS_LIVE_CHANGED+=("$p")
         # (one that was there before: a new one is a new mount, and its container restarts for that)
-        elif [[ -f $p && -n ${KS_BEFORE[$p]:-} ]] && ks_tls_file "$p"; then KS_TLS_CHANGED+=("$p")
+        elif [[ -f $p && -n ${KS_BEFORE[$p]:-} ]] && ks_proxy_file "$p"; then KS_TLS_CHANGED+=("$p")
         else KS_CHANGED+=("$p"); fi
     done
     for q in "${KS_STACK_UNITS[@]}"; do
@@ -1642,20 +1659,17 @@ ks_stack_changed_services() {   # the containers whose quadlet, or a file they m
     return 0
 }
 
-ks_stack_reload_due() {     # the proxy, when it mounts a certificate or key of KS_TLS_CHANGED, or an earlier run did not get to it
-    local svc q line src p
+ks_stack_reload_due() {     # the proxy, when it mounts a file of KS_TLS_CHANGED, or an earlier run did not get to it
+    local svc=${KS_STACK_PREFIX:-}-nginx src p
     {
-        for svc in "${KS_STACK_SERVICES[@]}"; do
-            [[ $svc == "${KS_STACK_PREFIX:-}-nginx" ]] || continue
-            q=$KS_QUADLET_DIR/$svc.container
-            [[ -f $q ]] || continue
-            while IFS= read -r line; do
-                case $line in Volume=/*) src=${line#Volume=}; src=${src%%:*} ;; *) continue ;; esac
+        if [[ " ${KS_STACK_SERVICES[*]} " == *" $svc "* ]]; then
+            if [[ -e $(ks_conf_before) ]]; then echo "$svc"; fi
+            while IFS= read -r src; do
                 for p in "${KS_TLS_CHANGED[@]}"; do
                     [[ $p == "$src" || $p == "$src"/* ]] && { echo "$svc"; break 2; }
                 done
-            done < "$q"
-        done
+            done < <(ks_proxy_mounts "$svc")
+        fi
         if [[ -f $(ks_pending_reloads) ]]; then
             while IFS= read -r svc; do
                 if [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* ]]; then echo "$svc"; fi
@@ -1664,32 +1678,72 @@ ks_stack_reload_due() {     # the proxy, when it mounts a certificate or key of 
     } | sort -u
     return 0
 }
+ks_proxy_mounts() { # SERVICE: the files and folders of the machine it mounts
+    if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then
+        docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$1" 2>/dev/null || true
+    else
+        sed -n 's|^Volume=\(/[^:]*\).*|\1|p' "$KS_QUADLET_DIR/$1.container" 2>/dev/null || true
+    fi
+}
+ks_proxy_runs() {
+    if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then [[ $(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null) == true ]]
+    else systemctl is-active -q "$1.service" 2>/dev/null; fi
+}
+ks_proxy_take() { # SERVICE: nginx checks its files and reloads. Not: KS_PROXY_SAID, its own words
+    local rt=${KS_STACK_RUNTIME:-podman}
+    if KS_PROXY_SAID=$("$rt" exec "$1" nginx -t 2>&1) && KS_PROXY_SAID=$("$rt" exec "$1" nginx -s reload 2>&1); then return 0; fi
+    if [[ $KS_PROXY_SAID == *"[emerg]"* ]]; then KS_PROXY_SAID=$(grep -F '[emerg]' <<<"$KS_PROXY_SAID" | tail -n 1); fi      # (without its warnings)
+    return 1
+}
+ks_proxy_restart() { if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then docker restart "$1" >/dev/null; else systemctl restart "$1.service"; fi; }
 
-# The proxies of ks_stack_reload_due take their new certificates: nginx checks its config with them and
+# The proxies of ks_stack_reload_due take their new certificates and their new configuration: nginx checks them and
 # reloads (its workers finish their connections; nothing restarts, whatever else of it waits for the update
-# window). One restarted just now read them at its start. One that refuses restarts instead, or, while
-# restarts are held (KS_HOLD_RESTARTS), waits for the window with them. False when something is left
-# for later: the caller keeps $KS_PENDING then.
+# window). One restarted just now read them at its start.
+# A configuration it refuses: the one it runs with goes back in its place (a restart with the new one would leave no proxy
+# at all), nginx's words are said, and the apply ends as not up. Unless the proxy waits for a restart anyway, held for the
+# window: that one brings what the new configuration may need (a new mount), so both wait for it, as before.
+# A certificate it refuses: it restarts instead, or, while restarts are held (KS_HOLD_RESTARTS), waits for the window. False
+# when something is left for later: the caller keeps $KS_PENDING then.
+KS_PROXY_REFUSED=''
 ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
-    local svc due=() left=0 held=0 keep=0
+    local svc due=() left=0 held=0 keep=0 what conf before
+    KS_PROXY_REFUSED=''
+    before=$(ks_conf_before) conf=$KS_STACK_DIR/${KS_STACK_PREFIX:-}-nginx/nginx.conf
     [[ ${KS_HOLD_RESTARTS:-0} == 1 ]] && held=1
     mapfile -t due < <(ks_stack_reload_due)
     for svc in "${due[@]}"; do
         if (( ! held )) && [[ " $* " == *" $svc "* ]]; then continue; fi
-        systemctl is-active -q "$svc.service" 2>/dev/null || continue      # not running: it reads them when it starts
-        if podman exec "$svc" nginx -t >/dev/null 2>&1 && podman exec "$svc" nginx -s reload >/dev/null 2>&1; then
-            ks_say "$svc took its new TLS certificate with a reload, without a restart"
-        elif (( held )); then
-            ks_warn "$svc did not reload its new TLS certificate: it restarts in the update window"
+        ks_proxy_runs "$svc" || continue      # not running: it reads them when it starts
+        what="its new TLS certificate"
+        if [[ -e $before ]]; then
+            what="its new configuration"
+            [[ " ${KS_TLS_CHANGED[*]} " != *".pem "* ]] || what+=" and its new TLS certificate"
+        fi
+        if ks_proxy_take "$svc"; then
+            ks_say "$svc took $what with a reload, without a restart"; continue
+        fi
+        if [[ -e $before && " $* " != *" $svc "* ]]; then
+            ks_warn "$svc refused its new configuration and goes on with the one it had: ${KS_PROXY_SAID:-nginx did not say why}"
+            KS_PROXY_REFUSED=$svc
+            cat -- "$before" > "$conf"; sync -- "$conf" 2>/dev/null || true
+            what="its new TLS certificate"
+            if ks_proxy_take "$svc"; then
+                [[ " ${KS_TLS_CHANGED[*]} " != *".pem "* ]] || ks_say "$svc took $what with a reload, without a restart"
+                continue
+            fi
+        fi
+        if (( held )); then
+            ks_warn "$svc did not reload $what: it restarts in the update window"
             { cat -- "$KS_PENDING" 2>/dev/null || true; echo "$svc"; } | sort -u > "$KS_PENDING.tmp"
             ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
             KS_HELD=1; left=1
         else
-            ks_warn "$svc did not reload its new TLS certificate: restarting it"
-            systemctl restart "$svc.service" || { ks_warn "$svc did not restart — kiwi-stack logs $svc"; left=1; keep=1; }
+            ks_warn "$svc did not reload $what: restarting it"
+            ks_proxy_restart "$svc" || { ks_warn "$svc did not restart — kiwi-stack logs $svc"; left=1; keep=1; }
         fi
     done
-    (( keep )) || rm -f "$(ks_pending_reloads)"      # (one that did not restart: the next apply tries again)
+    (( keep )) || rm -f "$(ks_pending_reloads)" "$before"      # (one that did not restart: the next apply tries again)
     (( ! left ))
 }
 
@@ -2896,6 +2950,7 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
 }
 ks_stack_verified() {
     (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)${KS_WAITS[0]:+. And $(ks_waits_said)}"
+    [[ -z ${KS_PROXY_REFUSED:-} ]] || ks_not_up "$KS_PROXY_REFUSED refused its new configuration (its own words above): it goes on with the one it had, and new or changed names do not answer yet"
 }
 
 # After an apply that ended well, the images of the stack's own repositories that nothing needs any more go (kiwi-stack
@@ -3421,12 +3476,12 @@ ks_stack_apply() {
             systemctl restart "$svc.service" || { ks_warn "$svc did not restart — kiwi-stack logs $svc"; failed=1; }
         done
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
-        ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
+        ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates, a new configuration: at once, held restarts or not
         (( failed )) || ks_stack_restarted
     else
         # the first apply, a stopped stack or a recreated network: everything from the start
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_conf_before)"
         restarted=1
     fi
     ks_took "up, and the restarts of what changed"
@@ -3483,11 +3538,11 @@ ks_stack_parts() {
             systemctl restart "$svc.service" || { ks_warn "$svc did not restart — kiwi-stack logs $svc"; failed=1; }
         done
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
-        ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
+        ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates, a new configuration: at once, held restarts or not
         (( failed )) || ks_stack_restarted
     else
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_conf_before)"
         restarted=1
     fi
     ks_say "checking that every container is running, and healthy where it has a check"
