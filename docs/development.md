@@ -27,6 +27,17 @@ throwaway VM.
 Whether an apply works on a real system is tested with kiwi-server on real
 machines. There is no test here that installs a stack.
 
+One script tries a part against systemd itself, in a container whose first
+process is systemd, without a network:
+
+```bash
+bash tests/timer-systemd.sh
+```
+
+It needs podman and takes about four minutes. It shows that a timer whose
+time is changed while it runs would start its service at once, and that an
+apply's timers do not. It is not part of `tests/check.sh`.
+
 ## What CI checks
 
 For every pull request and every change of `main`, on Ubuntu:

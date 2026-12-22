@@ -43,7 +43,9 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    update [went back](usage.md#when-a-new-image-does-not-work) from is not
    taken: the image name points at the old image again. On a first apply it
    starts the whole stack. On a machine whose stack already runs under podman,
-   it starts what is new and restarts only the containers whose files changed.
+   it starts what is new and restarts only the containers whose files changed,
+   and with automatic updates off also those that run an earlier image than
+   their image name stands for now.
    With docker it does the same: `docker compose up` replaces the containers
    whose settings or image changed, and a container that mounts a changed file
    restarts. The whole stack stops and starts when one of its networks changed,

@@ -380,6 +380,37 @@ ks_unit() { # NAME   — unit file on stdin; systemd reads its units again when 
     ks_write "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1" 0644
     ks_reload
 }
+# A calendar timer on stdin, as ks_unit. One that runs and gets another time fires AT ONCE when that time lies between
+# its last run and now: systemd counts from the last run it has in memory, with the calendar the timer has now, as soon
+# as it reads its units again. A weekly update set to another day started in the middle of the day (within its random
+# two hours), a daily VPN restart set to an hour that had passed restarted the VPN client at once (kiwi-server's pull
+# request 998 found it with its own timer; tests/timer-systemd.sh shows both with systemd itself). So a timer that runs
+# is stopped before systemd reads the other unit, and started again so that it counts from now:
+#   - a persistent one (the weekly update) reads its last run from its stamp at its start: the stamp is set to now. Also
+#     when it does not run, or its unit is new: turned off and on again, the stamp of its last run is still on the disk.
+#     Set before the unit is written: an apply that is cut in between leaves the old text, and the next one does it again;
+#   - any other (the daily VPN restart) counts from the moment it was started before, which systemd keeps for as long as
+#     it holds the unit, also across a stop: it is disabled too, so that systemd lets go of the unit when it reads its
+#     units again, and enabled anew.
+KS_TIMER_STAMPS=${KS_TIMER_STAMPS:-/var/lib/systemd/timers}
+ks_timer() { # NAME.timer
+    local unit=$1 dest=${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1 stamp=$KS_TIMER_STAMPS/stamp-$1 text ran=0 kept=0
+    text=$(cat)
+    if [[ ! -f $dest || $(< "$dest") != "$text" ]]; then
+        if grep -qix 'Persistent=\(true\|yes\|1\|on\)' <<<"$text"; then kept=1; fi
+        if [[ -f $dest ]] && systemctl is-active -q "$unit" 2>/dev/null; then
+            ran=1
+            if (( kept )); then systemctl stop "$unit" 2>/dev/null || true
+            else systemctl disable -q --now "$unit" 2>/dev/null || true; fi
+            KS_RELOAD_DUE=1
+        fi
+        if (( kept )) && [[ -e $stamp ]]; then touch "$stamp" 2>/dev/null || true; fi
+    fi
+    ks_unit "$unit" <<<"$text"
+    (( ran )) || return 0
+    if (( kept )); then systemctl start "$unit" || true
+    else systemctl enable -q --now "$unit" || true; fi
+}
 # What firewalld holds, asked over D-Bus: busctl answers in a hundredth of a second, firewall-cmd
 # starts Python each time (0.7 s on a small machine, and an apply asked seven times: 28 Nov 2026).
 # firewall-cmd when busctl is not there or does not answer. Changes still go through firewall-cmd.
@@ -503,30 +534,43 @@ ks_fw_trust_mesh_source() {
 # link-local one, one the site's router gave it). So over IPv6 nobody's group is known, and only
 # what every group may open is open there: a group gets nothing over IPv6 that its rule refuses.
 # What the machine sends to itself is no group's, at whatever address.
+# What is sent to everybody on the LAN (a broadcast address, a multicast group) is addressed to this machine too, and is
+# looked at like what is sent to its own address: a group's rule holds for it. So is what is sent to an anycast address
+# of the machine: one that forwards IPv6 has the router address of each of its subnets (PREFIX::). What the network
+# itself needs comes through for every device, before the groups: neighbour discovery and router messages (ICMPv6), DHCP
+# and DHCPv6, IGMP, and the VRRP of a pair of gateways (protocols 2 and 112), whose other machine may have an address
+# inside a group's range. mDNS and the like (UDP 5353) reach the machine from a group that may open that port, and over
+# IPv6 when every group may.
+# Two chains with the same rules. `pre` (prerouting, before the DNAT of a published container port) looks at what is
+# addressed to the machine's own addresses. `everybody` (input) looks at what is sent to everybody: there only the
+# machine's own copy passes. In prerouting a machine that bridges its LAN (virtual machines; br_netfilter, which a
+# podman node with a route into the mesh loads) would judge the frames it only carries from one port to another too.
+# What the machine sends to everybody itself comes back to its own programs through these hooks, with the LAN card as
+# its interface and its own address as its source, which may lie inside a group's range: that is no group's. A device
+# that only claims the machine's address is not the machine: over IPv4 the kernel refuses such a datagram before the
+# input hook; over IPv6 it does not, so `pre` drops it, told apart by the path back (fib saddr . iif: the kernel
+# answers it for a datagram it loops back itself, and not for one with a local source that came in).
 ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in one transaction
-    local r net ports p mine six='' kept limited=0
-    printf '%s\n' 'table inet kiwi_lan' 'delete table inet kiwi_lan' 'table inet kiwi_lan {' '  chain pre {' \
-        '    type filter hook prerouting priority -160; policy accept;' \
-        '    fib daddr type != local accept' \
-        '    iifname "lo" accept' \
+    local r net ports p mine six='' kept limited=0 claimed='' rules=()
+    rules=('    iifname "lo" accept' \
         '    ct state established,related accept' \
-        '    meta l4proto { icmp, ipv6-icmp } accept' \
+        '    meta l4proto { icmp, ipv6-icmp, 2, 112 } accept' \
         '    udp dport { 53, 67, 68, 123 } accept' \
         '    tcp dport 53 accept' \
-        '    meta nfproto ipv6 udp dport { 546, 547 } accept'
+        '    meta nfproto ipv6 udp dport { 546, 547 } accept')
     for r in "${KS_STACK_LAN_RULES[@]}"; do
         net=${r%% *}; ports=${r#* }
         [[ $net =~ ^[0-9.]+/[0-9]+$ ]] || { ks_warn "lan rule $r: not a subnet, left out"; continue; }
         mine=' '
         case $ports in
-            all) printf '    ip saddr %s accept\n' "$net"; continue ;;
-            none) printf '    ip saddr %s drop\n' "$net" ;;
+            all) rules+=("    ip saddr $net accept"); continue ;;
+            none) rules+=("    ip saddr $net drop") ;;
             *)  for p in ${ports//,/ }; do
                     [[ $p =~ ^(tcp|udp):[0-9]+(-[0-9]+)?$ ]] || { ks_warn "lan rule $r: $p left out"; continue; }
-                    printf '    ip saddr %s %s dport %s accept\n' "$net" "${p%%:*}" "${p#*:}"
+                    rules+=("    ip saddr $net ${p%%:*} dport ${p#*:} accept")
                     mine+="$p "
                 done
-                printf '    ip saddr %s drop\n' "$net" ;;
+                rules+=("    ip saddr $net drop") ;;
         esac
         # over IPv6: what this group and every one before it may open
         if (( limited )); then
@@ -538,10 +582,19 @@ ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in 
         fi
     done
     if (( limited )); then
-        for p in $six; do printf '    meta nfproto ipv6 %s dport %s accept\n' "${p%%:*}" "${p#*:}"; done
-        printf '    meta nfproto ipv6 drop\n'
+        for p in $six; do rules+=("    meta nfproto ipv6 ${p%%:*} dport ${p#*:} accept"); done
+        rules+=('    meta nfproto ipv6 drop')
+        # (IPv6 is limited: what claims the machine's own address and did not come from it goes here, see above)
+        claimed='    meta nfproto ipv6 meta l4proto != ipv6-icmp fib daddr type { multicast, anycast } fib saddr type local fib saddr . iif oif missing drop'
     fi
-    printf '%s\n' '  }' '}'
+    printf '%s\n' 'table inet kiwi_lan' 'delete table inet kiwi_lan' 'table inet kiwi_lan {' '  chain pre {' \
+        '    type filter hook prerouting priority -160; policy accept;' ${claimed:+"$claimed"} \
+        '    fib daddr type != local accept' \
+        "${rules[@]}" '  }' '  chain everybody {' \
+        '    type filter hook input priority -160; policy accept;' \
+        '    fib daddr type != { broadcast, multicast, anycast } accept' \
+        '    fib saddr type local accept' \
+        "${rules[@]}" '  }' '}'
 }
 
 ks_lan_loaded() { # NFT: the sum of the table kiwi_lan as the kernel has it now, without its counters; 1: it has none
@@ -1449,17 +1502,24 @@ ks_stack_runs_image() {
 # written and read already, so its next start and the next update go by the new name (kiwi-stack update asks by the
 # unit's name, not the container's). Another image, a name that is not on this machine, or a container that does not
 # run: KS_IMAGES_MOVED, and it restarts as for any other change.
+# With auto_update off the apply is how images change: it pulled the newer ones under the names they had (ks_stack_pull),
+# and that changes no quadlet. A container that runs an earlier image than its name stands for now is one of
+# KS_IMAGES_MOVED too. Until 0.9.87 it went on with the earlier one until something else restarted it, at any hour. A
+# change that came from the control node (KS_HOLD_RESTARTS) waits for the update window with it (ks_stack_hold).
 ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged)
-    local svc q img quiet=() noted=()
+    local svc q img quiet=() noted=() newer=()
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
-    # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too)
-    [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
+    # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too,
+    # but not one of an app that waits for its backup)
+    [[ $KS_STACK_RUNTIME != podman || ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
         [[ " ${noted[*]} ${KS_KEPT[*]} $* " != *" $svc "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
-        if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then KS_IMAGES_MOVED+=("$svc"); fi
+        if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then newer+=("$svc"); fi
     done
+    (( ! ${#newer[@]} )) || ks_say "a newer image under the name they had (auto_update is off, so this apply brings it): ${newer[*]}"
+    KS_IMAGES_MOVED+=("${newer[@]}")
     for svc in "${noted[@]}"; do
         [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* ${KS_KEPT[*]} " != *" $svc "* ]] || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
@@ -3256,7 +3316,7 @@ $rt_requires
 Type=oneshot
 ExecStart=/usr/local/bin/kiwi-stack vpn-restart
 UNIT
-        ks_unit kiwi-stack-vpn-restart.timer <<UNIT
+        ks_timer kiwi-stack-vpn-restart.timer <<UNIT
 [Unit]
 Description=Kiwi Server: daily VPN client restart
 
@@ -3318,7 +3378,7 @@ ExecStart=/usr/local/bin/kiwi-stack update
 # 75: an apply had the machine for 15 minutes; the update runs again in 6 hours (not a failed unit)
 SuccessExitStatus=75
 UNIT
-        ks_unit kiwi-stack-update.timer <<UNIT
+        ks_timer kiwi-stack-update.timer <<UNIT
 [Unit]
 Description=Kiwi Server: weekly stack update
 
