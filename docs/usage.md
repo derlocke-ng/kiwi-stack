@@ -21,6 +21,7 @@ Every command runs on the machine, as root.
 | `kiwi-stack mesh-route` | Sets the machine's route of the mesh again: through the container its stack routes the mesh through (the VPN server on a master, the VPN client on a node). That container's unit runs it after each start, so a restart of it alone, by hand, after a crash or by an update, keeps the machine in the mesh. Does nothing where the stack routes no mesh. |
 | `kiwi-stack names [ZONE]` | Writes how this machine answers the network's names into the folder its Pi-hole reads (`names/zone.hosts`), from the zone kiwi-server's agent keeps (`/var/lib/kiwi-server/engine/names/zone.tsv`, or `ZONE`). Only when the bundle says how it answers (`STACK_NAMES_VIEW`): a master with the addresses in its master's range, a site's gateway with its site's LAN addresses and the range of the first master that answers. Without it, it does nothing; a view it wrote before goes. kiwi-server's agent runs it at every report; an apply writes the view too. |
 | `kiwi-stack ready [list\|start\|stop] [CONTAINER...]` | The containers of parts this machine keeps ready for another one (a standby): `list` says each one's state; `start` starts them (kiwi-server's switch does), `stop` stops them. An apply makes them and never starts them. |
+| `kiwi-stack wg-key make` | Makes a WireGuard key for this machine and prints its public half; the private half stays in `/etc/kiwi-server/wireguard/`. kiwi-server asks for it (`kiwi-server rotate NETWORK machine-key NAME`). `kiwi-stack wg-key has PUBLIC` says whether the machine holds a key, `state` which key each tunnel has and whether its master answered with it, `tidy` removes the keys no config names. See [WireGuard keys made on the machine](#wireguard-keys-made-on-the-machine). |
 | `kiwi-stack backup` | Saves the machine's data now. |
 | `kiwi-stack snapshots` | Lists the saved states. |
 | `kiwi-stack restore` | Brings data back from a saved state. |
@@ -29,6 +30,20 @@ Every command runs on the machine, as root.
 
 A *host unit* is a systemd unit that a module needs on the host itself and
 not in a container, for example the routing of a gateway.
+
+## WireGuard keys made on the machine
+
+A VPN config whose private key was made on this machine comes without it: its
+`PrivateKey` line is empty and `# PublicKey = …` names the key. An apply fills
+the line in. When the machine does not hold that key (it was installed anew),
+the apply stops before it changes anything.
+
+When a config with another private key takes the place of the one a tunnel had,
+both are kept in `/etc/kiwi-server/wireguard/trial/` until the master answers a
+ping through the tunnel. `kiwi-wg-key.timer` looks every minute. After 150
+seconds of silence the tunnel takes the other config and starts again, and so
+on, waiting twice as long each time (at most an hour). A restart that waits for
+the update window is not a silence: the tunnel still runs with the key it had.
 
 ## How verify waits
 

@@ -7,6 +7,7 @@
 #   kiwi-stack endpoint           a master that is named: where its name points now
 #   kiwi-stack mesh-route         the host's route of the mesh, set again (the unit of the container it goes through runs it)
 #   kiwi-stack names [ZONE]       a master's or a site gateway's view of the network's zone, for its Pi-hole (when its bundle says so)
+#   kiwi-stack wg-key make|has PUBLIC|state|tidy   WireGuard keys made on this machine (kiwi-server rotate NETWORK machine-key)
 #   kiwi-stack backup|snapshots|restore MODULE...   this machine's data (the backup module)
 #   kiwi-stack apply DIR          a rendered stack bundle, without a role script
 #   kiwi-stack address [ADDRESS/PREFIX GATEWAY [DNS...]]   this machine's fixed address at home
@@ -120,6 +121,22 @@ fi
 # shellcheck disable=SC1091
 . /etc/kiwi-server/stack.env
 cd "$STACK_DIR"
+if [[ ${1:-} == wg-key ]]; then
+    # this machine's own WireGuard keys: kiwi-server rotate NETWORK machine-key asks for them (lib.sh, ks_wg_script)
+    lib=${KIWI_STACK_LIB:-/usr/local/lib/kiwi-stack/lib.sh}
+    [[ -f $lib ]] || { echo "kiwi-stack: $lib is missing — reinstall kiwi-stack" >&2; exit 1; }
+    # shellcheck disable=SC1090
+    . "$lib"
+    if [[ ${2:-} == make ]]; then
+        ks_wg_install
+        pub=$("$KS_WG_SCRIPT" make)
+        ks_enable --now kiwi-wg-key.timer
+        echo "$pub"
+        exit 0
+    fi
+    if [[ ! -x $KS_WG_SCRIPT ]]; then [[ ${2:-} != has ]] || exit 1; ks_wg_script | bash -s -- "${@:2}"; exit; fi
+    exec "$KS_WG_SCRIPT" "${@:2}"
+fi
 case "${1:-}" in
     backup|snapshots|restore)
         [[ -x $STACK_DIR/kiwi/backup.sh ]] || { echo "kiwi-stack: this machine has no backup module" >&2; exit 1; }
@@ -1422,7 +1439,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 else
     case "${1:-}" in
@@ -1439,6 +1456,6 @@ else
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 fi

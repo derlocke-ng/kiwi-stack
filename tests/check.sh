@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
+shellcheck -S warning tests/ra-netns.sh
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -1164,6 +1165,83 @@ sed -i "s/master.example/198.51.100.4/" "$d/wg0.conf"
 rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
 grep -qx "Endpoint = 198.51.100.4:51820" "$d/wg0.resolved.conf"
 vpn_endpoint                                    # the same: nothing written, 0
+'
+# the machine's own WireGuard keys (wg-key.sh): a key is made here, a config that names it gets it, one that names a key
+# this machine does not hold is refused before anything is written
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/wgk; mkdir -p "$d/stack/kn-vpn-client" "$d/stack/kiwi/mesh" "$d/bundle/kn-vpn-client"
+export KIWI_WG_DIR=$d/keys KS_STACK_ENV=$d/stack.env KS_APPLY_LOCK=$d/lock KIWI_WG_SILENT=2
+KS_WG_SCRIPT=$d/wg-key.sh; ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"
+printf "STACK_DIR=%s\nSTACK_RUNTIME=podman\nSTACK_VPN_CONTAINER=kn-vpn-client\n" "$d/stack" > "$KS_STACK_ENV"
+# the pair of RFC 7748 (6.1, Alice): the public half is the one WireGuard has
+mkdir -p "$d/keys"; pub=hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=
+echo "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" > "$d/keys/hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo.key"; chmod 0600 "$d"/keys/*.key
+"$KS_WG_SCRIPT" has "$pub"
+new=$("$KS_WG_SCRIPT" make); "$KS_WG_SCRIPT" has "$new"; [[ $new != "$pub" ]]
+[[ $(stat -c %a "$d/keys") == 700 && -z $(find "$d/keys" -type f ! -perm 600) && $(ls -A "$d/keys" | wc -l) == 2 ]]
+if "$KS_WG_SCRIPT" has AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; then echo "a key nobody made"; exit 1; fi
+conf() { echo "[Interface]"; [[ -z $1 ]] || echo "# PublicKey = $1"; printf "PrivateKey = %s\nAddress = 10.8.0.5/24\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = srv\nPresharedKey = %s\nEndpoint = 192.0.2.1:51820\n" "$2" "$3"; }
+conf "$pub" "" p1 > "$d/c"; chmod 0600 "$d/c"; "$KS_WG_SCRIPT" fill "$d/c"
+grep -qx "PrivateKey = dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" "$d/c" && grep -qx "PresharedKey = p1" "$d/c" && [[ $(stat -c %a "$d/c") == 600 ]]
+conf AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "" p1 > "$d/c"; cp "$d/c" "$d/c2"
+rc=0; "$KS_WG_SCRIPT" fill "$d/c" 2>/dev/null || rc=$?; [[ $rc == 3 ]] && cmp -s "$d/c" "$d/c2"
+# an apply: refused as a whole when the key is not here
+KS_BUNDLE_DIR=$d/bundle; KS_STACK_DIR=$d/stack; KS_STACK_PREFIX=kn; KS_STACK_FILES=(docker-compose.yml:0644 kn-vpn-client/wg0.conf:0600)
+cp "$d/c" "$d/bundle/kn-vpn-client/wg0.conf"
+if ( ks_wg_preflight ) 2>"$d/err"; then echo "a key this machine does not hold must stop the apply"; exit 1; fi
+grep -q "Nothing was changed" "$d/err"
+ks_put() { [[ -f $2 ]] && cmp -s "$1" "$2" && { rm -f "$1"; return 0; }; mv -f "$1" "$2"; chmod "$3" "$2"; }       # (no root here)
+dest=$d/stack/kn-vpn-client/wg0.conf; trial=$d/keys/trial/vpn-client
+ks_enable() { echo "$*" >> "$d/enabled"; }
+conf "" old0000 p0 > "$dest"; conf "$new" "" p1 > "$d/bundle/kn-vpn-client/wg0.conf"
+ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+priv=$(cat "$d/keys/$(tr "/+" "_-" <<< "${new%=}").key")
+grep -qx "PrivateKey = $priv" "$dest"; [[ ! -e $d/stack/kn-vpn-client/.kiwi-wg-new && $(cat "$trial/dest") == "$dest" ]]
+grep -qx "PrivateKey = old0000" "$trial/one"; grep -qx "PrivateKey = $priv" "$trial/two"
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest ]]              # the same again: the trial goes on
+# the trial: the container still runs with the config from before (its restart is held), then with this one
+mkdir -p "$d/bin"; export PATH=$d/bin:$PATH KIWI_STACK_BIN=$d/bin/kiwi-stack
+cat > "$d/bin/podman" <<P
+#!/bin/bash
+case \$* in *inspect*) cat "$d/started" ;; *ping*) grep -q "\$(sed -n "s/^PrivateKey = //p" "$dest")" "$d/known" ;; esac
+P
+printf "#!/bin/bash\necho \"\$*\" >> \"%s\"\n" "$d/restarts" > "$d/bin/kiwi-stack"
+printf "#!/bin/bash\nexit 0\n" > "$d/bin/logger"; cp "$d/bin/logger" "$d/bin/systemctl"; chmod 0755 "$d"/bin/*
+echo "old0000" > "$d/known"; : > "$d/restarts"
+echo "2020-01-01 00:00:00.5 +0000 UTC" > "$d/started"
+"$KS_WG_SCRIPT" watch; [[ -s $trial/dest && ! -s $d/restarts ]]          # not in use yet: nothing is asked, nothing changes
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new trial" ]]
+date -d "+1 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch; "$KS_WG_SCRIPT" watch; [[ ! -s $d/restarts ]]     # silent, not for long enough
+sleep 2.1; "$KS_WG_SCRIPT" watch > "$d/said"                             # the master does not know the new key: the one from before
+grep -q "takes its other WireGuard key" "$d/said"; grep -qx "PrivateKey = old0000" "$dest"; [[ $(cat "$d/restarts") == vpn-restart ]]
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "stays with that" "$d/said"; [[ ! -e $trial && $(cat "$d/keys/back-vpn-client") == "$new" ]]
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest && ! -e $d/keys/back-vpn-client ]]     # the next apply tries it again
+echo "$priv" > "$d/known"; date -d "+2 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "answers with the new WireGuard key" "$d/said"; [[ ! -e $trial ]]
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new works" ]]
+# a trial cut off while it was written down (no dest): there is none, and the next one starts anew
+rm "$dest"; conf "" old0000 p0 > "$dest"; mkdir -p "$trial"; echo x > "$trial/one"; "$KS_WG_SCRIPT" watch; ks_wg_put kn-vpn-client/wg0.conf 0600
+grep -qx "PrivateKey = old0000" "$trial/one"
+# the switch to the standby wrote another address into the config meanwhile: the other key goes there too
+sed -i "s/192.0.2.1:/192.0.2.9:/" "$dest"; echo old0000 > "$d/known"; "$KS_WG_SCRIPT" watch; sleep 2.1; "$KS_WG_SCRIPT" watch >/dev/null
+grep -qx "PrivateKey = old0000" "$dest"; grep -qx "Endpoint = 192.0.2.9:51820" "$dest"
+# keys no config names any more go; the ones of a trial, of a config and the ones given stay
+"$KS_WG_SCRIPT" tidy "$pub"; [[ $(ls "$d/keys"/*.key | wc -l) == 2 ]]
+"$KS_WG_SCRIPT" watch >/dev/null; "$KS_WG_SCRIPT" tidy; [[ -z $(ls "$d/keys"/*.key 2>/dev/null) ]]
+# neither key was made here (another server, a new peer): no trial
+conf "" aaaa p0 > "$dest"; conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $trial ]]
+KS_FILES[stack/kn-vpn-client/wg0.conf]=$(conf "$pub" "" p1 | base64 -w0)       # (embedded in a role script; its key went above)
+if ( ks_wg_preflight ) 2>/dev/null; then echo "an embedded config: a key that is not here must stop it too"; exit 1; fi
+unset "KS_FILES[stack/kn-vpn-client/wg0.conf]"
+# a key made elsewhere (installed anew) that the config names: tried like one of its own, on a machine that has no script yet
+rm "$KS_WG_SCRIPT"; ks_wg_install() { ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"; }; rm -f "$d/enabled"
+conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $KS_WG_SCRIPT && ! -e $d/enabled ]]
+conf "$pub" cccc p2 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+[[ -x $KS_WG_SCRIPT && $(cat "$d/enabled") == "--now kiwi-wg-key.timer" ]]
+grep -qx "PrivateKey = bbbb" "$trial/one"; grep -qx "PrivateKey = cccc" "$dest"
 '
 # no VPN client any more (the machine's own WireGuard): a route of the mesh into a stack network goes, another stays
 KS_TMP=$tmp bash -c '
@@ -2515,4 +2593,40 @@ install -d -m 0755 -o core -g core stack/new
 chown -h core:core stack/plain"
 [[ ${out//"$D/"/} == "$want" ]] || { echo "folders:"; diff <(echo "$want") <(echo "${out//"$D/"/}") || true; exit 1; }
 rm -rf "$D"
+# router advertisements: not set, a machine takes them as any machine does and nothing is loaded (a table from before
+# goes); "none": it takes none; a router the network names, by its MAC address; a list without any MAC address: nothing
+bash -c '
+set -euo pipefail
+. ./lib.sh
+R=$(mktemp -d); KS_RA_FILE=$R/ra.nft KS_SYSTEMD_DIR=$R; : > "$R/log"
+nft() { echo "nft $*" >> "$R/log"; [[ $1 != -s ]] || cat "$R/ra.nft"; }
+ks_say() { echo "say: $*" >> "$R/log"; }; ks_warn() { :; }; ks_unit() { cat > "$R/$1"; }; ks_enable() { :; }; ks_disable() { :; }; ks_replace() { mv "$1" "$2"; }
+ks_firewall_ra; KS_STACK_RA=(); ks_firewall_ra; KS_STACK_RA=(02:00:00:00:00:a nonsense); ks_firewall_ra
+[[ ! -s $R/log && ! -e $R/ra.nft ]]                                # not set, empty, nothing that is a MAC address: nothing
+KS_STACK_RA=(none); ks_firewall_ra
+grep -q "^nft -f $R/ra.nft$" "$R/log" && grep -q "none taken on this machine" "$R/log" && [[ -e $R/kiwi-ra.service ]]
+: > "$R/log"; ks_firewall_ra; ! grep -q "^nft -f\|^say" "$R/log"      # the same again: left alone
+unset KS_STACK_RA; ks_firewall_ra
+grep -q "^nft delete table inet kiwi_ra$" "$R/log" && [[ ! -e $R/ra.nft && ! -e $R/kiwi-ra.service ]]   # not set any more: gone
+rm -rf "$R"
+KS_STACK_RA=(none)
+out=$(ks_ra_nft)
+[[ $(grep -c "nd-router-advert" <<<"$out") == 1 ]] && grep -q "^    icmpv6 type nd-router-advert drop$" <<<"$out"
+KS_STACK_RA=(02:00:00:00:00:AA bad 02:00:00:00:00:bb)
+out=$(ks_ra_nft 2>/dev/null)
+grep -q "^    icmpv6 type nd-router-advert ether saddr { 02:00:00:00:00:aa,02:00:00:00:00:bb } accept$" <<<"$out"
+[[ $(tail -n 3 <<<"$out" | head -n 1) == "    icmpv6 type nd-router-advert drop" ]]
+if grep -q "bad" <<<"$out"; then exit 1; fi
+grep -q "ks_firewall_lan ks_firewall_ra ks_vlans" lib.sh
+'
+# the same rule on this kernel, with a router beside the machine that advertises itself (tests/ra-netns.sh),
+# wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/ra-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/ra-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/ra-netns.sh
+    else echo "left out: tests/ra-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/ra-netns.sh (no nft, ip or nsenter here)"
+fi
 echo "kiwi-stack checks: ok"
