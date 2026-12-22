@@ -21,16 +21,25 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    the running databases know the old passwords. The one exception is a
    bundle that names the running seed as the one it replaced. kiwi-server
    makes such bundles when it replaces a fleet's seed.
-4. **The files.** When the container runtime or the stack's directory
+4. **A backup before a new version.** When the bundle brings another image
+   for an app whose data the backup app keeps, that app is backed up first. A
+   new version may change the data at its first start, and an older version
+   cannot open it afterwards. If the backup fails, the app waits, as the
+   section [An app that waits for its backup](#an-app-that-waits-for-its-backup)
+   describes. A machine without the backup app, or whose first backup has not
+   worked yet, goes on without one. Containers that keep no data (label
+   `kiwi.update.go-back`) do not count. Neither does another name for the
+   image a container runs already.
+5. **The files.** When the container runtime or the stack's directory
    changed, it stops the old stack first. Then it copies the bundle into the
    stack's directory. Data directories belong to the service user, rendered
    files to root, and files with secrets get the mode `0600`. It installs the
    host units and the unit files of the containers, and removes units that an
    earlier apply installed and this bundle no longer has.
-5. **Itself.** It installs the `kiwi-stack` command and its library, and
+6. **Itself.** It installs the `kiwi-stack` command and its library, and
    writes `/etc/kiwi-server/stack.env`, which the command reads later.
-6. **The firewall.** It opens the stack's ports in firewalld or ufw.
-7. **The start.** It fetches every image, with retries. An image that an
+7. **The firewall.** It opens the stack's ports in firewalld or ufw.
+8. **The start.** It fetches every image, with retries. An image that an
    update [went back](usage.md#when-a-new-image-does-not-work) from is not
    taken: the image name points at the old image again. On a first apply it
    starts the whole stack. On a machine whose stack already runs under podman,
@@ -38,7 +47,7 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    With docker it stops and starts the whole stack. Then it starts the host
    units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
-8. **The check.** It runs `kiwi-stack verify`. Every container must be
+9. **The check.** It runs `kiwi-stack verify`. Every container must be
    running, and the containers this apply made, started or restarted must be
    healthy where they have a health check of their own. verify waits for
    containers whose check has not passed yet, as
@@ -46,7 +55,7 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    apply did not touch, or that was not well already when the apply began, is
    named, and the apply goes on. If the check fails, the apply still runs the
    steps after it and fails at its end, naming the containers.
-9. **The old images.** When the check passed, it removes the images of the
+10. **The old images.** When the check passed, it removes the images of the
    stack's own repositories that nothing needs any more, as
    [Using kiwi-stack](usage.md#old-images) describes.
 
@@ -75,6 +84,27 @@ the machine wait with them. `kiwi-stack held` restarts them later. kiwi-server u
 change that reached the machine as an effect of something elsewhere: its agent runs
 `kiwi-stack held` in the machine's update window. A first apply, and an apply without the
 variable, restart at once as before.
+
+## An app that waits for its backup
+
+When the backup before a new version of an app fails, the app stays on the version it runs, with
+its containers, files, host units and lines in the backup script as they are on the machine. The
+rest of the bundle is applied. At its end the apply names the app and the reason, and returns the
+exit code 76. A failed backup never counts as a backup, however recent the last good one is.
+`/etc/kiwi-server/backup-waits` lists the apps that wait, and `kiwi-stack status` shows them. The
+next apply tries the backup again.
+
+`KIWI_NO_BACKUP_FOR=APP` in the environment of an apply gives that app its new version without a
+backup, this once. Several names are separated by spaces. `KIWI_UPDATE_NO_BACKUP=1` leaves the
+backup out for every app. `kiwi-stack held` makes a new backup right before it restarts such an
+app, and takes both variables too.
+
+An app cannot stay as it is when the container runtime, the stack's directory or its network
+changes in the same apply. On docker the same holds when an earlier apply broke off and left files
+that name the new image. Then the apply stops before it changes the stack.
+
+With `auto_update` off, an apply also fetches newer images under the same names. It asks for those
+of the apps with a backup first, so a newer one counts as a new version here.
 
 ## New certificates
 
