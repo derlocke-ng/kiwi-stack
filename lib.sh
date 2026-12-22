@@ -3422,7 +3422,7 @@ ks_stack_apply() {
 
 # docker, a stack that runs: `compose up` makes the containers anew whose settings or image changed, with those that live in
 # their network, and leaves the rest as they run. It does not look into a file a container mounts: those restart after it,
-# and what lives in the network of one that restarts comes after that one (it has no network otherwise). Until 0.9.86 every
+# and what lives in the network of one that restarts comes after that one (it has no network otherwise). Until 0.9.87 every
 # apply on docker took the whole stack down and up again.
 ks_docker_look() { # SERVICE: "ID NETWORK RUNNING"
     docker inspect -f '{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}}' "$1" 2>/dev/null || echo "- - false"
