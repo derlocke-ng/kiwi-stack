@@ -48,10 +48,11 @@ export KS_WENT_BACK=$work/went-back KS_IMAGES_STATE=$work/stack-images
 eval "$(sed -n "/^ctr() {/p; /^image_id() {/p; /^WENT_BACK=/p; /^KEEP_TAG=/p; /^# Old images\./,/^# (the end of the old images)/p" "$here/kiwi-stack")"
 STACK_RUNTIME=podman STACK_SERVICES="kn-control kn-web kn-db" STACK_READY=''
 STACK_IMAGES="$C docker.io/library/nginx:1-alpine registry.example/db:16"
-declare -A WAS_IMAGE=()
+declare -A WAS_IMAGE=() JUDGED=()
 podman() { P "$@"; }
-WELL=0 USE=40
+WELL=0 USE=40 SICK=''
 verify() { STILL_STARTING=0; return "$WELL"; }
+look() { if [[ $1 == "$SICK" ]]; then echo "running|unhealthy|"; else echo "running|healthy|"; fi; }
 df() { if [[ "$*" == *pcent* ]]; then printf 'Use%%\n %s%%\n' "$USE"; else command df "$@"; fi; }
 logger() { :; }
 echo "ran kn-control ${ID[c4]} ${ID[c3]}" > "$KS_IMAGES_STATE"
@@ -82,7 +83,10 @@ echo "   stay: c3 (the control service ran it before), b1 (a note names it), u1 
 echo "   o0 o1 (another repository), m1 (it had a name of somebody's own), z1 (never named)"
 echo "3. podman refuses one a container was made from, by its ID too:"
 if P rmi "${ID[u1]}" > "$work/said" 2>&1; then echo "   WRONG: it removed it"; rc=1; else echo "   $(head -c 150 "$work/said" | head -n 1)"; fi
-echo "4. the disk 89 % full, all well: the image the control service ran before stays (c3); at 90 % it goes too"
+echo "4. a pull finds no room while the control service is not well: the image it ran before stays (c3)"
+WELL=1 SICK=kn-control; old_images room | sed 's/^/   /'; WELL=0 SICK=''
+is room "b1 c3 c4 d1 m1 n1 o0 o1 u1 z1"
+echo "5. the disk 89 % full, all well: the image the control service ran before stays (c3); at 90 % it goes too"
 USE=89; old_images quiet | sed 's/^/   /'
 is before "b1 c3 c4 d1 m1 n1 o0 o1 u1 z1"
 USE=90; old_images quiet | sed 's/^/   /'
