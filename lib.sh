@@ -2075,6 +2075,8 @@ ks_stack_backup_first() { # [RUNTIME DIR]: what the stack moves away from (nothi
                    "The stack was not touched: every service runs as before. Repair the backup and apply again, or without one, this once: KIWI_NO_BACKUP_FOR=$app"
         fi
         KS_WAITS+=("$app|${why:-it gave no reason}")
+        # (its restart is due since an earlier apply: `kiwi-stack held` still makes a backup before it)
+        for svc in ${of[$app]}; do if [[ " ${KS_KEPT_DUE[*]} " == *" $svc "* ]]; then echo "$app ${of[$app]}" >> "$note"; break; fi; done
         ks_warn "$app stays on the version it runs: the backup before its new one failed. The rest goes on"
     done
     rm -rf "$KS_KEEP_TMP"
