@@ -2457,6 +2457,10 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
             ks_warn "the disk is ${use}% full, and the registry does not answer for $want: $name keeps the image it has"
             continue
         fi
+        # first what no container runs: the stack's old images, and the earlier ones kept for a go-back by hand
+        /usr/local/bin/kiwi-stack old-images room </dev/null || true
+        free=$(df --output=avail -B1 "$root" 2>/dev/null | tail -1 | tr -dc 0-9 || true)
+        if [[ -n $size ]] && (( ${free:-0} > size * 3 / 2 + 200000000 )); then continue; fi
         old=$(podman image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$id" 2>/dev/null || true)
         if [[ -z $old ]]; then      # (an image made here: no registry could give it back)
             ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
@@ -2564,7 +2568,7 @@ ks_stack_pull() {
     # (the weekly timer, kiwi-stack update, kiwi-server apply --update), so an apply that changes
     # a setting does not wait for every registry (the owner, 18 Nov 2026: 31 images on papaya at
     # every apply). With auto_update off the apply is how images change: then every one is asked.
-    local img n ok want=()
+    local img n ok said made=0 want=()
     KS_PULL_MISSING=()
     [[ ${#KS_STACK_IMAGES[@]} -gt 0 ]] || return 0
     for img in "${KS_STACK_IMAGES[@]}"; do
@@ -2586,10 +2590,13 @@ ks_stack_pull() {
     for img in "${want[@]}"; do
         ok=0
         for n in 1 2 3; do
-            if [[ $KS_STACK_RUNTIME == podman ]]; then
-                podman pull -q "$img" >/dev/null && ok=1 && break
-            else
-                docker pull -q "$img" >/dev/null && ok=1 && break
+            said=$("$KS_STACK_RUNTIME" pull -q "$img" 2>&1 >/dev/null) && ok=1 && break
+            printf '%s\n' "$said" >&2
+            # no room: the images the containers ran before go, however full the disk is, and at once again when some went
+            if (( ! made )) && grep -qiE 'no space left on device|disk quota exceeded' <<<"$said"; then
+                made=1; said=$(/usr/local/bin/kiwi-stack old-images room 2>&1 </dev/null) || true
+                [[ -z $said ]] || printf '%s\n' "$said"
+                if [[ $said == *"old image(s) removed"* ]]; then "$KS_STACK_RUNTIME" pull -q "$img" >/dev/null && ok=1 && break; fi
             fi
             ks_warn "pull of $img failed (try $n of 3)"; sleep $((n * 10))
         done

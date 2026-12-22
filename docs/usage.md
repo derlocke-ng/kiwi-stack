@@ -228,8 +228,8 @@ Images are only removed while every container of the stack is running and
 healthy. Otherwise kiwi-stack says `old images stay for now` and looks again
 the next time.
 
-When the disk under the images is nearly full, kiwi-stack removes more, and
-says so:
+When the disk under the images is nearly full, or a new image does not fit on
+it, kiwi-stack removes more, and says so:
 
 - From 75 % full on, the old images go also while a container is not running or
   not healthy.
@@ -238,6 +238,9 @@ says so:
   too. The output and the machine's log then name the containers. The image that
   `kiwi-stack update --go-back` uses always stays: a note of the update names
   it.
+- When the pull of a new image fails because the disk has no room, the images
+  that the containers ran before go at any level, if every container is well.
+  Then the pull is tried once more.
 
 kiwi-stack removes an image name by name, one without a name by its ID, and
 never by force, so podman or docker refuses an image that something uses after

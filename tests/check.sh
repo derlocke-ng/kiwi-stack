@@ -381,14 +381,21 @@ rm -f "$c" "$POSTPONED"
 flaky() { echo x >> "$c"; (( $(wc -l < "$c") > 1 )) && return 0; echo "dial tcp: connection refused"; return 125; }
 tries flaky >/dev/null && [[ $(wc -l < "$c") == 2 && ! -f $POSTPONED ]] || { echo "a registry back at the second try"; exit 1; }
 broken() { echo "Error: no space left on device"; return 125; }
+old_images() { echo "$*" >> "$c.room"; OLD_GONE=${gives:-0}; }
 if tries broken >/dev/null; then echo "a full disk must still fail"; exit 1; fi
+rm -f "$c"; full() { echo x >> "$c"; (( $(wc -l < "$c") > 1 )) && return 0; echo "Error: write /var/tmp/x: no space left on device"; return 125; }
+if tries full >/dev/null || [[ $(wc -l < "$c") != 1 ]]; then echo "nothing to remove: no second pull"; exit 1; fi
+rm -f "$c"; gives=2; tries full >/dev/null && [[ $(wc -l < "$c") == 2 ]] || { echo "no room: earlier images go, and once more"; exit 1; }
+always() { echo x >> "$c"; echo "no space left on device"; return 125; }
+rm -f "$c"; if tries always >/dev/null || [[ $(wc -l < "$c") != 2 ]]; then echo "once more, and not again"; exit 1; fi
+[[ $(sort -u "$c.room") == room ]]
 '
 # a full disk, one image at a time: one whose pull fails is named and marked, and tried again in a few hours
 KS_WENT_BACK=$tmp/went-back-none KS_POSTPONED=$tmp/postponed-none bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
-eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=podman STACK_SERVICES="kn-tor kn-dns kn-ok"
 NOT_UPDATED='"$tmp"'/not-updated; again='"$tmp"'/again2; looked='"$tmp"'/looked
 systemd-run() { echo "$*" >> "$again"; }
@@ -405,6 +412,12 @@ out=$(update_one_by_one)
 [[ $(cat "$NOT_UPDATED") == "docker.io/dockurr/tor" && $out == *"dockurr/tor not updated: its pull failed"* ]] || { echo "one by one: $out"; exit 1; }
 [[ -s $again ]] || { echo "one by one: no retry"; exit 1; }
 [[ $(tr "\n" " " < "$looked") == "quiet quiet " ]] || { echo "one by one: the old images are looked at after each image"; exit 1; }
+# its pull finds no room: the earlier images go at any level, and it is pulled once more
+old_images() { echo "$*" >> "$looked"; OLD_GONE=1; }; rm -f "$looked"
+podman() { case "$1 ${2:-}" in "auto-update --dry-run") printf "kn-dns.service docker.io/pihole/pihole pending\n" ;;
+    "pull -q") [[ -e $looked ]] || { echo "Error: writing blob: no space left on device" >&2; return 125; } ;; *) return 0 ;; esac; }
+out=$(update_one_by_one 2>&1)
+[[ $(head -n 1 "$looked") == room && ! -e $NOT_UPDATED && $out != *"not updated"* ]] || { echo "one by one, no room: $out"; exit 1; }
 podman() { case "$1 ${2:-}" in "auto-update --dry-run") printf "kn-dns.service docker.io/pihole/pihole pending\n" ;; *) return 0 ;; esac; }
 update_one_by_one >/dev/null
 [[ ! -e $NOT_UPDATED ]] || { echo "the mark stays after all came"; exit 1; }
@@ -518,6 +531,11 @@ grep -q "systemctl stop km-nginx.service" "$log"
 grep -q "podman rmi 333333333333" "$log"
 grep -q "podman pull -q docker.io/library/nginx:1-alpine" "$log"
 if grep -q "pihole\|other\|podman tag" "$log"; then exit 1; fi    # on an image the stack names, or not the stack'"'"'s: stays
+/usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; [[ $2 != room ]] || avail=900000000; }
+room                                         # the earlier images give room enough: nothing stops
+[[ $(cat "$log") == "ask docker.io/library/nginx:1-alpine
+kiwi-stack old-images room" ]] || { cat "$log" >&2; exit 1; }
+/usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; }; avail=55000000
 registry=0; room                             # the registry is away: it runs on, and says why
 if grep -q "systemctl\|rmi\|podman rm" "$log"; then echo "stopped with the registry away" >&2; exit 1; fi
 grep -q "km-nginx keeps the image it has" "$log.said"
@@ -536,6 +554,18 @@ tag=0
 df() { printf "Use%%\n 50%%\n"; }; pulls=1
 room
 [[ ! -s $log ]]                              # room enough: nothing stops
+# a pull of an apply that finds no room: once more after the earlier images went, at any level, and only when some did
+: > "$log"; gone="2 old image(s) removed: 1.4 GB more room for images"
+/usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; echo "$gone"; }
+sleep() { echo "sleep" >> "$log"; }; ks_stack_make_room() { :; }; ks_went_back_stays() { :; }
+was=$(declare -f podman)
+podman() { case "$1 $2" in "pull -q") echo pull >> "$log"; [[ $(grep -c pull "$log") -gt 1 ]] || { echo "Error: no space left on device" >&2; return 125; } ;; *) return 1 ;; esac; }
+( KS_STACK_IMAGES=(registry.example/app:2); ks_stack_pull > "$log.said" 2>&1; echo "missing: ${KS_PULL_MISSING[*]:-none}" >> "$log" )
+[[ $(paste -sd" " "$log") == "pull kiwi-stack old-images room pull missing: none" ]] || { cat "$log" "$log.said" >&2; exit 1; }
+: > "$log"; gone=""
+( KS_STACK_IMAGES=(registry.example/app:2); ks_stack_pull > "$log.said" 2>&1 )
+[[ $(paste -sd" " "$log") == "pull kiwi-stack old-images room sleep pull" ]] || { cat "$log" "$log.said" >&2; exit 1; }
+unset -f sleep; eval "$was"
 # an image that cannot be pulled and is not here: its container goes on with the one it has, if that is the same software
 tag=1; : > "$log"
 ks_earlier_image docker.io/library/nginx:1-alpine > "$log.said" 2>&1
@@ -2179,7 +2209,7 @@ F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets
 eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
-eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
@@ -2471,7 +2501,7 @@ set -euo pipefail
 F=$1; rm -rf "$F"; mkdir -p "$F"
 export KS_WENT_BACK=$F/went-back KS_IMAGES_STATE=$F/stack-images
 eval "$(sed -n "/^ctr() {/p; /^image_id() {/p; /^WENT_BACK=/p; /^KEEP_TAG=/p; /^# Old images\./,/^# (the end of the old images)/p" kiwi-stack)"
-STACK_RUNTIME=${2:-podman} STACK_SERVICES="kn-control kn-web kn-db" STACK_READY="kn-spare"; declare -A WAS_IMAGE=()
+STACK_RUNTIME=${2:-podman} STACK_SERVICES="kn-control kn-web kn-db" STACK_READY="kn-spare"; declare -A WAS_IMAGE=() JUDGED=()
 STACK_IMAGES="registry.example/app/control:2.4.0 docker.io/library/nginx:1-alpine registry.example/db:16 registry.example/spare:1 docker.io/restic/restic:0.17"
 # (docker lists an image of docker.io without that, and without library/)
 as_listed() { if [[ $STACK_RUNTIME == docker ]]; then local n=${1#docker.io/}; echo "${n#library/}"; else echo "$1"; fi; }
@@ -2679,6 +2709,10 @@ image c8 500000000 registry.example/app/control:2.0.0; echo 78 > "$F/use"; tidy 
 echo "-- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays"
 image n2 50000000 docker.io/library/nginx:1.27; sed -i 's/^kn-web n1/kn-web n2/' "$F/containers"; STACK_IMAGES=${STACK_IMAGES/nginx:1-alpine/nginx:1.27}
 printf '%s\n' "ran kn-control c4 c3" "ran kn-web n2 n1" > "$KS_IMAGES_STATE"
+cp -r "$F" "$F.was"; cp "$KS_IMAGES_STATE" "$F.state"; echo 76 > "$F/use"; echo "76 %, and a pull found no room:"
+WELL=1; tidy room; WELL=0; echo "left: $(left)"
+WAS_IMAGE[kn-web]=n1 WAS_IMAGE[kn-control]=c3 JUDGED[kn-control]=1; cp -r "$F" "$F.one"; echo "this update has not looked at kn-web yet:"; tidy room; echo "left: $(left)"
+WAS_IMAGE=() JUDGED=(); rm -rf "$F"; mv "$F.one" "$F"; cp "$F.state" "$KS_IMAGES_STATE"; tidy room; echo "left: $(left)"; rm -rf "$F"; mv "$F.was" "$F"; cp "$F.state" "$KS_IMAGES_STATE"
 for u in 74 75 89 90; do echo "$u" > "$F/use"; echo "$u %:"; tidy quiet; echo "left: $(left)"; done; grep '^ran' "$KS_IMAGES_STATE"
 echo "-- nearly full, and a container is not well: the old images go all the same, the ones they ran before stay"
 image c9 100000000 registry.example/app/control:2; sed -i 's/^kn-control c4/kn-control c9/; s/^c4 \([0-9]*\) .*/c4 \1 /' "$F/containers" "$F/images"
@@ -2715,6 +2749,22 @@ old images removed: registry.example/app/control 2.0.0
 (journal) 1 old image(s) removed: 500 MB more room for images
 left: b1 c3 c4 d1 n1 o1 u1 z1
 -- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays
+76 %, and a pull found no room:
+left: b1 c3 c4 d1 n1 n2 o1 u1 z1
+this update has not looked at kn-web yet:
+a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
+(journal) a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
+old images without a name removed: registry.example/app/control c3
+1 old image(s) removed: 100 MB more room for images
+(journal) 1 old image(s) removed: 100 MB more room for images
+left: b1 c4 d1 n1 n2 o1 u1 z1
+a new image has no room on the disk: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
+(journal) a new image has no room on the disk: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
+old images removed: nginx 1-alpine
+old images without a name removed: registry.example/app/control c3
+2 old image(s) removed: 150 MB more room for images
+(journal) 2 old image(s) removed: 150 MB more room for images
+left: b1 c4 d1 n2 o1 u1 z1
 74 %:
 left: b1 c3 c4 d1 n1 n2 o1 u1 z1
 75 %:
