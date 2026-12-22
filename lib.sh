@@ -1239,6 +1239,11 @@ ks_quadlet_path() { # NAME: where the stack's quadlet list entry lies (its targe
 }
 ks_names_of() { sed -n 's/^AddHost=\(.*\):[^:]*$/\1/p' -- "$1" | tr '\n' ' '; }
 
+ks_compose_networks() { # docker: the networks the compose file on this machine makes
+    [[ ${KS_STACK_RUNTIME:-} == docker && -f $KS_STACK_DIR/docker-compose.yml ]] || return 0
+    awk '/^[^ #]/ {on = /^networks:/} on' "$KS_STACK_DIR/docker-compose.yml"
+}
+
 ks_stack_remember() {   # the files and quadlets as they are before the apply writes them
     local entry rel q
     KS_BEFORE=()
@@ -1249,6 +1254,7 @@ ks_stack_remember() {   # the files and quadlets as they are before the apply wr
     for q in "${KS_STACK_UNITS[@]}"; do      # the stack's own units (a part's script that runs on the machine)
         [[ -f ${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q ]] && KS_BEFORE[${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q]=$(sha256sum < "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q")
     done
+    KS_BEFORE_NETWORKS=$(ks_compose_networks)
     KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=(); KS_BEFORE_IMAGELESS=()
     local p
     for q in "${KS_STACK_QUADLETS[@]}"; do
@@ -1471,6 +1477,7 @@ KS_PENDING=${KS_PENDING:-/etc/kiwi-server/restart-pending}
 ks_pending_names() { echo "${KS_PENDING_NAMES:-${KS_PENDING%/*}/names-pending}"; }
 ks_pending_units() { echo "${KS_PENDING_UNITS:-${KS_PENDING%/*}/units-pending}"; }
 ks_pending_reloads() { echo "${KS_PENDING_RELOADS:-${KS_PENDING%/*}/reload-pending}"; }
+ks_pending_whole() { echo "${KS_PENDING_WHOLE:-${KS_PENDING%/*}/whole-pending}"; }
 ks_pending_images() { echo "${KS_PENDING_IMAGES:-${KS_PENDING%/*}/images-pending}"; }
 ks_stack_note_pending() {
     local svc q all=()
@@ -1503,6 +1510,9 @@ ks_stack_note_pending() {
     if [[ -n $(ks_host_changes) ]]; then
         install -d -m 0755 "$(dirname "$(ks_pending_units)")"; : > "$(ks_pending_units)"
     fi
+    # docker: `compose up` leaves a network that is there as it is, whatever its subnet is in the file now. A changed one is
+    # made anew by a start of the whole stack, at this apply or, when it ends before, at the next
+    if [[ -n ${KS_BEFORE_NETWORKS:-} && $KS_BEFORE_NETWORKS != "$(ks_compose_networks)" ]]; then : > "$(ks_pending_whole)"; fi
     mapfile -t all < <(ks_stack_restart_due)
     if (( ${#all[@]} )); then
         printf '%s\n' "${all[@]}" > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
@@ -1544,7 +1554,24 @@ ks_stack_restart_due() {        # what changed now, and what an earlier run did 
     return 0
 }
 
+ks_docker_changed_services() {  # docker: the containers that mount a file that changed, by what they were made with
+    # (another setting, image, port or environment file is compose's: it makes that container anew)
+    local svc src p hit
+    for svc in "${KS_STACK_SERVICES[@]}"; do
+        hit=0
+        while IFS= read -r src; do
+            [[ $src == /* ]] || continue
+            for p in "${KS_CHANGED[@]}" "${KS_TLS_CHANGED[@]}"; do
+                [[ $p == "$src" || $p == "$src"/* ]] && { hit=1; break 2; }
+            done
+        done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$svc" 2>/dev/null || true)
+        (( ! hit )) || echo "$svc"
+    done
+    return 0
+}
+
 ks_stack_changed_services() {   # the containers whose quadlet, or a file they mount or read, changed
+    if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then ks_docker_changed_services; return 0; fi
     local svc q line src p hit files
     for svc in "${KS_STACK_SERVICES[@]}"; do
         q=$KS_QUADLET_DIR/$svc.container
@@ -3086,10 +3113,12 @@ ks_stack_apply() {
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
         ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
         (( failed )) || rm -f "$KS_PENDING"
+    elif ks_docker_runs && ks_docker_up; then
+        touched=("${KS_TOUCHED[@]}")
     else
         # the first apply, a stopped stack or a recreated network: everything from the start
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_pending_whole)"
         restarted=1
     fi
     ks_took "up, and the restarts of what changed"
@@ -3112,6 +3141,68 @@ ks_stack_apply() {
     ks_stack_old_images; ks_took ks_stack_old_images
     ks_say "stack is up in $KS_STACK_DIR — manage it with: sudo kiwi-stack start|stop|update|status|verify|logs"
     for url in "${KS_STACK_URLS[@]}"; do ks_say "  $url"; done
+}
+
+# docker, a stack that runs: `compose up` makes the containers anew whose settings or image changed, with those that live in
+# their network, and leaves the rest as they run. It does not look into a file a container mounts: those restart after it,
+# and what lives in the network of one that restarts comes after that one (it has no network otherwise). Until 0.9.86 every
+# apply on docker took the whole stack down and up again.
+ks_docker_look() { # SERVICE: "ID NETWORK RUNNING"
+    docker inspect -f '{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}}' "$1" 2>/dev/null || echo "- - false"
+}
+ks_docker_made_anew() { # SERVICE: will `compose up` make this container anew? (one in another's network: ask for that one)
+    local has want
+    has=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}} {{.Image}} {{.Config.Image}}' "$1" 2>/dev/null) || return 1
+    want=$(docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile kiwi-leased config --hash "$1" 2>/dev/null | awk '{print $2}') || true
+    [[ -z $want || $want == "${has%% *}" ]] || return 0
+    read -r _ has want <<<"$has"
+    want=$(docker image inspect -f '{{.Id}}' "$want" 2>/dev/null) || return 1
+    [[ $want != "$has" ]]
+}
+ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack has to start
+    local s id net run due=() first=() then=() gone=" " failed=0 left=''
+    declare -A was=()
+    KS_TOUCHED=()
+    mapfile -t due < <(ks_stack_restart_due)
+    for s in "${KS_STACK_SERVICES[@]}"; do read -r id net run < <(ks_docker_look "$s"); was[$s]=$id; done
+    # a master's names lead to the other one before its VPN server or its DNS goes
+    for s in "$KS_STACK_PREFIX-vpn-server" "$KS_STACK_PREFIX-pihole"; do
+        [[ -n ${was[$s]:-} && ${was[$s]} != - ]] || continue
+        if [[ " ${due[*]} " == *" $s "* ]] || { [[ $(ks_docker_look "$s") != *" container:"* ]] && ks_docker_made_anew "$s"; }; then
+            ks_stack_leave "$s"; left=1; break
+        fi
+    done
+    ks_say "the stack is running: making anew what has other settings or another image, restarting what reads a changed file (${due[*]:-nothing}), starting what is new"
+    if ! KS_LEFT=$left /usr/local/bin/kiwi-stack up; then
+        if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then ks_or_missing "not all of the stack started"
+        else ks_warn "docker compose up did not end well: the whole stack stops and starts"; return 1; fi
+    fi
+    for s in "${KS_STACK_SERVICES[@]}"; do
+        read -r id net run < <(ks_docker_look "$s")
+        if [[ $id != "${was[$s]}" ]]; then KS_TOUCHED+=("$s")
+        elif [[ $run == true && " ${due[*]} " == *" $s "* ]]; then
+            if [[ $net == container:* ]]; then then+=("$s"); else first+=("$s"); gone+="$id "; fi
+        fi
+    done
+    for s in "${KS_STACK_SERVICES[@]}"; do
+        read -r id net run < <(ks_docker_look "$s")
+        [[ $run == true && $net == container:* && $gone == *" ${net#container:} "* && " ${then[*]} " != *" $s "* ]] && then+=("$s")
+    done
+    for s in "${first[@]}" "${then[@]}"; do
+        docker restart "$s" >/dev/null || { ks_warn "$s did not restart — kiwi-stack logs $s"; failed=1; }
+        [[ " ${KS_TOUCHED[*]} " == *" $s "* ]] || KS_TOUCHED+=("$s")
+    done
+    # a part that runs by its permission is in a profile no `up` starts: named here, made anew by ks_stack_leased
+    for s in "${KS_STACK_LEASED[@]}"; do
+        [[ " ${KS_TOUCHED[*]} " != *" $s "* ]] && ks_docker_made_anew "$s" && KS_TOUCHED+=("$s")
+    done
+    (( ! ${#KS_TOUCHED[@]} )) || ks_say "made anew, started or restarted: ${KS_TOUCHED[*]}"
+    (( failed )) || rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
+    return 0
+}
+ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a start of the whole?
+    [[ $KS_STACK_RUNTIME == docker && ! -e $(ks_pending_whole) ]] && (( ! ${KS_STACK_FROM_THE_START:-0} )) \
+        && systemctl -q is-active kiwi-stack.service
 }
 
 # Only the stack changed (kiwi-server compared the rest of the role script with the one the last
@@ -3145,9 +3236,11 @@ ks_stack_parts() {
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
         ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
         (( failed )) || rm -f "$KS_PENDING"
+    elif ks_docker_runs && ks_docker_up; then
+        touched=("${KS_TOUCHED[@]}")
     else
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_pending_whole)"
         restarted=1
     fi
     ks_say "checking that every container is running, and healthy where it has a check"

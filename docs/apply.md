@@ -35,7 +35,10 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    taken: the image name points at the old image again. On a first apply it
    starts the whole stack. On a machine whose stack already runs under podman,
    it starts what is new and restarts only the containers whose files changed.
-   With docker it stops and starts the whole stack. Then it starts the host
+   With docker it does the same: `docker compose up` replaces the containers
+   whose settings or image changed, and a container that mounts a changed file
+   restarts. The whole stack stops and starts when one of its networks changed,
+   and when `docker compose up` fails. Then it starts the host
    units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
 8. **The check.** It runs `kiwi-stack verify`. Every container must be
