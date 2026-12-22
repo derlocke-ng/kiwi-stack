@@ -18,8 +18,12 @@
 #     5. the weekly update turned off by an apply and on again by the next, for yesterday's weekday (the stamp of its last
 #        run is still on the disk): its next run is the next such day
 #     6. its timer does not run when the apply comes with that day: the same
-# Ends with 1 when 1 or 3 did not start anything (nothing proven) or one of the others did. Not part of tests/check.sh: it needs
-# podman and a minute or two. Touches no machine.
+#     7. a part's own daily timer (KS_STACK_UNITS), set to a minute that began: written and read alone, it starts
+#     8. the same as an apply writes the parts' units (the lines of ks_stack_unpack): it does not
+#     9. such a timer whose time passes while the stack is stopped: started again, it starts what it is for
+#    10. the same with kiwi-stack's timers_from_now before, as `kiwi-stack start` does: it does not
+# Ends with 1 when 1, 3, 7 or 9 did not start anything (nothing proven) or one of the others did. Not part of tests/check.sh: it needs
+# podman and about ten minutes. Touches no machine.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 image=${1:-ghcr.io/derlocke-ng/kiwi-server-control:2}
@@ -127,6 +131,43 @@ echo "6. the weekly update's timer is stopped, then an apply with '$yesterday'"
 systemctl stop kiwi-stack-update.timer
 KS_ROLE_WEEKLY_UPDATE=$yesterday KS_ROLE_DAILY_VPN_RESTART=$far ks_stack_units
 later
+
+part=$(sed -n '/^ks_stack_unpack() {/,/^}/p' /src/lib.sh | sed -n '/^    for unit in "${KS_STACK_UNITS\[@\]}"; do$/,/^    done$/p')
+[[ $part == *ks_timer* ]] || { echo "the parts' units are not written as this drill expects"; exit 2; }
+eval "$(sed -n '/^timers_from_now() {/,/^}/p; /^host_units() {/p' /src/kiwi-stack)"
+KS_SYSTEMD_DIR=/etc/systemd/system KS_STACK_UNITS=(kn-part.service kn-part.timer) STACK_UNITS=kn-part.timer
+printf '[Unit]\nDescription=x\n[Service]\nType=oneshot\nExecStart=/usr/local/bin/kiwi-stack part\n' > /tmp/part.service
+part_at() { printf '[Unit]\nDescription=x\n[Timer]\nOnCalendar=*-*-* %s:00\nAccuracySec=1s\n[Install]\nWantedBy=timers.target\n' "$1"; }
+part_fresh() {      # its timer as an apply left it, at the time $1
+    systemctl disable -q --now kn-part.timer 2>/dev/null; rm -f /ran /etc/systemd/system/kn-part.*; systemctl daemon-reload
+    cp /tmp/part.service /etc/systemd/system/kn-part.service; part_at "$1" > /etc/systemd/system/kn-part.timer
+    systemctl daemon-reload; systemctl enable -q --now kn-part.timer
+}
+part_fresh "$far"; at=$(minute)
+echo "7. a part's daily timer set to $at, a minute that began since it started, only written and read (now: $(date +%T))"
+part_at "$at" > /etc/systemd/system/kn-part.timer; systemctl daemon-reload; systemctl restart kn-part.timer
+if ran; then echo "   it STARTED ITS SERVICE AT ONCE ($(cat /ran)): the fault"; else echo "   it did not start: nothing proven"; rc=1; fi
+
+part_fresh "$far"; at=$(minute)
+echo "8. the same as an apply writes the parts' units ($at)"
+KS_FILES[unit/kn-part.service]=$(base64 -w0 < /tmp/part.service); KS_FILES[unit/kn-part.timer]=$(part_at "$at" | base64 -w0)
+units() { local unit; eval "$part"; }; units; ks_reload; systemctl restart kn-part.timer
+if ran; then echo "   it STARTED ITS SERVICE AT ONCE ($(cat /ran))"; rc=1; else echo "   it did not start; its next run: $(next kn-part.timer)"; fi
+
+stopped() {         # started, stopped before its time, and that time passes
+    minute >/dev/null; part_fresh "$(date -d '1 minute' +%H:%M)"; systemctl stop kn-part.timer; minute >/dev/null
+}
+stopped
+echo "9. its time passed while the stack was stopped; started again (now: $(date +%T))"
+host_units restart
+if ran; then echo "   it STARTED ITS SERVICE AT ONCE ($(cat /ran)): the fault"; else echo "   it did not start: nothing proven"; rc=1; fi
+
+stopped
+echo "10. the same as kiwi-stack start does it (now: $(date +%T))"
+timers_from_now; host_units restart
+if ran; then echo "   it STARTED ITS SERVICE AT ONCE ($(cat /ran))"; rc=1
+elif [[ "$(systemctl is-enabled kn-part.timer) $(systemctl is-active kn-part.timer)" != "enabled active" ]]; then echo "   it is not on any more"; rc=1
+else echo "   it did not start; its next run: $(next kn-part.timer)"; fi
 exit $rc
 IN
 rc=$?
