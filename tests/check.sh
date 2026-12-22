@@ -193,6 +193,21 @@ ks_stack_drop_files "$d"
 [[ ! -e $d/kiwi/backup.sh && ! -e $d/kn-vault/config.hcl ]]
 [[ -f $d/kiwi/gw.sh && -f $d/kn-vault/data.db ]]
 '
+# a unit whose module left is stopped while its script is still there: what the script does at the stop (the rules of a gateway,
+# of apps through the VPN) was left undone, the unit failed with "No such file" (a lab VM, 22 Dec 2026)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { :; }; ks_reload() { :; }
+d=$KS_TMP/leaves; mkdir -p "$d/stack/kiwi" "$d/units"
+touch "$d/stack/kiwi/gw.sh" "$d/units/kn-gateway.service"
+KS_STACK_ENV=$d/stack.env KS_SYSTEMD_DIR=$d/units KS_STACK_FILES=() KS_STACK_UNITS=()
+printf "STACK_DIR=%s\nSTACK_FILES=\"kiwi/gw.sh\"\nSTACK_UNITS=\"kn-gateway.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+systemctl() { [[ -f $d/stack/kiwi/gw.sh ]] && echo "$*" >> "$d/said"; }
+ks_stack_drop_old "$d/stack"
+[[ $(cat "$d/said") == "disable --now kn-gateway.service" ]]
+[[ ! -e $d/stack/kiwi/gw.sh && ! -e $d/units/kn-gateway.service ]]
+'
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '
 set -euo pipefail

@@ -1040,6 +1040,11 @@ ks_stack_drop_files() { # DIR
     done
 }
 
+ks_stack_drop_old() { # DIR: what the last apply brought and this one does not. The units first: one may run a script at its stop
+    ks_stack_drop_units
+    ks_stack_drop_files "$1"
+}
+
 # KS_TIMES=1 (kiwi-server apply with KIWI_APPLY_TIMES=1): after each step of the role, how long it
 # took, for steps of half a second and more. A step's name only, never a value: this is how to see
 # where an apply's time goes, since a trace is not allowed here.
@@ -1661,8 +1666,7 @@ ks_stack_unpack() {
         rel=${entry%:*}; mode=${entry##*:}
         ks_file "stack/$rel" "$dd/$rel" "$mode" root:root
     done
-    ks_stack_drop_files "$dd"
-    ks_stack_drop_units
+    ks_stack_drop_old "$dd"
     for unit in "${KS_STACK_UNITS[@]}"; do
         ks_file "unit/$unit" "$KS_SYSTEMD_DIR/$unit" 0644
     done
