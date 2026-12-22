@@ -937,6 +937,7 @@ ks_stack_images_now; echo "on, newer under the same name: ${KS_IMAGES_MOVED[*]:-
 KS_STACK_AUTO_UPDATE=off
 ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING")"
 rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
+KS_KEPT=(kn-new); ks_stack_images_now; echo "off, its app waits for its backup: ${KS_IMAGES_MOVED[*]:-none}"; KS_KEPT=()
 name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
 # docker: nothing to judge (every apply starts its stack from nothing there)
 KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
@@ -954,6 +955,7 @@ on, newer under the same name: none
 say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-new
 off, newer under the same name: kn-new; to restart: kn-new 
 off, due already: none
+off, its app waits for its backup: none
 off, no image under its name here (the pull failed): none
 docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)

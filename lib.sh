@@ -1448,28 +1448,20 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
-    # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too)
+    # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too,
+    # but not one of an app that waits for its backup)
     [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
         [[ " ${noted[*]} ${KS_KEPT[*]} $* " != *" $svc "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
-        if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then KS_IMAGES_MOVED+=("$svc"); fi
+        if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then newer+=("$svc"); fi
     done
+    (( ! ${#newer[@]} )) || ks_say "a newer image under the name they had (auto_update is off, so this apply brings it): ${newer[*]}"
+    KS_IMAGES_MOVED+=("${newer[@]}")
     for svc in "${noted[@]}"; do
         [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* ${KS_KEPT[*]} " != *" $svc "* ]] || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
         if ks_stack_runs_image "$svc" "$img"; then quiet+=("$svc"); else KS_IMAGES_MOVED+=("$svc"); fi
     done
-    if [[ $KS_STACK_RUNTIME == podman && ${KS_STACK_AUTO_UPDATE:-registry} != registry ]]; then
-        for svc in "${KS_STACK_SERVICES[@]}"; do
-            [[ " $* ${noted[*]} " != *" $svc "* ]] || continue
-            systemctl is-active -q "$svc.service" 2>/dev/null || continue       # (its next start takes the newer one)
-            img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
-            if [[ -z $img ]] || ! ks_image_here "$img" || ks_stack_runs_image "$svc" "$img"; then continue; fi
-            newer+=("$svc")
-        done
-        (( ! ${#newer[@]} )) || ks_say "a newer image under the name they had (auto_update is off, so this apply brings it): ${newer[*]}"
-        KS_IMAGES_MOVED+=("${newer[@]}")
-    fi
     # (kept until they have restarted, with the others that are due)
     if (( ${#KS_IMAGES_MOVED[@]} )); then
         { cat -- "$KS_PENDING" 2>/dev/null || true; printf '%s\n' "${KS_IMAGES_MOVED[@]}"; } | sort -u > "$KS_PENDING.tmp" \
