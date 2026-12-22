@@ -1501,8 +1501,7 @@ ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked;
     return 1
 }
 # ---- the machine's own WireGuard keys (kiwi-server rotate NETWORK machine-key) -------------------------
-# A script of its own on the machine, beside this library: a control node that went back to an older release brings an
-# older library, which knows nothing of these keys, and the script's timer puts the key back into the config then.
+# A script of its own on the machine: the timer runs it every minute, without this library.
 KS_WG_SCRIPT=${KS_WG_SCRIPT:-/usr/local/lib/kiwi-stack/wg-key.sh}
 ks_wg_script() {
     cat <<'KIWI_WG_KEY'
@@ -1648,14 +1647,9 @@ swap() {        # TRIAL: the other config in the place of the one that is there
     place "$tmp" "$dest"
 }
 watch() {
-    local c n t dest now silent wait
+    local n t dest now silent wait
     # (never in the middle of an apply: it writes these very files. The next minute looks again)
     exec 8>"${KS_APPLY_LOCK:-/run/kiwi-apply.lock}" && flock -n 8 || return 0
-    # an older kiwi-stack put the config here as it came (a control node that went back to its release before): filled in
-    while read -r c; do
-        [ -n "$(named_in "$c")" ] && [ -z "$(private_in "$c")" ] || continue
-        fill "$c" 2>/dev/null && say "$(name_of "$c"): its own WireGuard key is in its config again" && restart "$c"
-    done < <(tunnels)
     for n in vpn-client mesh-a mesh-b; do
         t=$W/trial/$n; [ -s "$t/dest" ] || continue
         dest=$(cat "$t/dest"); [ -f "$dest" ] || { end_trial "$n"; continue; }

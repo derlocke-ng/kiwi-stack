@@ -1042,9 +1042,6 @@ ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest && ! -e $d/keys/back-vp
 echo "$priv" > "$d/known"; date -d "+2 min" "+%F %T.1 %z CET" > "$d/started"
 "$KS_WG_SCRIPT" watch > "$d/said"; grep -q "answers with the new WireGuard key" "$d/said"; [[ ! -e $trial ]]
 [[ $("$KS_WG_SCRIPT" state) == "vpn-client $new works" ]]
-# an older kiwi-stack wrote the config as it came, without the private half: it is filled in, and the tunnel started again
-: > "$d/restarts"; cp "$d/bundle/kn-vpn-client/wg0.conf" "$dest"; "$KS_WG_SCRIPT" watch >/dev/null
-grep -qx "PrivateKey = $priv" "$dest"; [[ $(cat "$d/restarts") == vpn-restart ]]
 # a trial cut off while it was written down (no dest): there is none, and the next one starts anew
 rm "$dest"; conf "" old0000 p0 > "$dest"; mkdir -p "$trial"; echo x > "$trial/one"; "$KS_WG_SCRIPT" watch; ks_wg_put kn-vpn-client/wg0.conf 0600
 grep -qx "PrivateKey = old0000" "$trial/one"
