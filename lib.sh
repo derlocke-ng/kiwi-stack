@@ -499,28 +499,48 @@ ks_fw_trust_mesh_source() {
 # machine. KS_STACK_LAN_RULES: "SUBNET all|none|tcp:443,udp:51820,…" per group. Only what is
 # addressed to this machine is looked at (published container ports too: before their DNAT);
 # DNS, DHCP and ping stay open to everyone, and answers to what this machine started come back.
+# A group is an IPv4 range, and a device has IPv6 addresses beside it that name no group (its
+# link-local one, one the site's router gave it). So over IPv6 nobody's group is known, and only
+# what every group may open is open there: a group gets nothing over IPv6 that its rule refuses.
+# What the machine sends to itself is no group's, at whatever address.
 ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in one transaction
-    local r net ports p
+    local r net ports p mine six='' kept limited=0
     printf '%s\n' 'table inet kiwi_lan' 'delete table inet kiwi_lan' 'table inet kiwi_lan {' '  chain pre {' \
         '    type filter hook prerouting priority -160; policy accept;' \
         '    fib daddr type != local accept' \
+        '    iifname "lo" accept' \
         '    ct state established,related accept' \
         '    meta l4proto { icmp, ipv6-icmp } accept' \
         '    udp dport { 53, 67, 68, 123 } accept' \
-        '    tcp dport 53 accept'
+        '    tcp dport 53 accept' \
+        '    meta nfproto ipv6 udp dport { 546, 547 } accept'
     for r in "${KS_STACK_LAN_RULES[@]}"; do
         net=${r%% *}; ports=${r#* }
         [[ $net =~ ^[0-9.]+/[0-9]+$ ]] || { ks_warn "lan rule $r: not a subnet, left out"; continue; }
+        mine=' '
         case $ports in
-            all) printf '    ip saddr %s accept\n' "$net" ;;
+            all) printf '    ip saddr %s accept\n' "$net"; continue ;;
             none) printf '    ip saddr %s drop\n' "$net" ;;
             *)  for p in ${ports//,/ }; do
                     [[ $p =~ ^(tcp|udp):[0-9]+(-[0-9]+)?$ ]] || { ks_warn "lan rule $r: $p left out"; continue; }
                     printf '    ip saddr %s %s dport %s accept\n' "$net" "${p%%:*}" "${p#*:}"
+                    mine+="$p "
                 done
                 printf '    ip saddr %s drop\n' "$net" ;;
         esac
+        # over IPv6: what this group and every one before it may open
+        if (( limited )); then
+            kept=' '
+            for p in $six; do if [[ $mine == *" $p "* ]]; then kept+="$p "; fi; done
+            six=$kept
+        else
+            six=$mine; limited=1
+        fi
     done
+    if (( limited )); then
+        for p in $six; do printf '    meta nfproto ipv6 %s dport %s accept\n' "${p%%:*}" "${p#*:}"; done
+        printf '    meta nfproto ipv6 drop\n'
+    fi
     printf '%s\n' '  }' '}'
 }
 

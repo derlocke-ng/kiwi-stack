@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 
@@ -416,7 +416,30 @@ grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.40.0/24 accept" <<<"$out"
 if grep -q "bad" <<<"$out"; then exit 1; fi
+# over IPv6 no group is known: only what every group may open. Here one group may open nothing
+grep -q "^    iifname \"lo\" accept$" <<<"$out"
+grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 3 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
+out=$(ks_lan_nft)
+[[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
+    meta nfproto ipv6 udp dport 5000-5010 accept
+    meta nfproto ipv6 drop" ]]
+if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
+# every group may open everything: nothing to keep from IPv6
+KS_STACK_LAN_RULES=("192.168.40.0/24 all")
+if ks_lan_nft | grep -q "nfproto ipv6 drop"; then exit 1; fi
 '
+# the same table on this kernel, with a device beside it that tries the ports over both families
+# (tests/lan-netns.sh), wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/lan-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/lan-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/lan-netns.sh
+    else echo "left out: tests/lan-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/lan-netns.sh (no nft, ip or nsenter here)"
+fi
 # tagged interfaces: names that fit, a bad entry left out, the card of the default route when none is named
 bash -c '
 set -euo pipefail
