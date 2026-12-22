@@ -7,6 +7,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+        run: sudo apt-get update -q && sudo apt-get install -y -q shellcheck nftables
       - name: shellcheck, parse, CLI and library checks
         run: bash tests/check.sh
