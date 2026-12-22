@@ -67,5 +67,58 @@ rules "192.168.20.0/24 tcp:443" "192.168.30.0/24 none"
 check "one group may open nothing: nothing opens over IPv6" no device fd00:20::1 443
 rules "192.168.20.0/24 all"
 check "every group may open everything: IPv6 is not looked at" device fd00:20::1 22
+
+# What is sent to everybody on the LAN (a broadcast address, a multicast group) is addressed to the machine too, and
+# is looked at like what is sent to its own address. What the network itself needs comes through for every device:
+# neighbour discovery, DHCP, and the pair's VRRP.
+udp='import socket, sys
+# serve PORT: answers every datagram to its sender | ask HOST PORT FROM: one datagram, then a second to whoever answered
+if sys.argv[1] == "serve":
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0); s.bind(("::", int(sys.argv[2])))
+    while True:
+        d, a = s.recvfrom(100); s.sendto(b"re:" + d, a)
+host, port, frm = sys.argv[2], int(sys.argv[3]), sys.argv[4]
+fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(1.5)
+if fam == socket.AF_INET:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.bind((frm, 0)); to = (host, port)
+else:
+    idx = socket.if_nametoindex("eth0"); s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, idx); s.bind((frm, 0, 0, idx)); to = (host, port, 0, idx)
+try:
+    s.sendto(b"one", to); d, a = s.recvfrom(100)
+    s.sendto(b"two", a); d, _ = s.recvfrom(100)
+except OSError:
+    sys.exit(1)
+sys.exit(0 if d == b"re:two" else 1)'
+vrrp='import socket, sys
+# hear: a datagram of protocol 112 to 224.0.0.18 arrives within 3 s | say FROM: sends one
+if sys.argv[1] == "hear":
+    s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 112); s.settimeout(3)
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton("224.0.0.18") + socket.inet_aton(sys.argv[2]))
+    try: s.recvfrom(100)
+    except OSError: sys.exit(1)
+    sys.exit(0)
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 112); s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(sys.argv[2]))
+s.bind((sys.argv[2], 0)); s.sendto(b"advert", ("224.0.0.18", 0))'
+python3 -c "$udp" serve 5000 &
+sleep 0.4
+dll=$("${D[@]}" ip -6 -o addr show dev eth0 scope link | awk '{sub(/\/.*/, "", $4); print $4; exit}')
+talks() { "${D[@]}" python3 -c "$udp" ask "$@"; }       # HOST PORT FROM: the device gets an answer, and a second one directly
+rules "192.168.20.0/24 all"
+check "without a limit the device is answered at the group's broadcast address and at all nodes" eval 'talks 192.168.20.255 5000 192.168.20.5 && talks ff02::1 5000 "$dll"'
+rules "192.168.20.0/24 none"
+check "a group that may open nothing is not answered at its broadcast address" no talks 192.168.20.255 5000 192.168.20.5
+check "nor at the address of every network (255.255.255.255)" no talks 255.255.255.255 5000 192.168.20.5
+check "nor at all nodes over IPv6 (ff02::1)" no talks ff02::1 5000 "$dll"
+check "nor at the machine's own addresses" eval '! talks 192.168.20.1 5000 192.168.20.5 && ! talks fd00:20::1 5000 fd00:20::5'
+check "a device in no group is answered at its broadcast address, as before" talks 192.168.2.255 5000 192.168.2.50
+check "neighbour discovery: the device finds the machine anew over IPv6" eval '"${D[@]}" ip -6 neigh flush dev eth0; "${D[@]}" ping -6 -q -c 1 -W 2 fd00:20::1 >/dev/null'
+check "and the machine finds the device" eval 'ip -6 neigh flush dev lan; ping -6 -q -c 1 -W 2 fd00:20::5 >/dev/null'
+python3 -c "$vrrp" hear 192.168.20.1 & hear=$!
+sleep 0.4; "${D[@]}" python3 -c "$vrrp" say 192.168.20.5
+check "the pair's VRRP from an address inside the group arrives" wait "$hear"
+rules "192.168.20.0/24 udp:5000"
+check "a group that may open the port is answered at its broadcast address" talks 192.168.20.255 5000 192.168.20.5
+check "and over IPv6 at all nodes, as every group may open it" talks ff02::1 5000 "$dll"
 echo "$fails wrong"
 [[ $fails == 0 ]]

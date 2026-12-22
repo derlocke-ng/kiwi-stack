@@ -410,7 +410,7 @@ set -euo pipefail
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80" "192.168.30.0/24 none" "192.168.40.0/24 all" "bad x")
 out=$(ks_lan_nft 2>/dev/null)
 grep -q "^delete table inet kiwi_lan$" <<<"$out"
-grep -q "fib daddr type != local accept" <<<"$out"
+grep -q "fib daddr type != { local, broadcast, multicast } accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 tcp dport 443 accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"

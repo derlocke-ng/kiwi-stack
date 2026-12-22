@@ -503,14 +503,20 @@ ks_fw_trust_mesh_source() {
 # link-local one, one the site's router gave it). So over IPv6 nobody's group is known, and only
 # what every group may open is open there: a group gets nothing over IPv6 that its rule refuses.
 # What the machine sends to itself is no group's, at whatever address.
+# What is sent to everybody on the LAN (a broadcast address, a multicast group) is addressed to this machine too, and is
+# looked at like what is sent to its own address: a group's rule holds for it. What the network itself needs comes
+# through for every device, before the groups: neighbour discovery and router messages (ICMPv6), DHCP and DHCPv6, IGMP,
+# and the VRRP of a pair of gateways (protocols 2 and 112), whose other machine may have an address inside a group's
+# range. mDNS and the like (UDP 5353) reach the machine from a group that may open that port, and over IPv6 when every
+# group may.
 ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in one transaction
     local r net ports p mine six='' kept limited=0
     printf '%s\n' 'table inet kiwi_lan' 'delete table inet kiwi_lan' 'table inet kiwi_lan {' '  chain pre {' \
         '    type filter hook prerouting priority -160; policy accept;' \
-        '    fib daddr type != local accept' \
+        '    fib daddr type != { local, broadcast, multicast } accept' \
         '    iifname "lo" accept' \
         '    ct state established,related accept' \
-        '    meta l4proto { icmp, ipv6-icmp } accept' \
+        '    meta l4proto { icmp, ipv6-icmp, 2, 112 } accept' \
         '    udp dport { 53, 67, 68, 123 } accept' \
         '    tcp dport 53 accept' \
         '    meta nfproto ipv6 udp dport { 546, 547 } accept'
