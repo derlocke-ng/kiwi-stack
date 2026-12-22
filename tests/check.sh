@@ -541,7 +541,7 @@ if out=$(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-acme.timer kn-backup.timer" bash -c 
 uv=$(sed -n '/^update_verb() {/,/^}/p' kiwi-stack)
 for when in none apply; do
     out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e" "$e.mark"; KS_STACK_ENV=$e KS_APPLIED=$e.mark STACK_RUNTIME=podman
-backup_first() { echo backup; }; update_podman() { echo update; }
+backup_first() { echo backup; }; update_podman() { echo update; }; old_images() { :; }
 apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e.mark"; echo lock; }
 '"$uv"$'\nupdate_verb')
     case $when in none) [[ $out == $'backup\nlock\nupdate' ]] ;; apply) [[ $out == $'backup\nlock\nan apply ran during the backup\nbackup\nupdate' ]] ;; esac
@@ -2005,7 +2005,12 @@ sleep() { echo "$1" >> "$F/slept"; }
 slept() { if [[ -e $F/slept ]]; then awk '{s += $1} END {print s}' "$F/slept"; rm -f "$F/slept"; else echo 0; fi; }
 logger() { :; }; misrouted() { :; }; tight() { return 1; }; again_later() { echo "(tried again later)"; }
 backup_first() { :; }; mesh_route() { :; }
-update() { UPDATE_RC=0; update_verb "$@"; exec 8>&-; }      # (the lock goes with each run, as with each process)
+# (the old images have a test of their own: here, that an update looks at them when it ended well, and only then)
+old_images() { TIDIED=1; }
+update() {
+    UPDATE_RC=0 TIDIED=0; update_verb "$@"; exec 8>&-      # (the lock goes with each run, as with each process)
+    (( $# )) || [[ $TIDIED == $(( UPDATE_RC == 0 )) ]] || echo "the old images: looked at ($TIDIED) after an update that ended with $UPDATE_RC"
+}
 notes() { if [[ -s $KS_WENT_BACK ]]; then cut -d' ' -f1-4,6- "$KS_WENT_BACK"; else echo "(no notes)"; fi; }
 image w1 starting starting healthy; image w2 starting unhealthy; image w3 starting; image w4 starting healthy
 image d1 -; image d2 - again -; image d3 -
@@ -2150,6 +2155,174 @@ for rt in podman docker; do
     want=$("expect_$rt")
     [[ $out == "$want" ]] || { echo "health ($rt):"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 done
+# Old images (kiwi-server's backlog 270: a control node held 80 images of its control service, 6.5 of 7.0 GB unused). After an
+# update or an apply that ended well, the images of the stack's own repositories go, unless a container uses one, an image
+# name of the stack points at it, a container of the stack ran it before the image it runs now, or a note of an update
+# names it. Never one with a name of another repository, never one without a name, never by force. A stand-in for podman
+# and docker keeps the images ("ID SIZE NAME...") and the containers ("NAME IMAGE") in files.
+cat > "$tmp/old.sh" <<'EOF'
+set -euo pipefail
+F=$1; rm -rf "$F"; mkdir -p "$F"
+export KS_WENT_BACK=$F/went-back KS_IMAGES_STATE=$F/stack-images
+eval "$(sed -n "/^ctr() {/p; /^image_id() {/p; /^WENT_BACK=/p; /^# Old images\./,/^# (the end of the old images)/p" kiwi-stack)"
+STACK_RUNTIME=${2:-podman} STACK_SERVICES="kn-control kn-web kn-db" STACK_READY="kn-spare"; declare -A WAS_IMAGE=()
+STACK_IMAGES="registry.example/app/control:2.4.0 docker.io/library/nginx:1-alpine registry.example/db:16 registry.example/spare:1 docker.io/restic/restic:0.17"
+# (docker lists an image of docker.io without that, and without library/)
+as_listed() { if [[ $STACK_RUNTIME == docker ]]; then local n=${1#docker.io/}; echo "${n#library/}"; else echo "$1"; fi; }
+image() { local id=$1 size=$2 n names=(); shift 2; for n in "$@"; do names+=("$(as_listed "$n")"); done; echo "$id $size ${names[*]}" >> "$F/images"; }
+id_of() { awk -v n="$(as_listed "$1")" '{for (i = 3; i <= NF; i++) if ($i == n) {print $1; exit}}' "$F/images"; }
+fake() {
+    local tool=$1 sha='' slash='' id size names n c img left; shift
+    if [[ $tool == docker ]]; then sha=sha256: slash=/; fi
+    [[ ! -e $F/away ]] || return 125
+    case "$1 ${2:-}" in
+        "ps -aq") awk '{print "c-" $1}' "$F/containers" ;;
+        "container inspect") for c in "${@:5}"; do awk -v c="${c#c-}" -v p="$slash" -v s="$sha" '$1 == c {print p $1 " " s $2}' "$F/containers"; done ;;
+        "images --no-trunc")
+            while read -r id size names; do
+                [[ -n $names ]] || { echo "sha256:$id <none> <none>"; continue; }
+                for n in $names; do if [[ $n == *@* ]]; then echo "sha256:$id ${n%%@*} <none>"; else echo "sha256:$id ${n%:*} ${n##*:}"; fi; done
+            done < "$F/images" ;;
+        "image inspect") id=$(id_of "$5"); [[ -n $id ]] && echo "$sha$id" ;;
+        "rmi "*)
+            echo "rmi $2" >> "$F/log"; id=$(id_of "$2"); [[ -n $id && $2 != *:refused ]] || return 1
+            read -r _ size names < <(awk -v i="$id" '$1 == i' "$F/images")
+            left=$(tr ' ' '\n' <<<"$names" | grep -vxF -- "$(as_listed "$2")" | tr '\n' ' ' || true); left=${left% }
+            if [[ -z $left ]]; then      # its last name: the image goes, unless a container uses it
+                ! awk -v i="$id" '$2 == i {f = 1} END {exit !f}' "$F/containers" || return 2
+                sed -i "/^$id /d" "$F/images"; echo $(( $(cat "$F/free") + size )) > "$F/free"
+            else sed -i "s|^$id .*|$id $size $left|" "$F/images"; fi ;;
+        "info --format") echo /var/lib/images ;;
+        *) echo "the stand-in does not know: $tool $*" >&2; return 99 ;;
+    esac
+}
+podman() { fake podman "$@"; }; docker() { fake docker "$@"; }
+df() { printf 'Avail\n%s\n' "$(cat "$F/free")"; }
+logger() { echo "(journal) ${*:3}"; }
+WELL=0 STARTING=0; verify() { STILL_STARTING=$STARTING; return "$WELL"; }
+here() { awk '{$2 = ""; print}' "$F/images" | tr -s ' ' | sed 's/ $//' | LC_ALL=C sort | tr '\n' ';'; }
+tidy() { : > "$F/log"; old_images "$@" 2>&1 | sed 's|docker.io/library/||; s|docker.io/||'; }
+echo 5000000000 > "$F/free"
+image c1 1200000000 registry.example/app/control:2.1.0;  image c2 100000000 registry.example/app/control:2.2.0
+image c3 100000000 registry.example/app/control:2.3.0;   image c4 100000000 registry.example/app/control:2.4.0 registry.example/app/control:2
+image n0 50000000 docker.io/library/nginx:1.26;          image n1 50000000 docker.io/library/nginx:1-alpine
+image d0 80000000 registry.example/db:15 localhost/mine:keep;   image d1 80000000 registry.example/db:16;   image k1 80000000 registry.example/db:14
+image s1 10000000 registry.example/spare:1;              image r0 30000000 docker.io/restic/restic:0.16;   image r1 30000000 docker.io/restic/restic:0.17
+image x1 10000000 quay.io/other/tool:1;                  image u1 10000000 registry.example/app/control:1.9
+image g1 20000000 registry.example/gone:3;               image z1 10000000;   image p1 10000000 registry.example/app/control@sha256:abc
+printf '%s\n' "kn-control c4" "kn-web n1" "kn-db d1" "theirs u1" > "$F/containers"
+printf '%s\n' "repository registry.example/gone" "ran kn-control c3 c2" "ran kn-web n1" > "$KS_IMAGES_STATE"
+echo "kn-db registry.example/db:16 d1 k1 2026-12-01T00:00:00Z kept unhealthy" > "$KS_WENT_BACK"
+before=$(here)
+echo "-- not every container is running and healthy: nothing goes"
+WELL=1; tidy; WELL=0 STARTING=1; tidy; STARTING=0; [[ $(here) == "$before" && ! -s $F/log ]] && echo "all still here"
+echo "-- the runtime does not answer, or the stack's image names are not known: nothing is judged"
+touch "$F/away"; tidy || echo "exit $?"; rm "$F/away"; ( STACK_IMAGES=''; tidy ); [[ $(here) == "$before" ]] && echo "all still here"
+echo "-- all well: the old images of the stack's own repositories go"
+tidy quiet; here | tr ';' '\n'; cat "$KS_IMAGES_STATE"
+echo "-- again: nothing to do, nothing asked of the containers, the state file as it was"
+verify() { touch "$F/asked"; }; was=$(stat -c %i "$KS_IMAGES_STATE"); tidy quiet; tidy
+[[ $(stat -c %i "$KS_IMAGES_STATE") == "$was" && ! -s $F/log && ! -e $F/asked ]] && echo "untouched"
+verify() { STILL_STARTING=$STARTING; return "$WELL"; }
+echo "-- a newer image for the control service: the one it ran until now stays, the one before that goes"
+image c5 100000000 registry.example/app/control:2.5.0; sed -i 's/^kn-control c4/kn-control c5/' "$F/containers"; STACK_IMAGES=${STACK_IMAGES/2.4.0/2.5.0}
+tidy quiet; grep '^ran kn-control' "$KS_IMAGES_STATE"
+echo "-- one the runtime refuses after all (something uses it since): it stays, the others go"
+image c6 100000000 registry.example/app/control:refused; image c7 100000000 registry.example/app/control:2.0.9
+tidy quiet; here | tr ';' '\n' | grep -c 'app/control'
+echo "-- its note gone: the image it kept goes too; a container without one now keeps its line"
+rm -f "$KS_WENT_BACK"; sed -i '/^kn-web /d' "$F/containers"; tidy quiet; grep -c '^ran kn-web n1$' "$KS_IMAGES_STATE"
+echo "-- an update gave one a newer image, and nothing is noted of it yet: the image it ran when the update began stays"
+sed -i '/^ran kn-db /d' "$KS_IMAGES_STATE"; image d2 80000000 registry.example/db:17; sed -i 's/^kn-db d1/kn-db d2/' "$F/containers"
+STACK_IMAGES=${STACK_IMAGES/db:16/db:17}; WAS_IMAGE[kn-db]=d1; tidy quiet; grep '^ran kn-db' "$KS_IMAGES_STATE"; here | tr ';' '\n' | grep -c 'db:16'
+EOF
+expect_old() { cat <<'EOF'
+-- not every container is running and healthy: nothing goes
+old images stay for now: not every container is running and healthy
+old images stay for now: not every container is running and healthy
+all still here
+-- the runtime does not answer, or the stack's image names are not known: nothing is judged
+kiwi-stack: RUNTIME does not answer: no image was looked at
+exit 1
+kiwi-stack: the image names of this stack are not known here: an apply of this machine writes them
+all still here
+-- all well: the old images of the stack's own repositories go
+old images removed: nginx 1.26
+old images removed: registry.example/app/control 2.1.0 2.2.0
+old images removed: registry.example/gone 3
+old images removed: restic/restic 0.16
+5 old image(s) removed: 1.4 GB more room for images
+(journal) 5 old image(s) removed: 1.4 GB more room for images
+c3 registry.example/app/control:2.3.0
+c4 registry.example/app/control:2.4.0 registry.example/app/control:2
+d0 registry.example/db:15 localhost/mine:keep
+d1 registry.example/db:16
+k1 registry.example/db:14
+n1 nginx:1-alpine
+p1 registry.example/app/control@sha256:abc
+r1 restic/restic:0.17
+s1 registry.example/spare:1
+u1 registry.example/app/control:1.9
+x1 quay.io/other/tool:1
+z1
+repository nginx
+repository registry.example/app/control
+repository registry.example/db
+repository registry.example/spare
+repository restic/restic
+ran kn-control c4 c3
+ran kn-web n1
+ran kn-db d1
+-- again: nothing to do, nothing asked of the containers, the state file as it was
+no old images of the stack here
+untouched
+-- a newer image for the control service: the one it ran until now stays, the one before that goes
+old images removed: registry.example/app/control 2.3.0
+1 old image(s) removed: 100 MB more room for images
+(journal) 1 old image(s) removed: 100 MB more room for images
+ran kn-control c5 c4
+-- one the runtime refuses after all (something uses it since): it stays, the others go
+old images removed: registry.example/app/control 2.0.9
+1 old image(s) removed: 100 MB more room for images
+(journal) 1 old image(s) removed: 100 MB more room for images
+5
+-- its note gone: the image it kept goes too; a container without one now keeps its line
+old images removed: registry.example/db 14
+1 old image(s) removed: 80 MB more room for images
+(journal) 1 old image(s) removed: 80 MB more room for images
+1
+-- an update gave one a newer image, and nothing is noted of it yet: the image it ran when the update began stays
+ran kn-db d2 d1
+1
+EOF
+}
+for rt in podman docker; do
+    out=$(bash "$tmp/old.sh" "$tmp/old-$rt" "$rt" 2>&1) || { echo "old images ($rt) ended early:"; echo "$out"; exit 1; }
+    out=$(sed "s|docker.io/library/||; s|docker.io/||; s|^kiwi-stack: $rt does|kiwi-stack: RUNTIME does|" <<<"$out")
+    [[ $out == "$(expect_old)" ]] || { echo "old images ($rt):"; diff <(expect_old) <(echo "$out") || true; exit 1; }
+done
+# an apply looks at them at its end, once its check has passed (both kinds of apply), and never fails for it; and its
+# stack.env says which image names the stack has (the command reads them there), without one bash would read as more
+out=$(bash -c '
+set -euo pipefail
+. ./lib.sh
+/usr/local/bin/kiwi-stack() { echo "kiwi-stack $*"; return "${rc:-0}"; }
+ks_warn() { echo "warning: $*"; }
+ks_stack_old_images; rc=1; ks_stack_old_images; echo "goes on"
+KS_STACK_IMAGES=(registry.example/app/control:2.4.0 "docker.io/library/nginx:1-alpine" "x:\$(reboot)" "a b" registry.example/db@sha256:0a1b)
+ks_stack_image_names 2>&1')
+[[ $out == "kiwi-stack old-images quiet
+kiwi-stack old-images quiet
+warning: the old images of the stack could not be looked at (kiwi-stack old-images)
+goes on
+registry.example/app/control:2.4.0 docker.io/library/nginx:1-alpine registry.example/db@sha256:0a1b" ]] || { echo "old images in an apply:"; echo "$out"; exit 1; }
+grep -qxF '        echo "STACK_IMAGES=\"$(ks_stack_image_names)\""' lib.sh || { echo "stack.env does not say STACK_IMAGES"; exit 1; }
+for f in ks_stack_apply ks_stack_parts; do
+    sed -n "/^$f() {/,/^}/p" lib.sh | grep -A3 -xF '    ks_stack_verified' | grep -qx '    ks_stack_old_images.*' \
+        || { echo "$f must look at the old images once its check has passed"; exit 1; }
+done
+grep -qxF '    (( UPDATE_RC )) || old_images quiet || true' kiwi-stack || { echo "an update that ended well must look at the old images"; exit 1; }
+[[ $(grep -c '^        old-images) old_images "${@:2}" ;;$' kiwi-stack) == 2 ]] || { echo "old-images must be a verb in both runtimes"; exit 1; }
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail

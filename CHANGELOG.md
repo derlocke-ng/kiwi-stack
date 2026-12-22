@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Old images go:** after an update or an apply that ended well, kiwi-stack removes the images of the stack's own repositories that no container uses and no image name of the stack points at. The image each container ran before stays, and what a note of an update keeps. A control node held 80 images of its control service, 6.5 of 7.0 GB unused; a master in RAM keeps them in its memory. It says what went and how much room that gave. `kiwi-stack old-images` does it by hand.
 - **An update that restarts no container restarts nothing else:** `kiwi-stack update` restarted every host unit and every timer of the stack each time, also when no image was newer. On a master that was the blocklist and fail2ban timers and the conntrack and sshd-log services, at every update of an unchanged network. They start again only after an update that restarted a container.
 - **An apply that changes nothing leaves the system alone:** systemd-resolved is restarted only for a setting it has not read (every apply of a machine with a Pi-hole restarted it), the rules for the groups of the home network are loaded only when they differ or are not loaded, and the network's CA goes into the trust store once, not at every apply.
 - **The kernel settings survive a power cut:** the files with the kernel settings and modules were written anew at every apply, into the files themselves. They are written whole, and only when they differ.

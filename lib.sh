@@ -1702,10 +1702,22 @@ ks_stack_unpack() {
         echo "STACK_MODULES=\"${KS_STACK_MODULES[*]}\""
         echo "STACK_SEED_ID=${KS_SEED_ID:-}"
         echo "STACK_AUTO_UPDATE=${KS_STACK_AUTO_UPDATE:-registry}"
+        echo "STACK_IMAGES=\"$(ks_stack_image_names)\""
         echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""
         if [[ -n ${KS_STACK_NAMES_ASK:-} ]]; then echo "STACK_NAMES_ASK=\"$(ks_stack_names_ask)\""; fi
     } | ks_write "$KS_STACK_ENV" 0644
     ks_stack_names after
+}
+
+# Every image name of the stack (its containers', and those its scripts run), for stack.env: kiwi-stack old-images keeps
+# the images they point at, and takes their repositories for the stack's own. One that is no image name is left out:
+# stack.env is read by bash.
+ks_stack_image_names() {
+    local i named=()
+    for i in "${KS_STACK_IMAGES[@]}"; do
+        if [[ $i =~ ^[A-Za-z0-9._/:@-]+$ ]]; then named+=("$i"); fi
+    done
+    printf '%s' "${named[*]}"
 }
 
 # How this machine answers the network's names from its zone (ks_names_write; kiwi-server sets it for a master and a
@@ -2109,6 +2121,13 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
 }
 ks_stack_verified() {
     (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)"
+}
+
+# After an apply that ended well, the images of the stack's own repositories that nothing needs any more go (kiwi-stack
+# old-images has the rules, and says what went and how much room that gave). Never a reason for an apply to fail.
+ks_stack_old_images() {
+    /usr/local/bin/kiwi-stack old-images quiet || ks_warn "the old images of the stack could not be looked at (kiwi-stack old-images)"
+    return 0
 }
 
 ks_or_missing() { # MESSAGE   — a step failed: with an image that could not be pulled that is expected, and the apply
@@ -2651,6 +2670,7 @@ ks_stack_apply() {
         ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?"
     fi
     ks_stack_verified
+    ks_stack_old_images; ks_took ks_stack_old_images
     ks_say "stack is up in $KS_STACK_DIR — manage it with: sudo kiwi-stack start|stop|update|status|verify|logs"
     for url in "${KS_STACK_URLS[@]}"; do ks_say "  $url"; done
 }
@@ -2702,6 +2722,7 @@ ks_stack_parts() {
     (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
     sync -f "$KS_STACK_DIR" 2>/dev/null || sync
     ks_stack_verified
+    ks_stack_old_images
     return 0
 }
 

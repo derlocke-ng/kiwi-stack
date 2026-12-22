@@ -3,6 +3,7 @@
 #   kiwi-stack start|stop|restart|update|status|verify|logs [service]|vpn-restart
 #   kiwi-stack update --go-back NAME | --forget NAME   back to the image an update kept for NAME; or forget its note
 #   kiwi-stack held               restart now what a change left for the update window
+#   kiwi-stack old-images         remove the images of the stack's own repositories that nothing needs any more
 #   kiwi-stack endpoint           a master that is named: where its name points now
 #   kiwi-stack mesh-route         the host's route of the mesh, set again (the unit of the container it goes through runs it)
 #   kiwi-stack names [ZONE]       a master's or a site gateway's view of the network's zone, for its Pi-hole (when its bundle says so)
@@ -818,6 +819,143 @@ forget_note() {   # NAME (kiwi-stack update --forget): the note goes; the next u
     echo "the note for $1 is gone: the next update takes the newest image for it"
 }
 # (the end of the health part)
+# Old images. An image stays on the machine under every name it was pulled by: a control node held 80 images of its control
+# service, one for each release, 6.5 of 7.0 GB unused on an 18 GB disk (22 Dec 2026), and a master in RAM keeps its images
+# in its memory. After an update or an apply that ended well (every container running and healthy), the images of the
+# stack's own repositories go, but not one that
+#   - a container on the machine uses, running or not, the stack's or another,
+#   - an image name of the stack points at now (STACK_IMAGES: its containers' and its scripts'),
+#   - a container of the stack ran before the image it runs now (the one to put back by hand), or
+#   - a note of an update names (the image a container went back to; the one kept for update --go-back).
+# The stack's own repositories: those of the image names it has now, and those it had (IMAGES_STATE keeps one while an
+# image of it is here). An image with a name of another repository, with a name by its digest only, or with no name (the
+# runtime's own prune has those) is never touched. Nothing is removed by force: name by name, and the runtime refuses
+# what something uses after all.
+IMAGES_STATE=${KS_IMAGES_STATE:-/var/lib/kiwi-server/stack-images}     # "repository REPO" and "ran NAME NOW BEFORE" lines
+STILL_STARTING=0      # verify: a container's health check has not said healthy yet
+image_repo() {   # NAME: its repository, the same for both runtimes (docker lists docker.io's without that, and without library/)
+    local r=${1%%@*}
+    [[ ${r##*/} != *:* ]] || r=${r%:*}
+    r=${r#docker.io/}; echo "${r#library/}"
+}
+images_room() {   # the room on the disk under the images, in bytes; nothing when that cannot be told
+    local root
+    if [[ $STACK_RUNTIME == podman ]]; then root=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) || return 0
+    else root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) || return 0; fi
+    [[ -n $root ]] || return 0
+    df --output=avail -B1 "$root" 2>/dev/null | tail -n 1 | tr -dc 0-9 || true
+}
+old_images() {   # [quiet]: nothing said when there is nothing to remove (an apply, an update)
+    local quiet=${1:-} out kind a b c s id repo tag name plain prev now n=0 said
+    local -A repos=() named=() keep=() used=() runs=() ran_now=() ran_before=() names=() byname=() leave=() todo=() tags=() shown=() has=()
+    local ids=() ran=() stale=() pairs=() lines=()
+    if [[ -z ${STACK_IMAGES:-} ]]; then      # (a stack.env no apply of this release wrote: what the stack names is not known)
+        [[ $quiet == quiet ]] || echo "kiwi-stack: the image names of this stack are not known here: an apply of this machine writes them" >&2
+        return 0
+    fi
+    # every container on the machine, and the image it was made from. No answer: nothing is judged
+    if ! out=$(ctr ps -aq 2>/dev/null); then echo "kiwi-stack: $STACK_RUNTIME does not answer: no image was looked at" >&2; return 1; fi
+    mapfile -t ids < <(grep . <<<"$out" || true)
+    if (( ${#ids[@]} )); then
+        while read -r name id; do
+            id=${id#sha256:}; [[ -n $id ]] || continue
+            used[$id]=1 runs[${name#/}]=$id
+        done < <(ctr container inspect -f '{{.Name}} {{.Image}}' "${ids[@]}" 2>/dev/null || true)
+        if (( ! ${#used[@]} )); then echo "kiwi-stack: $STACK_RUNTIME does not answer: no image was looked at" >&2; return 1; fi
+    fi
+    # the images here, each with its names
+    if ! out=$(ctr images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}' 2>/dev/null); then
+        echo "kiwi-stack: $STACK_RUNTIME does not answer: no image was looked at" >&2; return 1
+    fi
+    while read -r id repo tag; do
+        id=${id#sha256:}; [[ -n $id ]] || continue
+        if [[ $repo == "<none>" || $tag == "<none>" ]]; then leave[$id]=1; continue; fi
+        names[$id]+="$repo:$tag "; byname[$repo:$tag]=$id; has[$(image_repo "$repo:$tag")]=1
+    done <<<"$out"
+    while read -r kind a b c; do
+        case $kind in repository) repos[$a]=1 ;; ran) ran_now[$a]=$b ran_before[$a]=${c:-} ;; esac
+    done < <(cat "$IMAGES_STATE" 2>/dev/null || true)
+    # the image names the stack has now: their repositories are its own, and the images they point at stay
+    for name in $STACK_IMAGES; do
+        plain=$(image_repo "$name"); repos[$plain]=1 named[$plain]=1
+        id=${byname[$name]:-}; [[ -n $id ]] || id=$(image_id "$name" || true)
+        [[ -z $id ]] || keep[$id]=1
+    done
+    # each container of the stack: the image it runs, and the one it ran before that one (one without a container now, asleep
+    # or kept ready, keeps what was noted). In an update, the one it ran when the update began (remember_images)
+    for s in $STACK_SERVICES ${STACK_READY:-}; do
+        now=${runs[$s]:-} prev=''
+        if [[ -z $now ]]; then now=${ran_now[$s]:-} prev=${ran_before[$s]:-}
+        elif [[ -n ${WAS_IMAGE[$s]:-} && ${WAS_IMAGE[$s]} != "$now" ]]; then prev=${WAS_IMAGE[$s]}
+        elif [[ $now == "${ran_now[$s]:-}" ]]; then prev=${ran_before[$s]:-}
+        else prev=${ran_now[$s]:-}; fi
+        [[ -n $now ]] || continue
+        ran+=("ran $s $now${prev:+ $prev}"); keep[$now]=1
+        [[ -z $prev ]] || keep[$prev]=1
+    done
+    while read -r _ _ a b _; do
+        [[ -z ${a:-} ]] || keep[$a]=1
+        [[ -z ${b:-} ]] || keep[$b]=1
+    done < <(cat "$WENT_BACK" 2>/dev/null || true)
+    for id in "${!names[@]}"; do
+        [[ -z ${used[$id]:-} && -z ${keep[$id]:-} && -z ${leave[$id]:-} ]] || continue
+        for name in ${names[$id]}; do
+            [[ -n ${repos[$(image_repo "$name")]:-} ]] || continue 2      # a name of another repository: not the stack's to remove
+        done
+        stale+=("$id")
+        for name in ${names[$id]}; do pairs+=("$(image_repo "$name"):${name##*:} $name $id"); todo[$id]=$(( ${todo[$id]:-0} + 1 )); done
+    done
+    if (( ${#stale[@]} )); then
+        STILL_STARTING=0
+        if verify now >/dev/null 2>&1 && (( ! STILL_STARTING )); then
+            prev=$(images_room)
+            mapfile -t lines < <(printf '%s\n' "${pairs[@]}" | LC_ALL=C sort -V)
+            for a in "${lines[@]}"; do
+                read -r _ name id <<<"$a" || continue
+                # (still the name of that image, and nothing uses it since: the runtime's own word)
+                [[ $(image_id "$name" || true) == "$id" ]] && ctr rmi "$name" >/dev/null 2>&1 </dev/null || continue
+                plain=$(image_repo "$name"); tags[$plain]+=" ${name##*:}"; shown[$plain]=${name%:*}
+                todo[$id]=$(( todo[$id] - 1 ))
+                (( todo[$id] )) || n=$(( n + 1 ))
+            done
+            now=$(images_room)
+            while read -r plain; do
+                if [[ -n $plain ]]; then echo "old images removed: ${shown[$plain]}${tags[$plain]}"; fi
+            done < <(printf '%s\n' "${!tags[@]}" | LC_ALL=C sort)
+            if (( n )); then
+                said="$n old image(s) removed"
+                if [[ -n $prev && -n $now ]] && (( now > prev )); then
+                    a=$(( now - prev ))
+                    if (( a >= 1000000000 )); then said+=": $(( a / 1000000000 )).$(( a % 1000000000 / 100000000 )) GB more room for images"
+                    else said+=": $(( a / 1000000 )) MB more room for images"; fi
+                fi
+                echo "$said"
+                logger -t kiwi-stack "$said" 2>/dev/null || true
+            fi
+        else
+            echo "old images stay for now: not every container is running and healthy"
+        fi
+    elif [[ $quiet != quiet ]]; then
+        echo "no old images of the stack here"
+    fi
+    # what is noted: a repository while the stack names it or an image of it is here, and what each container ran
+    if (( n )); then      # (which repositories still have an image)
+        has=()
+        while read -r _ repo tag; do
+            [[ $repo == "<none>" || $tag == "<none>" ]] || has[$(image_repo "$repo:$tag")]=1
+        done < <(ctr images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}' 2>/dev/null || true)
+    fi
+    mkdir -p "${IMAGES_STATE%/*}"
+    {
+        for plain in "${!repos[@]}"; do
+            if [[ -n ${named[$plain]:-} || -n ${has[$plain]:-} ]]; then echo "repository $plain"; fi
+        done | LC_ALL=C sort
+        (( ! ${#ran[@]} )) || printf '%s\n' "${ran[@]}"
+    } > "$IMAGES_STATE.new"
+    if cmp -s "$IMAGES_STATE.new" "$IMAGES_STATE"; then rm -f "$IMAGES_STATE.new"; else mv -f "$IMAGES_STATE.new" "$IMAGES_STATE"; fi
+    return 0
+}
+# (the end of the old images)
 # A machine set up anew fetches its apps from the backup by itself (kn-backup), and that stops them: an apply that looked
 # in that moment failed although all went well (a machine without any of its data, 18 Dec 2026). The backup script writes
 # its PID into RESTORING while it stops and starts apps, and touches RESTORING.ended after it
@@ -903,7 +1041,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
         before=''
         if from_before "$name" "$id"; then before=", from before this apply"; fi
         case $why in
-            starting)  echo "still starting: $name (its health check has not said healthy yet)" >&2; continue ;;
+            starting)  echo "still starting: $name (its health check has not said healthy yet)" >&2; STILL_STARTING=1; continue ;;
             unhealthy) said=$(health_said "$name")
                        echo "unhealthy$before: $name${said:+ (its check: $said)} — kiwi-stack logs $name" >&2 ;;
             slow)      echo "not healthy after ${detail}s$before: $name (its check never said healthy) — kiwi-stack logs $name" >&2 ;;
@@ -1228,6 +1366,8 @@ update_verb() {   # [--go-back NAME | --forget NAME]
     fi
     rm -f "$began"
     if [[ $STACK_RUNTIME == podman ]]; then update_podman; else update_docker; fi
+    # it ended well: the images nothing needs any more go
+    (( UPDATE_RC )) || old_images quiet || true
 }
 if [[ $STACK_RUNTIME == podman ]]; then
     case "${1:-}" in
@@ -1245,7 +1385,8 @@ if [[ $STACK_RUNTIME == podman ]]; then
         endpoint) vpn_endpoint_watch ;;
         mesh-route) mesh_route ;;
         held) held ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        old-images) old_images "${@:2}" ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 else
     case "${1:-}" in
@@ -1261,6 +1402,7 @@ else
         endpoint) vpn_endpoint_watch ;;
         mesh-route) mesh_route ;;
         held) held ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        old-images) old_images "${@:2}" ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
     esac
 fi
