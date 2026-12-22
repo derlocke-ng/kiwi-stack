@@ -16,6 +16,7 @@ Every command runs on the machine, as root.
 | `kiwi-stack update --forget NAME` | Forgets what an update noted for the container `NAME`. The next update takes the newest image for it again. |
 | `kiwi-stack vpn-restart` | Restarts the VPN client and the containers that depend on it. A daily timer runs this when the bundle asks for it. |
 | `kiwi-stack held` | Restarts the services a change left waiting (`/etc/kiwi-server/restart-pending`) and runs the parts' own scripts that waited with them. kiwi-server's agent runs it in the machine's update window, or when a person says so. Says `nothing is held` when nothing waits. |
+| `kiwi-stack old-images` | Removes the images of the stack's own repositories that nothing needs any more, and says what went and how much room that gave. An update and an apply that ended well do this themselves ([Old images](#old-images)). |
 | `kiwi-stack endpoint` | For a master that is named, not numbered: resolves the name in `wg0.conf` and, when the address is another than before, writes `wg0.resolved.conf` anew and restarts the VPN client. `kiwi-stack-endpoint.timer` runs it every minute. Does nothing when the config gives an address. |
 | `kiwi-stack mesh-route` | Sets the machine's route of the mesh again: through the container its stack routes the mesh through (the VPN server on a master, the VPN client on a node). That container's unit runs it after each start, so a restart of it alone, by hand, after a crash or by an update, keeps the machine in the mesh. Does nothing where the stack routes no mesh. |
 | `kiwi-stack names [ZONE]` | Writes how this machine answers the network's names into the folder its Pi-hole reads (`names/zone.hosts`), from the zone kiwi-server's agent keeps (`/var/lib/kiwi-server/engine/names/zone.tsv`, or `ZONE`). Only when the bundle says how it answers (`STACK_NAMES_VIEW`): a master with the addresses in its master's range, a site's gateway with its site's LAN addresses and the range of the first master that answers. Without it, it does nothing; a view it wrote before goes. kiwi-server's agent runs it at every report; an apply writes the view too. |
@@ -75,6 +76,17 @@ The update makes its backup first and then waits for the lock. After 15 minutes
 it gives up, exits with 75 and is tried again six hours later; the update timer
 does not count that as a failure. `--go-back` and `--forget` wait the same way,
 but nothing is tried again for them.
+
+With podman, a running container can carry another image name than its unit
+file. That is so after an apply gave the unit file
+[another name for the same image](apply.md#another-name-for-the-same-image)
+and restarted nothing. `podman auto-update` asks the registry for the name the
+container was made with, so the update does not let it update anything then.
+It only lets podman list the containers (`podman auto-update --dry-run`), asks
+the registry for the name in each unit file itself, and restarts a container
+only when that name has a newer image. When the registry no longer has the
+name a container was made with, podman's list fails for that container alone,
+and the update goes on with the name in its unit file.
 
 ### When a new image does not work
 
@@ -164,6 +176,41 @@ Known gaps:
   `podman auto-update`, because that would bring the image that went back
   again. It pulls each newer image itself, compares it with the one that went
   back, and restarts only the containers that got another one.
+
+## Old images
+
+An image stays on the machine under every name it was pulled by. A container
+whose image is named by its version leaves one image behind with each new
+version. On a master that runs in RAM, the images are kept in memory.
+
+After an update that ended well, and at the end of an apply that ended well,
+kiwi-stack removes the old images of the stack. `kiwi-stack old-images` does
+the same when you run it. An image goes when all of this is true:
+
+- Every name of the image belongs to a repository the stack uses. A
+  *repository* is the image name without its tag, for example
+  `docker.io/library/nginx`. The stack uses the repositories of the image names
+  it has now, for its containers and for the scripts of its modules, and the
+  ones it had before, as long as an image of them is still on the machine.
+- No container on the machine uses the image, whether it runs or not, and
+  whether it belongs to the stack or not.
+- No image name of the stack points at it now.
+- It is not the image that a container of the stack ran before the one it runs
+  now. That image stays on the machine, in case the new one turns out wrong
+  later.
+- No note of an update names it
+  ([When a new image does not work](#when-a-new-image-does-not-work)).
+
+Images are only removed while every container of the stack is running and
+healthy. Otherwise kiwi-stack says `old images stay for now` and looks again
+the next time.
+
+kiwi-stack removes an image name by name and never by force, so podman or
+docker refuses an image that something uses after all. It never touches an
+image that has a name from another repository, a name by its digest only, or
+no name at all. It says what it removed, for example
+`old images removed: registry.example/app 2.1.0 2.2.0`, and then
+`2 old image(s) removed: 1.4 GB more room for images`.
 
 ## Backups
 
