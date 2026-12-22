@@ -183,7 +183,7 @@ ready() {     # VERB [CONTAINER...]: those of the ready ones, or all of them
     if [[ $verb == list ]]; then
         for s in "$@"; do
             if [[ $STACK_RUNTIME == podman ]]; then printf '%s %s\n' "$s" "$(systemctl is-active "$s.service" 2>/dev/null)"
-            else printf '%s %s\n' "$s" "$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)"; fi
+            else printf '%s %s\n' "$s" "$(docker_state "$s")"; fi
         done
         return 0
     fi
@@ -221,7 +221,7 @@ lease() {     # VERB [CONTAINER...]: those of the leased ones, or all of them
     if [[ $verb == list ]]; then
         for s in "$@"; do
             if [[ $STACK_RUNTIME == podman ]]; then printf '%s %s\n' "$s" "$(systemctl is-active "$s.service" 2>/dev/null)"
-            else printf '%s %s\n' "$s" "$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)"; fi
+            else printf '%s %s\n' "$s" "$(docker_state "$s")"; fi
         done
         return 0
     fi
@@ -396,14 +396,20 @@ own_dns() { # on|off
 # each container that got a new image. Going back to the image it had is the container's own choice (the label
 # kiwi.update.go-back=true): a part with data never moves by itself. Both runtimes answer the same templates.
 ctr() { if [[ $STACK_RUNTIME == podman ]]; then podman "$@"; else docker "$@"; fi; }
+docker_state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | grep . || echo missing; }     # (it prints an empty line for one that is not there)
 # STATE|HEALTH|START INTERVAL RETRIES (ns)|ID|STARTED|NETWORK|ERROR: HEALTH is healthy, unhealthy or starting, empty
 # without a check; STARTED in seconds (podman) or as docker writes it; NETWORK is container:ID for one in another's
 # network; ERROR what the runtime said when it could not start it
-LOOK='{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{with .Config.Healthcheck}}{{printf "%d %d %d" .StartPeriod .Interval .Retries}}{{end}}|{{.Id}}|'
+# (.ID, not .Id: docker does not know that one, takes its raw JSON instead, and no number in there is one for printf: every
+# container had KS_HEALTH_DEFAULT then, whatever its start period)
+LOOK='{{.State.Status}}|HEALTH|{{with .Config.Healthcheck}}{{printf "%d %d %d" .StartPeriod .Interval .Retries}}{{end}}|{{.ID}}|'
+# docker says unhealthy of one that was paused (a backup's freeze) until its next check, with no check failed: that is starting
+HEALTH='{{.State.Health.Status}}'
+HEALTH_DOCKER='{{if and (eq .State.Health.Status "unhealthy") (eq .State.Health.FailingStreak 0)}}starting{{else}}'$HEALTH'{{end}}'
 look() {
-    local started='{{.State.StartedAt}}'
-    if [[ $STACK_RUNTIME == podman ]]; then started='{{.State.StartedAt.Unix}}'; fi
-    ctr container inspect -f "$LOOK$started|{{.HostConfig.NetworkMode}}|{{.State.Error}}" "$1" 2>/dev/null
+    local started='{{.State.StartedAt}}' health=$HEALTH_DOCKER
+    if [[ $STACK_RUNTIME == podman ]]; then started='{{.State.StartedAt.Unix}}' health=$HEALTH; fi
+    ctr container inspect -f "${LOOK/HEALTH/"{{if .State.Health}}$health{{end}}"}$started|{{.HostConfig.NetworkMode}}|{{.State.Error}}" "$1" 2>/dev/null
 }
 epoch() { if [[ $1 =~ ^[0-9]+$ ]]; then echo "$1"; elif [[ -n $1 ]]; then date -d "$1" +%s 2>/dev/null || true; fi; }
 image_id() { local id; id=$(ctr image inspect -f '{{.Id}}' "$1" 2>/dev/null) || return 1; [[ -n $id ]] || return 1; echo "${id#sha256:}"; }
@@ -815,6 +821,11 @@ from_before() {   # NAME ID
     if [[ $id != "$2" || " ${KS_VERIFY_RESTARTED:-} " == *" $1 "* ]]; then return 1; fi   # it restarted it, or what it follows
     return 0
 }
+backup_waits_said() {     # status: the apps an apply left on their version, until a backup of them works (lib.sh, ks_stack_backup_first)
+    local app since why
+    [[ -s ${KS_WAITING:-/etc/kiwi-server/backup-waits} ]] || return 0
+    while read -r app since why; do echo "$app waits for its backup since $since and stays on the version it runs: $why"; done < "${KS_WAITING:-/etc/kiwi-server/backup-waits}"
+}
 went_back_said() {   # status: what updates found, while it stays so; first a container down on an image that never ran
     [[ -s $WENT_BACK ]] || return 0
     local n bad old when kind why
@@ -1045,7 +1056,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
                 state=$(systemctl is-active "$s.service" 2>/dev/null || true)
                 if [[ $state == active ]]; then up+=("$s"); elif from_before "$s" -; then was+=("$s ($state)"); else down+=("$s ($state)"); fi
             else
-                state=$(docker inspect -f '{{.State.Status}}' "$s" 2>/dev/null || echo missing)
+                state=$(docker_state "$s")
                 if [[ $state == running ]]; then up+=("$s"); elif from_before "$s" -; then was+=("$s ($state)"); else down+=("$s ($state)"); fi
             fi
         done
@@ -1136,18 +1147,37 @@ vpn_endpoint_watch() {      # the timer's: another address than before, and the 
     systemctl -q is-active kiwi-stack.service 2>/dev/null || return 0
     vpn_restart
 }
+# Apps that get a new version with the held restarts (lib.sh, ks_stack_backup_first; a line each: "APP CONTAINER..."): their
+# data as it is right before, each for itself. The containers of an app whose backup fails wait on (NOT_NOW), with their app;
+# KIWI_NO_BACKUP_FOR="APP..." leaves one's backup out, as with an apply.
+backup_held() {
+    local f=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} app list wait=()
+    NOT_NOW='' NOT_BACKED=''
+    [[ -s $f && -x $STACK_DIR/kiwi/backup.sh && -f $STACK_DIR/kiwi/backup/last-success && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || { rm -f "$f"; return 0; }
+    while read -r app list <&3; do
+        [[ " ${KIWI_NO_BACKUP_FOR:-} " != *" $app "* ]] || { echo "$app: without a backup, as asked"; continue; }
+        echo "a backup of $app first"
+        "$STACK_DIR/kiwi/backup.sh" backup "$app" </dev/null && continue
+        echo "the backup before the new version of $app failed: it is not restarted, and waits for a backup of it that works" >&2
+        wait+=("$app $list"); NOT_NOW+=" $list" NOT_BACKED+=" $app"
+    done 3< "$f"
+    if (( ${#wait[@]} )); then printf '%s\n' "${wait[@]}" > "$f"; else rm -f "$f"; fi
+}
 # What a change left for the update window (lib.sh, ks_stack_hold): restarted now. The agent runs this in the
 # machine's update window, and when a person says so on the control page.
 held() {
-    local f=/etc/kiwi-server/restart-pending svc failed=0 n=0
+    local f=/etc/kiwi-server/restart-pending svc failed=0 n=0 left=()
     [[ -s $f ]] || { echo "nothing is held"; return 0; }
-    [[ $STACK_RUNTIME == podman ]] || { systemctl restart kiwi-stack.service && rm -f "$f"; return; }
+    backup_held
+    # (docker starts the whole stack anew: not without that app)
+    [[ $STACK_RUNTIME == podman ]] || { [[ -z $NOT_NOW ]] && systemctl restart kiwi-stack.service && rm -f "$f"; return; }
     while read -r svc; do
         if leans "$svc"; then "$0" leave </dev/null || true; break; fi
     done < "$f"
     while read -r svc; do
         [[ -n $svc ]] || continue
         [[ " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
+        if [[ " $NOT_NOW " == *" $svc "* ]]; then left+=("$svc"); continue; fi
         if [[ " ${STACK_LEASED:-} " == *" $svc "* ]]; then systemctl try-restart "$svc.service" || failed=1
         else systemctl restart "$svc.service" || failed=1; fi
         n=$((n + 1))
@@ -1155,6 +1185,11 @@ held() {
     if (( n )); then mesh_route; fi      # a VPN server restarted alone takes the host's route of the mesh with it
     "$0" stay || true
     if (( failed )); then echo "not all of them restarted: kiwi-stack status"; return 1; fi
+    if (( ${#left[@]} )); then
+        printf '%s\n' "${left[@]}" > "$f"
+        echo "restarted what was held: $n service(s). Still held:$NOT_BACKED, until a backup of it works (KIWI_NO_BACKUP_FOR=APP kiwi-stack held: without one)" >&2
+        return 1
+    fi
     rm -f "$f"
     host_units restart --no-block      # a part's own script on the machine, which waited with its container
     rm -f /etc/kiwi-server/units-pending
@@ -1398,6 +1433,26 @@ apply_lock() {   # again|once: again, the update is tried again later (6 h) when
     return 1
 }
 UPDATE_USAGE="usage: kiwi-stack update [--go-back NAME | --forget NAME]"
+# Has this update anything to take? A backup comes before every update ("we backup before updates"), and the backup
+# stops the apps that must stand still for it: a weekly update with nothing newer did that every week for nothing.
+# podman's plan says it: it asks the registry and pulls nothing. Whatever the plan cannot say counts as newer: no answer,
+# a line that is neither `false` nor `pending` (one it could not ask for), a container whose unit names its image
+# otherwise (podman asked by the name it was made with), a note of an earlier update. docker has no plan: its pull is
+# the question, so as before.
+# With auto_update off this update takes no image at all.
+update_due() {
+    local plan unit image state
+    [[ $STACK_RUNTIME == podman ]] || return 0
+    [[ ${STACK_AUTO_UPDATE:-registry} == registry ]] || return 1
+    [[ ! -s $WENT_BACK ]] || return 0      # (a note of an earlier update: the update looks at it, and may take it away)
+    plan=$(podman auto-update --dry-run --format '{{.Unit}} {{.Image}} {{.Updated}}' 2>/dev/null) || return 0
+    while read -r unit image state; do
+        [[ -n $unit ]] || continue
+        [[ $state == false ]] || return 0
+        [[ $(starts_as "${unit%.service}" "$image") == "$image" ]] || return 0
+    done <<<"$plan"
+    return 1
+}
 update_verb() {   # [--go-back NAME | --forget NAME]
     case ${1:-} in
         '') ;;
@@ -1408,6 +1463,14 @@ update_verb() {   # [--go-back NAME | --forget NAME]
         --go-back) apply_lock once || exit 75; go_back_by_hand "$2" || UPDATE_RC=1; return 0 ;;
         --forget) apply_lock once || exit 75; forget_note "$2" || exit 1; exit 0 ;;
     esac
+    # nothing newer: no backup, and no update either (what came meanwhile is the next update's, with its backup)
+    if ! update_due; then
+        echo "no newer image: nothing to update, and no backup made for it"
+        rm -f "$POSTPONED" "$NOT_UPDATED"       # (the registry answered: an update that was put off has nothing left to do)
+        # (while no apply runs: one may have pulled an image whose container is not made yet, and that image looks old)
+        if ! command -v flock >/dev/null 2>&1 || { { exec 8>"$APPLY_LOCK"; } 2>/dev/null && flock -n 8; }; then old_images quiet || true; fi
+        return 0
+    fi
     local began; began=$(mktemp)
     backup_first || { rm -f "$began"; exit 1; }     # (before the lock: a long backup does not hold an apply back)
     apply_lock again || { rm -f "$began"; exit 75; }     # (75: kiwi-stack-update.service counts it as done; it runs again in 6 h)
@@ -1431,7 +1494,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
         stop)    "$0" leave || true; own_dns off; host_units_stop; systemctl stop kiwi-stack.target; mapfile -t u < <(units); systemctl stop "${u[@]}" ;;
         restart) "$0" stop; "$0" start ;;
         update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;
-        status)  went_back_tidy; went_back_said; podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; unit_status | quiet_conmon; verify now || true ;;
+        status)  went_back_tidy; went_back_said; backup_waits_said; podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; unit_status | quiet_conmon; verify now || true ;;
         verify)  verify_settled ;;
         logs)    if [[ -n ${2:-} ]]; then journalctl -f -u "$2.service"; else mapfile -t u < <(units); journalctl -f "${u[@]/#/-u}"; fi ;;
         vpn-restart) vpn_restart ;;
@@ -1449,7 +1512,7 @@ else
         stop)    "$0" leave || true; own_dns off; host_units_stop; compose down ;;
         restart) "$0" stop; "$0" start ;;
         update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; docker image prune -f >/dev/null 2>&1 || true; if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;
-        status)  went_back_tidy; went_back_said; compose ps; unit_status; verify now || true ;;
+        status)  went_back_tidy; went_back_said; backup_waits_said; compose ps; unit_status; verify now || true ;;
         verify)  verify_settled ;;
         logs)    compose logs --follow "${@:2}" ;;
         vpn-restart) vpn_restart ;;
