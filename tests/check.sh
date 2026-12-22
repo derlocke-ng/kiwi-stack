@@ -2502,10 +2502,23 @@ install -d -m 0755 -o core -g core stack/new
 chown -h core:core stack/plain"
 [[ ${out//"$D/"/} == "$want" ]] || { echo "folders:"; diff <(echo "$want") <(echo "${out//"$D/"/}") || true; exit 1; }
 rm -rf "$D"
-# router advertisements: a machine takes none; a router the network names, by its MAC address; "any": no rule
+# router advertisements: not set, a machine takes them as any machine does and nothing is loaded (a table from before
+# goes); "none": it takes none; a router the network names, by its MAC address; a list without any MAC address: nothing
 bash -c '
 set -euo pipefail
 . ./lib.sh
+R=$(mktemp -d); KS_RA_FILE=$R/ra.nft KS_SYSTEMD_DIR=$R; : > "$R/log"
+nft() { echo "nft $*" >> "$R/log"; [[ $1 != -s ]] || cat "$R/ra.nft"; }
+ks_say() { echo "say: $*" >> "$R/log"; }; ks_warn() { :; }; ks_unit() { cat > "$R/$1"; }; ks_enable() { :; }; ks_disable() { :; }; ks_replace() { mv "$1" "$2"; }
+ks_firewall_ra; KS_STACK_RA=(); ks_firewall_ra; KS_STACK_RA=(02:00:00:00:00:a nonsense); ks_firewall_ra
+[[ ! -s $R/log && ! -e $R/ra.nft ]]                                # not set, empty, nothing that is a MAC address: nothing
+KS_STACK_RA=(none); ks_firewall_ra
+grep -q "^nft -f $R/ra.nft$" "$R/log" && grep -q "none taken on this machine" "$R/log" && [[ -e $R/kiwi-ra.service ]]
+: > "$R/log"; ks_firewall_ra; ! grep -q "^nft -f\|^say" "$R/log"      # the same again: left alone
+unset KS_STACK_RA; ks_firewall_ra
+grep -q "^nft delete table inet kiwi_ra$" "$R/log" && [[ ! -e $R/ra.nft && ! -e $R/kiwi-ra.service ]]   # not set any more: gone
+rm -rf "$R"
+KS_STACK_RA=(none)
 out=$(ks_ra_nft)
 [[ $(grep -c "nd-router-advert" <<<"$out") == 1 ]] && grep -q "^    icmpv6 type nd-router-advert drop$" <<<"$out"
 KS_STACK_RA=(02:00:00:00:00:AA bad 02:00:00:00:00:bb)

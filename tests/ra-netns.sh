@@ -51,22 +51,29 @@ settled
 ll=$(ip -6 -o addr show dev lan scope link | awk '{sub(/\/.*/, "", $4); print $4; exit}')
 advertise $A 2001:db8:a::
 check "without the table the machine takes anybody's advertisement: a default route and an address" took 2001:db8:a:
-rule; again
+rule
+check "not set: no table, no unit, nothing kept (the default changes no machine)" eval '! nft list table inet kiwi_ra >/dev/null 2>&1 && [[ ! -e $tmp/ra.nft && ! -e $tmp/kiwi-ra.service ]]'
+rule 02:00:00:00:00:a not-a-mac; again
 advertise $A 2001:db8:a::
-check "the table is loaded, and kept for the next start" eval 'nft list table inet kiwi_ra >/dev/null 2>&1 && grep -q "ExecStart=.* -f $tmp/ra.nft" "$tmp/kiwi-ra.service"'
-check "a machine takes no advertisement" no took 2001:db8:a:
+check "a list in which nothing is a MAC address loads nothing: the advertisement is taken" eval 'took 2001:db8:a: && ! nft list table inet kiwi_ra >/dev/null 2>&1'
+rule none; again
+advertise $A 2001:db8:a::
+check "none: the table is loaded, and kept for the next start" eval 'nft list table inet kiwi_ra >/dev/null 2>&1 && grep -q "ExecStart=.* -f $tmp/ra.nft" "$tmp/kiwi-ra.service"'
+check "the machine takes no advertisement" no took 2001:db8:a:
 reached() { "${O[@]}" ping -6 -q -c 1 -W 2 "$ll%eth0" >/dev/null; }
 check "its neighbour still reaches it over IPv6 (neighbour discovery, ping)" reached
-before=$(stat -c %Y "$tmp/ra.nft"); sleep 1; rule
+before=$(stat -c %Y "$tmp/ra.nft"); sleep 1; rule none
 untouched() { [[ $(stat -c %Y "$tmp/ra.nft") == "$before" ]]; }
 check "the same again changes nothing" untouched
+nft flush table inet kiwi_ra; rule none
+check "emptied by someone: loaded again" eval 'nft list table inet kiwi_ra | grep -q "nd-router-advert drop"'
 rule $A; again
 advertise $B 2001:db8:b::
 check "the network names a router: another one's advertisement is not taken" no took 2001:db8:b:
 advertise $A 2001:db8:a::
 check "the named router's is" took 2001:db8:a:
-rule any; again
+rule; again
 advertise $B 2001:db8:b::
-check "any: the table and its unit are gone, every advertisement is taken" eval 'took 2001:db8:b: && ! nft list table inet kiwi_ra >/dev/null 2>&1 && [[ ! -e $tmp/ra.nft && ! -e $tmp/kiwi-ra.service ]]'
+check "not set any more: the table and its unit are gone, every advertisement is taken" eval 'took 2001:db8:b: && ! nft list table inet kiwi_ra >/dev/null 2>&1 && [[ ! -e $tmp/ra.nft && ! -e $tmp/kiwi-ra.service ]]'
 echo "$fails wrong"
 [[ $fails == 0 ]]

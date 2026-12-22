@@ -693,16 +693,26 @@ UNIT
 }
 
 # Router advertisements (kiwi-server docs/design/ipv6.md). Nobody signs one: whoever sends one on a
-# machine's LAN becomes the router its IPv6 leaves through, and gives it an address. Nothing of the
-# network uses IPv6 from a LAN's router, so a machine takes none. KS_STACK_RA, when the network
-# says so: "any" (every router's, as a machine without this table), or the MAC addresses of the
-# routers whose advertisements count. Neighbour discovery and everything else of IPv6 stay.
-ks_ra_nft() { # the nftables ruleset on stdout: replaces the table kiwi_ra in one transaction
-    local m macs=() named=${KS_STACK_RA[*]:-}
+# machine's LAN becomes the router its IPv6 leaves through, and gives it an address. KS_STACK_RA, when
+# the network says so: "none" (this machine takes no router's advertisement), or the MAC addresses of
+# the routers whose advertisements count. Not set: nothing is loaded, every router's is taken as on
+# any machine, and a table from before goes. That is the default on purpose: a machine whose master
+# is reached over IPv6, or a master whose own IPv6 route comes by advertisement, loses that route when
+# the router's lifetime ends, and the apply that would put it right comes through that very tunnel
+# (the review of this rule). A list in which nothing is a MAC address loads nothing either.
+# Neighbour discovery and everything else of IPv6 stay.
+ks_ra_macs() { # the MAC addresses KS_STACK_RA names, one a line; anything else but "none" is said and left out
+    local m named=${KS_STACK_RA[*]:-}
     for m in $named; do
         m=${m,,}
-        if [[ $m =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then macs+=("$m"); else ks_warn "router advertisements: $m is not a MAC address, left out"; fi
+        if [[ $m =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then echo "$m"
+        elif [[ $m != none ]]; then ks_warn "router advertisements: $m is not a MAC address, left out"; fi
     done
+    return 0
+}
+ks_ra_nft() { # the nftables ruleset on stdout: replaces the table kiwi_ra in one transaction
+    local macs=()
+    mapfile -t macs < <(ks_ra_macs 2>/dev/null)
     printf '%s\n' 'table inet kiwi_ra' 'delete table inet kiwi_ra' 'table inet kiwi_ra {' '  chain input {' \
         '    type filter hook input priority -10; policy accept;'
     if (( ${#macs[@]} )); then
@@ -710,33 +720,40 @@ ks_ra_nft() { # the nftables ruleset on stdout: replaces the table kiwi_ra in on
     fi
     printf '%s\n' '    icmpv6 type nd-router-advert drop' '  }' '}'
 }
+ks_ra_loaded() { # NFT: the sum of the table kiwi_ra as the kernel has it now; 1: it has none
+    local t
+    t=$("$1" -s list table inet kiwi_ra 2>/dev/null) && [[ -n $t ]] && sha256sum <<<"$t"
+}
 
-ks_firewall_ra() { # the table kiwi_ra, kept across reboots by kiwi-ra.service; KS_STACK_RA "any": gone
-    local f=${KS_RA_FILE:-/etc/kiwi-server/ra.nft} nft
+ks_firewall_ra() { # the table kiwi_ra, kept across reboots by kiwi-ra.service; KS_STACK_RA not set: gone
+    local f=${KS_RA_FILE:-/etc/kiwi-server/ra.nft} nft macs=() sum
     nft=$(command -v nft || true)
-    if [[ " ${KS_STACK_RA[*]:-} " == *" any "* ]]; then
+    mapfile -t macs < <(ks_ra_macs)
+    if (( ! ${#macs[@]} )) && [[ " ${KS_STACK_RA[*]:-} " != *" none "* ]]; then
         if [[ -f $f ]]; then
             ks_say "router advertisements: taken from every router on its LAN again"
             [[ -n $nft ]] && "$nft" delete table inet kiwi_ra 2>/dev/null || true
             ks_disable kiwi-ra.service
-            rm -f "$f" "${KS_SYSTEMD_DIR:-/etc/systemd/system}/kiwi-ra.service"
+            rm -f "$f" "$f.loaded" "${KS_SYSTEMD_DIR:-/etc/systemd/system}/kiwi-ra.service"
         fi
         return 0
     fi
     [[ -n $nft ]] || { ks_warn "no nft here: this machine takes every router advertisement on its LAN"; return 0; }
     install -d -m 0755 "$(dirname "$f")"
     ks_ra_nft > "$f.new"
-    # (the same rule, and loaded: nothing to do. A running machine keeps what it learnt before the rule
-    # until that advertisement runs out; from its next start it learns nothing)
-    if cmp -s "$f.new" "$f" && "$nft" list table inet kiwi_ra >/dev/null 2>&1; then rm -f "$f.new"; return 0; fi
+    # (the same rule, and the kernel has it as it was loaded: nothing to do. A running machine keeps what it learnt
+    # before the rule until that advertisement runs out; from its next start it learns nothing)
+    if cmp -s "$f.new" "$f" && sum=$(ks_ra_loaded "$nft") && [[ $sum == "$(cat "$f.loaded" 2>/dev/null)" ]]; then rm -f "$f.new"; return 0; fi
     if ! "$nft" -c -f "$f.new"; then
         rm -f "$f.new"
         ks_warn "the rule for router advertisements does not load: left as it was"
         return 0
     fi
+    rm -f "$f.loaded"
     ks_replace "$f.new" "$f"
     "$nft" -f "$f"
-    if [[ -n ${KS_STACK_RA[*]:-} ]]; then ks_say "router advertisements: taken from ${KS_STACK_RA[*]} only (nftables kiwi_ra)"
+    if sum=$(ks_ra_loaded "$nft"); then printf '%s\n' "$sum" > "$f.loaded"; fi
+    if (( ${#macs[@]} )); then ks_say "router advertisements: taken from ${macs[*]} only (nftables kiwi_ra)"
     else ks_say "router advertisements: none taken on this machine (nftables kiwi_ra)"; fi
     ks_unit kiwi-ra.service <<UNIT
 [Unit]
