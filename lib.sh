@@ -265,6 +265,15 @@ ks_ensure_podman() {
     ks_enable --now podman.socket 2>/dev/null || true
     install -d -m 0755 /etc/containers/systemd
 }
+# What the stack's apps need of the system itself. The mesh app is the kernel's WireGuard: without `wg` it has no direct
+# connections and moves to no standby master. Debian brings the kernel's half only; every CoreOS and uCore image has both
+ks_app_tools() {
+    [[ " ${KS_STACK_MODULES[*]} " == *" mesh "* ]] && ks_is_debian || return 0
+    command -v wg >/dev/null 2>&1 || (ks_apt wireguard-tools) \
+        || ks_warn "wireguard-tools could not be installed: the VPN goes through the masters, with no direct connections, until the next apply"
+    command -v nft >/dev/null 2>&1 || (ks_apt nftables) \
+        || ks_warn "nftables could not be installed: no direct connections on the VPN until the next apply"
+}
 # Docker turns iptables' FORWARD policy to DROP when it starts, and what podman publishes goes
 # through that chain too. Left over from a time this machine had runtime: docker, it cuts every
 # published port off from the network at the next boot, with the containers all looking fine.
@@ -3388,6 +3397,7 @@ ks_stack_apply() {
         ks_add_to_group "$KS_ADMIN_USER" docker
     fi
     ks_took "the user and the container runtime"
+    ks_app_tools; ks_took ks_app_tools
     for step in ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_stack_install_cli \
                 ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
         "$step"; ks_took "$step"
