@@ -757,6 +757,12 @@ say: all 1 images are here (newer ones come with the update: kiwi-stack update)"
 warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
 goes on
 i3" ]]
+    # the look stops at an app's first newer image: its others are not fetched either while it waits (its database took one at
+    # its next restart, with no backup before it)
+    [[ $(ab $rt "$off"'; echo p14b > "$W/img/immich-pg_14.new"; export BACKUP_FAILS=immich; go >/dev/null; KS_STACK_IMAGES=(immich:3 immich-pg:14 nginx:1.27)
+echo n27b > "$W/img/nginx_1.27.new"; ks_stack_make_room() { :; }; ks_stack_pull >/dev/null; cat "$W/img/immich_3" "$W/img/immich-pg_14" "$W/img/nginx_1.27"' 2>&1 | grep -v "^(") == "i3
+p14
+n27b" ]] || { echo "an app that waits for its backup got another of its images ($rt)"; exit 1; }
     # its backup fails, however fresh the last good one is: it stays as it is on the machine, and the others get their new version
     out=$(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4 immich-pg:19 postgres:19; echo kn-immich > "$KS_PENDING"; go
 echo "services ${KS_STACK_SERVICES[*]}"; echo "files ${KS_STACK_FILES[*]}"; echo "images ${KS_STACK_IMAGES[*]}"; echo "units ${KS_STACK_UNITS[*]}"
