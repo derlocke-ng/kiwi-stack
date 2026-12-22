@@ -295,6 +295,25 @@ leave_first() {   # before an update (remember_images first): when the VPN serve
 # and `start` is kiwi-stack.service's own ExecStart: a blocking restart from
 # here would wait for itself. --no-block queues the restart; systemd runs it
 # once this service is up.
+# A stop of the stack stops its parts' timers. A calendar timer started again counts from its last run, or its start before:
+# one whose time passed meanwhile starts at once (the VPN client restarted a moment after the stack had started). One that
+# asks for that (Persistent=true, the backup) keeps it. Any other counts from now: systemd forgets a unit that is stopped
+# and disabled when it reads its units again (lib.sh, ks_timer), and it is enabled anew
+timers_from_now() {
+    local u f past=()
+    for u in $STACK_UNITS; do
+        f=${KS_SYSTEMD_DIR:-/etc/systemd/system}/$u
+        [[ $u == *.timer ]] && grep -qi '^OnCalendar=' "$f" 2>/dev/null || continue
+        if grep -qix 'Persistent=\(true\|yes\|1\|on\)' "$f" || systemctl is-active -q "$u" 2>/dev/null; then continue; fi
+        # (0: it did not run since the machine started, there is nothing to forget)
+        [[ $(systemctl show -p InactiveExitTimestampMonotonic --value "$u" 2>/dev/null) == [1-9]* ]] || continue
+        past+=("$u")
+    done
+    (( ${#past[@]} )) || return 0
+    systemctl disable -q "${past[@]}" 2>/dev/null || true
+    systemctl daemon-reload || true
+    systemctl enable -q "${past[@]}" 2>/dev/null || true
+}
 host_units() { local verb=$1 u; shift; for u in $STACK_UNITS; do systemctl "$verb" "$@" "$u" 2>/dev/null || true; done; }
 # All of them stopped. One that starts before the stack (the machine's WireGuard, kn-mesh) is stopped by systemd after it:
 # waited for in kiwi-stack.service's own stop, each waits for the other until systemd gives up, and every restart of the
@@ -1487,7 +1506,7 @@ update_verb() {   # [--go-back NAME | --forget NAME]
 }
 if [[ $STACK_RUNTIME == podman ]]; then
     case "${1:-}" in
-        start)   "$0" stay || true; vpn_endpoint || true; systemctl daemon-reload; systemctl start kiwi-stack.target; mesh_route; own_dns on; host_units restart --no-block ;;
+        start)   "$0" stay || true; vpn_endpoint || true; systemctl daemon-reload; systemctl start kiwi-stack.target; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
         up)      "$0" stay || true; vpn_endpoint || true
                  [[ -n ${KS_RELOADED:-} ]] || systemctl daemon-reload      # (an apply has done that itself, when it was due)
                  systemctl start kiwi-stack.target; mesh_route; own_dns on ;;
@@ -1506,7 +1525,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
     esac
 else
     case "${1:-}" in
-        start)   "$0" stay || true; vpn_endpoint || true; up_all; mesh_route; own_dns on; host_units restart --no-block ;;
+        start)   "$0" stay || true; vpn_endpoint || true; up_all; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
         up)      [[ -n ${KS_LEFT:-} ]] || "$0" stay || true      # (an apply has sent the names to the other master: ks_docker_up)
                  vpn_endpoint || true; up_all || exit 1; mesh_route; own_dns on ;;
         stop)    "$0" leave || true; own_dns off; host_units_stop; compose down ;;

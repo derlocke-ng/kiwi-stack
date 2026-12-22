@@ -1709,6 +1709,23 @@ another day, does not run: daemon-reload; 0 h old
 turned off and on again: daemon-reload; 0 h old
 never ran: daemon-reload; " ]] || { echo "a timer with another time:"; echo "$out"; exit 1; }
 [[ $(grep -c "^        ks_timer kiwi-stack-\(update\|vpn-restart\).timer <<UNIT$" lib.sh) == 2 ]] || { echo "the two calendar timers must go through ks_timer"; exit 1; }
+# a part's own calendar timer goes the same way (ks_stack_unpack), any other unit of a part is only written
+[[ $(sed -n '/^ks_stack_unpack() {/,/^}/p' lib.sh | grep -c 'ks_timer "$unit"') == 1 ]] || { echo "the parts' calendar timers must go through ks_timer"; exit 1; }
+# and one that was stopped with the stack while its time passed counts from now when the stack starts (timers_from_now): not
+# one that asks for its missed run, one that runs, one that never ran since the machine started, or one without a calendar
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+eval "$(sed -n "/^timers_from_now() {/,/^}/p" kiwi-stack)"
+KS_SYSTEMD_DIR=$KS_TMP/tfn; mkdir -p "$KS_SYSTEMD_DIR"; cd "$KS_SYSTEMD_DIR"
+STACK_UNITS="past.timer kept.timer runs.timer boot.timer every.timer part.service"
+printf "[Timer]\nOnCalendar=daily\n" | tee past.timer runs.timer > boot.timer; printf "[Timer]\nOnCalendar=daily\nPersistent=true\n" > kept.timer
+printf "[Timer]\nOnUnitActiveSec=1h\n" > every.timer; : > part.service
+systemctl() { case "$1 ${*: -1}" in "is-active runs.timer") return 0 ;; "is-active "*) return 3 ;; "show boot.timer") echo 0 ;; "show "*) echo 512 ;; *) echo "$*" ;; esac; }
+timers_from_now; rm past.timer; echo "--"; timers_from_now')
+[[ $out == "disable -q past.timer
+daemon-reload
+enable -q past.timer
+--" ]] || { echo "timers at a start of the stack:"; echo "$out"; exit 1; }
 # the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
