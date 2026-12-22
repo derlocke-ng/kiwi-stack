@@ -987,6 +987,78 @@ rc=0; vpn_endpoint || rc=$?; [[ $rc == 10 ]]
 grep -qx "Endpoint = 198.51.100.4:51820" "$d/wg0.resolved.conf"
 vpn_endpoint                                    # the same: nothing written, 0
 '
+# the machine's own WireGuard keys (wg-key.sh): a key is made here, a config that names it gets it, one that names a key
+# this machine does not hold is refused before anything is written
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/wgk; mkdir -p "$d/stack/kn-vpn-client" "$d/stack/kiwi/mesh" "$d/bundle/kn-vpn-client"
+export KIWI_WG_DIR=$d/keys KS_STACK_ENV=$d/stack.env KS_APPLY_LOCK=$d/lock KIWI_WG_SILENT=2
+KS_WG_SCRIPT=$d/wg-key.sh; ks_wg_script > "$KS_WG_SCRIPT"; chmod 0755 "$KS_WG_SCRIPT"
+printf "STACK_DIR=%s\nSTACK_RUNTIME=podman\nSTACK_VPN_CONTAINER=kn-vpn-client\n" "$d/stack" > "$KS_STACK_ENV"
+# the pair of RFC 7748 (6.1, Alice): the public half is the one WireGuard has
+mkdir -p "$d/keys"; pub=hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=
+echo "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" > "$d/keys/hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo.key"; chmod 0600 "$d"/keys/*.key
+"$KS_WG_SCRIPT" has "$pub"
+new=$("$KS_WG_SCRIPT" make); "$KS_WG_SCRIPT" has "$new"; [[ $new != "$pub" ]]
+[[ $(stat -c %a "$d/keys") == 700 && -z $(find "$d/keys" -type f ! -perm 600) && $(ls -A "$d/keys" | wc -l) == 2 ]]
+if "$KS_WG_SCRIPT" has AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=; then echo "a key nobody made"; exit 1; fi
+conf() { echo "[Interface]"; [[ -z $1 ]] || echo "# PublicKey = $1"; printf "PrivateKey = %s\nAddress = 10.8.0.5/24\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = srv\nPresharedKey = %s\nEndpoint = 192.0.2.1:51820\n" "$2" "$3"; }
+conf "$pub" "" p1 > "$d/c"; chmod 0600 "$d/c"; "$KS_WG_SCRIPT" fill "$d/c"
+grep -qx "PrivateKey = dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=" "$d/c" && grep -qx "PresharedKey = p1" "$d/c" && [[ $(stat -c %a "$d/c") == 600 ]]
+conf AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= "" p1 > "$d/c"; cp "$d/c" "$d/c2"
+rc=0; "$KS_WG_SCRIPT" fill "$d/c" 2>/dev/null || rc=$?; [[ $rc == 3 ]] && cmp -s "$d/c" "$d/c2"
+# an apply: refused as a whole when the key is not here
+KS_BUNDLE_DIR=$d/bundle; KS_STACK_DIR=$d/stack; KS_STACK_PREFIX=kn; KS_STACK_FILES=(docker-compose.yml:0644 kn-vpn-client/wg0.conf:0600)
+cp "$d/c" "$d/bundle/kn-vpn-client/wg0.conf"
+if ( ks_wg_preflight ) 2>"$d/err"; then echo "a key this machine does not hold must stop the apply"; exit 1; fi
+grep -q "Nothing was changed" "$d/err"
+ks_put() { [[ -f $2 ]] && cmp -s "$1" "$2" && { rm -f "$1"; return 0; }; mv -f "$1" "$2"; chmod "$3" "$2"; }       # (no root here)
+dest=$d/stack/kn-vpn-client/wg0.conf; trial=$d/keys/trial/vpn-client
+conf "" old0000 p0 > "$dest"; conf "$new" "" p1 > "$d/bundle/kn-vpn-client/wg0.conf"
+ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600
+priv=$(cat "$d/keys/$(tr "/+" "_-" <<< "${new%=}").key")
+grep -qx "PrivateKey = $priv" "$dest"; [[ ! -e $d/stack/kn-vpn-client/.kiwi-wg-new && $(cat "$trial/dest") == "$dest" ]]
+grep -qx "PrivateKey = old0000" "$trial/one"; grep -qx "PrivateKey = $priv" "$trial/two"
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest ]]              # the same again: the trial goes on
+# the trial: the container still runs with the config from before (its restart is held), then with this one
+mkdir -p "$d/bin"; export PATH=$d/bin:$PATH KIWI_STACK_BIN=$d/bin/kiwi-stack
+cat > "$d/bin/podman" <<P
+#!/bin/bash
+case \$* in *inspect*) cat "$d/started" ;; *ping*) grep -q "\$(sed -n "s/^PrivateKey = //p" "$dest")" "$d/known" ;; esac
+P
+printf "#!/bin/bash\necho \"\$*\" >> \"%s\"\n" "$d/restarts" > "$d/bin/kiwi-stack"
+printf "#!/bin/bash\nexit 0\n" > "$d/bin/logger"; cp "$d/bin/logger" "$d/bin/systemctl"; chmod 0755 "$d"/bin/*
+echo "old0000" > "$d/known"; : > "$d/restarts"
+echo "2020-01-01 00:00:00.5 +0000 UTC" > "$d/started"
+"$KS_WG_SCRIPT" watch; [[ -s $trial/dest && ! -s $d/restarts ]]          # not in use yet: nothing is asked, nothing changes
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new trial" ]]
+date -d "+1 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch; "$KS_WG_SCRIPT" watch; [[ ! -s $d/restarts ]]     # silent, not for long enough
+sleep 2.1; "$KS_WG_SCRIPT" watch > "$d/said"                             # the master does not know the new key: the one from before
+grep -q "takes its other WireGuard key" "$d/said"; grep -qx "PrivateKey = old0000" "$dest"; [[ $(cat "$d/restarts") == vpn-restart ]]
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "stays with that" "$d/said"; [[ ! -e $trial && $(cat "$d/keys/back-vpn-client") == "$new" ]]
+ks_wg_put kn-vpn-client/wg0.conf 0600; [[ -s $trial/dest && ! -e $d/keys/back-vpn-client ]]     # the next apply tries it again
+echo "$priv" > "$d/known"; date -d "+2 min" "+%F %T.1 %z CET" > "$d/started"
+"$KS_WG_SCRIPT" watch > "$d/said"; grep -q "answers with the new WireGuard key" "$d/said"; [[ ! -e $trial ]]
+[[ $("$KS_WG_SCRIPT" state) == "vpn-client $new works" ]]
+# an older kiwi-stack wrote the config as it came, without the private half: it is filled in, and the tunnel started again
+: > "$d/restarts"; cp "$d/bundle/kn-vpn-client/wg0.conf" "$dest"; "$KS_WG_SCRIPT" watch >/dev/null
+grep -qx "PrivateKey = $priv" "$dest"; [[ $(cat "$d/restarts") == vpn-restart ]]
+# a trial cut off while it was written down (no dest): there is none, and the next one starts anew
+rm "$dest"; conf "" old0000 p0 > "$dest"; mkdir -p "$trial"; echo x > "$trial/one"; "$KS_WG_SCRIPT" watch; ks_wg_put kn-vpn-client/wg0.conf 0600
+grep -qx "PrivateKey = old0000" "$trial/one"
+# the switch to the standby wrote another address into the config meanwhile: the other key goes there too
+sed -i "s/192.0.2.1:/192.0.2.9:/" "$dest"; echo old0000 > "$d/known"; "$KS_WG_SCRIPT" watch; sleep 2.1; "$KS_WG_SCRIPT" watch >/dev/null
+grep -qx "PrivateKey = old0000" "$dest"; grep -qx "Endpoint = 192.0.2.9:51820" "$dest"
+# keys no config names any more go; the ones of a trial, of a config and the ones given stay
+"$KS_WG_SCRIPT" tidy "$pub"; [[ $(ls "$d/keys"/*.key | wc -l) == 2 ]]
+"$KS_WG_SCRIPT" watch >/dev/null; "$KS_WG_SCRIPT" tidy; [[ -z $(ls "$d/keys"/*.key 2>/dev/null) ]]
+# neither key was made here (another server, a new peer): no trial
+conf "" aaaa p0 > "$dest"; conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $trial ]]
+KS_FILES[stack/kn-vpn-client/wg0.conf]=$(conf "$pub" "" p1 | base64 -w0)       # (embedded in a role script; its key went above)
+if ( ks_wg_preflight ) 2>/dev/null; then echo "an embedded config: a key that is not here must stop it too"; exit 1; fi
+'
 # no VPN client any more (the machine's own WireGuard): a route of the mesh into a stack network goes, another stays
 KS_TMP=$tmp bash -c '
 set -euo pipefail
