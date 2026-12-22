@@ -943,11 +943,27 @@ vpn_endpoint_watch() {      # the timer's: another address than before, and the 
     systemctl -q is-active kiwi-stack.service 2>/dev/null || return 0
     vpn_restart
 }
+# apps that get a new version with the held restarts (lib.sh, ks_stack_backup_first): their data as it is right before. A failed
+# backup: last night's does, an older one does not, and nothing is restarted
+backup_held() {
+    local f=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} last=$STACK_DIR/kiwi/backup/last-success apps
+    [[ -s $f && -x $STACK_DIR/kiwi/backup.sh && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || { rm -f "$f"; return 0; }
+    mapfile -t apps < "$f"
+    if [[ -f $last ]]; then
+        echo "a backup of ${apps[*]} first"
+        if ! "$STACK_DIR/kiwi/backup.sh" backup "${apps[@]}" </dev/null && (( $(date +%s) - $(stat -c %Y "$last") > 26 * 3600 )); then
+            echo "the backup before the new version of ${apps[*]} failed and the last one is older than a day: nothing was restarted" >&2
+            return 1
+        fi
+    fi
+    rm -f "$f"
+}
 # What a change left for the update window (lib.sh, ks_stack_hold): restarted now. The agent runs this in the
 # machine's update window, and when a person says so on the control page.
 held() {
     local f=/etc/kiwi-server/restart-pending svc failed=0 n=0
     [[ -s $f ]] || { echo "nothing is held"; return 0; }
+    backup_held || return 1
     [[ $STACK_RUNTIME == podman ]] || { systemctl restart kiwi-stack.service && rm -f "$f"; return; }
     while read -r svc; do
         if leans "$svc"; then "$0" leave </dev/null || true; break; fi

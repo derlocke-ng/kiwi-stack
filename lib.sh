@@ -1515,6 +1515,40 @@ ks_stack_preflight() {
     done
 }
 
+# A new image for an app whose data is backed up (a release raised its version: Immich 3 to 4) comes after a backup of that app,
+# as an update's does (kiwi-stack backup_first): the first start of a new version may change the data, and no older one opens
+# it any more. What the backup holds is asked of the script on the machine: SERVICES[app]="its containers".
+ks_stack_backup_first() {
+    local note=${KS_PENDING%/*}/backup-pending dir=$KS_STACK_DIR/kiwi/backup script=$KS_STACK_DIR/kiwi/backup.sh app list svc old back img age apps=()
+    [[ -x $script && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || return 0
+    while read -r app list; do
+        for svc in $list; do
+            [[ " ${KS_STACK_SERVICES[*]} " == *" $svc "* ]] || continue
+            old=$("$KS_STACK_RUNTIME" container inspect --format '{{.Config.Image}}' "$svc" 2>/dev/null) || continue
+            back=$("$KS_STACK_RUNTIME" container inspect --format '{{index .Config.Labels "kiwi.update.go-back"}}' "$svc" 2>/dev/null) || back=''
+            [[ -n $old && $back != true ]] || continue      # (true: it keeps nothing a new version would change)
+            for img in "${KS_STACK_IMAGES[@]}"; do [[ ${img#docker.io/} == "${old#docker.io/}" ]] && continue 2; done
+            ks_say "$svc gets another image: $old goes"
+            apps+=("$app"); break
+        done
+    done < <(sed -n 's/^SERVICES\[\([a-z0-9-]*\)\]="\(.*\)"$/\1 \2/p' "$script")
+    rm -f "$note"
+    (( ${#apps[@]} )) || return 0
+    # restarted in the update window (KS_HOLD_RESTARTS): `kiwi-stack held` makes another one right before. This one is for a
+    # machine that restarts by itself until then: the app starts with its new version there
+    [[ ${KS_HOLD_RESTARTS:-0} != 1 ]] || { install -d -m 0755 "${note%/*}"; printf '%s\n' "${apps[@]}" > "$note"; }
+    if [[ ! -f $dir/last-success ]]; then
+        ks_warn "no backup has worked on this machine yet: no backup before the new version of ${apps[*]}"
+        return 0
+    fi
+    ks_say "a backup of ${apps[*]} first"
+    "$script" backup "${apps[@]}" && return 0
+    age=$(( $(date +%s) - $(stat -c %Y "$dir/last-success") ))
+    (( age <= 26 * 3600 )) || ks_die "the backup before the new version of ${apps[*]} failed (its own words above), and the last one is $((age / 3600)) hours old." \
+                                      "The stack was not touched: every service runs as before. Repair the backup and apply again, or without one: KIWI_UPDATE_NO_BACKUP=1"
+    ks_warn "the backup before the new version of ${apps[*]} failed: the last good one is $((age / 3600)) hours old, and it goes on with that"
+}
+
 ks_stack_folders() { # DIR USER   — the stack's folders in DIR: the rendered files' are root's, the data's are USER's
     local dd=$1 u=$2 d
     for d in "${KS_STACK_DIRS[@]}"; do
@@ -1576,6 +1610,7 @@ ks_stack_unpack() {
     # after the block above: until then a move from docker still has its stack running there
     [[ $KS_STACK_RUNTIME != podman ]] || ks_retire_docker
     ks_stack_preflight
+    ks_stack_backup_first
     ks_stack_remember
     if [[ $KS_STACK_RUNTIME == podman && -n $old_services ]]; then
         # a container whose module left the stack: its quadlet goes below, the running

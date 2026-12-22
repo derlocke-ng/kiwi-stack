@@ -578,6 +578,59 @@ ks_firewall_trust_stack')
 -q --add-port=2456-2458/udp
 -q --permanent --zone=trusted --add-source=172.128.0.0/24
 -q --zone=trusted --add-source=172.128.0.0/24" ]]
+# An apply that brings another image to an app with a backup makes that app's backup first; a failed one stops it before the
+# stack is touched, unless last night's is there.
+mkdir -p "$tmp/ab/kiwi/backup"
+printf '#!/bin/bash\necho "backup.sh $*"; exit "${BACKUP_RC:-0}"\nSERVICES[immich]="kn-immich kn-immich-db"\nSERVICES[git]="kn-git"\nSERVICES[reverse-proxy]="kn-nginx"\nSERVICES[old]="kn-old"\n' > "$tmp/ab/kiwi/backup.sh"
+chmod +x "$tmp/ab/kiwi/backup.sh"
+ab() { # RUNTIME [NAME=VALUE...]
+    env "${@:2}" RT="$1" AB="$tmp/ab" bash -c '
+set -euo pipefail
+. ./lib.sh
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warn: $*"; }; ks_die() { echo "die: $*"; exit 1; }
+inspect() { # what runs now, as podman and docker say it
+    case "${*: -1}: $4" in
+        kn-immich:*Image*) echo ghcr.io/immich-app/immich-server:v3 ;; kn-immich-db:*Image*) echo ghcr.io/immich-app/postgres:14 ;;
+        kn-git:*Image*) echo codeberg.org/forgejo/forgejo:15 ;; kn-nginx:*Image*) echo nginx:1.27 ;; kn-nginx:*) echo true ;;
+        kn-old:*Image*) echo old:1 ;; *) echo ;;
+    esac
+}
+podman() { inspect "$@"; }; docker() { inspect "$@"; }
+KS_STACK_RUNTIME=$RT; KS_STACK_DIR=$AB; KS_STACK_SERVICES=(kn-immich kn-immich-db kn-git kn-nginx)
+read -ra KS_STACK_IMAGES <<<"${IMAGES:-ghcr.io/immich-app/immich-server:v4 ghcr.io/immich-app/postgres:19 codeberg.org/forgejo/forgejo:15 docker.io/nginx:1.29}"
+ks_stack_backup_first; echo "goes on"' 2>&1 || true
+}
+[[ $(ab podman) == "say: kn-immich gets another image: ghcr.io/immich-app/immich-server:v3 goes
+warn: no backup has worked on this machine yet: no backup before the new version of immich
+goes on" ]]
+touch "$tmp/ab/kiwi/backup/last-success"
+for rt in podman docker; do
+    [[ $(ab $rt) == "say: kn-immich gets another image: ghcr.io/immich-app/immich-server:v3 goes
+say: a backup of immich first
+backup.sh backup immich
+goes on" ]]
+done
+# nothing changes, and an image without docker.io in front of its name is the same one
+[[ $(ab docker IMAGES="ghcr.io/immich-app/immich-server:v3 ghcr.io/immich-app/postgres:14 codeberg.org/forgejo/forgejo:15 docker.io/nginx:1.27") == "goes on" ]]
+[[ $(ab podman KIWI_UPDATE_NO_BACKUP=1) == "goes on" ]]
+[[ $(ab podman BACKUP_RC=1 | tail -n 2) == "warn: the backup before the new version of immich failed: the last good one is 0 hours old, and it goes on with that
+goes on" ]]
+# held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`
+[[ $(ab podman KS_HOLD_RESTARTS=1 KS_PENDING="$tmp/ab/etc/restart-pending" | tail -n 2) == "backup.sh backup immich
+goes on" ]]
+[[ $(cat "$tmp/ab/etc/backup-pending") == immich ]]
+backup_held=$(sed -n '/^backup_held() {$/,/^}$/p' kiwi-stack)
+bh() { env "$@" STACK_DIR="$tmp/ab" KS_BACKUP_HELD="$tmp/ab/etc/backup-pending" bash -c "set -uo pipefail; $backup_held"$'\nbackup_held && echo restarts' 2>&1 || true; }
+[[ $(bh BACKUP_RC=0) == "a backup of immich first
+backup.sh backup immich
+restarts" && ! -e $tmp/ab/etc/backup-pending && $(bh BACKUP_RC=0) == restarts ]]
+echo immich > "$tmp/ab/etc/backup-pending"
+[[ $(bh BACKUP_RC=1 | tail -n 1) == restarts ]]                 # last night's is there
+ab podman KS_PENDING="$tmp/ab/etc/restart-pending" KS_HOLD_RESTARTS=1 >/dev/null; ab podman KS_PENDING="$tmp/ab/etc/restart-pending" >/dev/null
+[[ ! -e $tmp/ab/etc/backup-pending ]]                           # an apply that restarts them itself
+touch -d "3 days ago" "$tmp/ab/kiwi/backup/last-success"; echo immich > "$tmp/ab/etc/backup-pending"
+[[ $(bh BACKUP_RC=1 | tail -n 1) == *"nothing was restarted" && -s $tmp/ab/etc/backup-pending ]]
+[[ $(ab podman BACKUP_RC=1 | tail -n 1) == "die: the backup before the new version of immich failed (its own words above), and the last one is 72 hours old."*"The stack was not touched"* ]]
 # A new site gives every container of the machine another name (an AddHost line in its quadlet).
 # That alone restarts nothing: the names are written into the running container's hosts file, in
 # place. A quadlet that changed in anything else restarts as before; names an apply could not hand
