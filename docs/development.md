@@ -36,8 +36,9 @@ apply's timers do not. It is not part of `tests/check.sh`.
 
 ## What CI checks
 
-On every push and pull request, on Ubuntu: `bash tests/check.sh`, with the
-test in a network namespace.
+For every pull request and every change of `main`, on Ubuntu:
+`bash tests/check.sh`, with the test in a network namespace. A newer push to a
+pull request ends the run of the one before it.
 
 ## Release
 
