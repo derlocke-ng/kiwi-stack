@@ -681,9 +681,10 @@ podman() {      # the image each name points at on the machine, and the one each
     case "$1 $2" in
         "image inspect") case $5 in
             registry.example/control:2|registry.example/control:2.4.0) echo c1 ;; app:1) echo a1 ;; app:2) echo a2 ;;
-            both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
+            new:3) echo x2 ;; both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
         "container inspect") case $5 in
             kn-control) echo c1 ;; kn-app) echo a1 ;; kn-new) echo x1 ;; kn-both) echo b1 ;; kn-named) echo n1 ;; *) return 125 ;; esac ;;
+        "image exists") podman image inspect -f x "$3" >/dev/null ;;
         "inspect -f") echo "$HOSTS" ;;
     esac
 }
@@ -712,11 +713,12 @@ ks_stack_images_now kn-control; echo "due already, another image: ${KS_IMAGES_MO
 # auto_update off: the apply is how images change, and it pulled the newer ones under the names they had. A container that
 # runs an earlier one restarts, whether its unit changed or not; one that does not run is not started for it, and one that
 # is due anyway is not named twice. With auto_update on that is for kiwi-stack update, which makes its backup first
-name kn-app app:1; ks_stack_remember; ks_stack_compare; ks_stack_note_pending; rm -f "$KS_PENDING"
+name kn-app app:1; name kn-new new:3; ks_stack_remember; ks_stack_compare; ks_stack_note_pending; rm -f "$KS_PENDING"
 ks_stack_images_now; echo "on, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}"
 KS_STACK_AUTO_UPDATE=off
-ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING" 2>/dev/null || true)"
+ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING")"
 rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
+name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
 # docker: nothing to judge (every apply starts its stack from nothing there)
 KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
 if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
@@ -733,6 +735,7 @@ on, newer under the same name: none
 say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-new
 off, newer under the same name: kn-new; to restart: kn-new 
 off, due already: none
+off, no image under its name here (the pull failed): none
 docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
 # A file that is there already as it should be is left alone (the same inode: a container has it
