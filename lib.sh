@@ -524,6 +524,10 @@ ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in 
     printf '%s\n' '  }' '}'
 }
 
+ks_lan_loaded() { # NFT: the sum of the table kiwi_lan as the kernel has it now, without its counters; 1: it has none
+    local t
+    t=$("$1" -s list table inet kiwi_lan 2>/dev/null) && [[ -n $t ]] && sha256sum <<<"$t"
+}
 ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.service; none: gone
     local f=${KS_LAN_FILE:-/etc/kiwi-server/lan.nft} nft
     nft=$(command -v nft || true)
@@ -532,15 +536,18 @@ ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.servic
             ks_say "the groups of the home network: none any more"
             [[ -n $nft ]] && "$nft" delete table inet kiwi_lan 2>/dev/null || true
             ks_disable kiwi-lan.service
-            rm -f "$f" "${KS_SYSTEMD_DIR:-/etc/systemd/system}/kiwi-lan.service"
+            rm -f "$f" "$f.loaded" "${KS_SYSTEMD_DIR:-/etc/systemd/system}/kiwi-lan.service"
         fi
         return 0
     fi
     [[ -n $nft ]] || { ks_warn "no nft here: the groups of the home network are not kept on this machine"; return 0; }
     install -d -m 0755 "$(dirname "$f")"
     ks_lan_nft > "$f.new"
-    # As they are, and loaded: left alone. Until 0.9.86 every apply wrote the file and replaced the table, changed or not
-    if cmp -s "$f.new" "$f" && "$nft" list table inet kiwi_lan >/dev/null 2>&1; then
+    # As they are, and the kernel has them as they were loaded: left alone. Until 0.9.86 every apply wrote the file and
+    # replaced the table, changed or not. That the table is there says too little: emptied, or with a rule taken out
+    # by hand, it would stay so (the review of this change). $f.loaded is the sum of the table right after its load
+    local sum
+    if cmp -s "$f.new" "$f" && sum=$(ks_lan_loaded "$nft") && [[ $sum == "$(cat "$f.loaded" 2>/dev/null)" ]]; then
         rm -f "$f.new"
     else
         if ! "$nft" -c -f "$f.new"; then
@@ -548,8 +555,10 @@ ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.servic
             ks_warn "the rules for the groups of the home network do not load: left as they were"
             return 0
         fi
+        rm -f "$f.loaded"                # (a run cut off between the file and its load leaves none: the next one loads)
         ks_replace "$f.new" "$f"         # (on the disk before it counts: a power cut left the home's group rules empty)
         "$nft" -f "$f"
+        if sum=$(ks_lan_loaded "$nft"); then printf '%s\n' "$sum" > "$f.loaded"; fi
         ks_say "the groups of the home network: ${#KS_STACK_LAN_RULES[@]} kept on this machine (nftables kiwi_lan)"
     fi
     ks_unit kiwi-lan.service <<UNIT

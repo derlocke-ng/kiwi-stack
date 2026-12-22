@@ -736,10 +736,15 @@ KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_MESH_VIA=172.1
 ks_firewall_trust_mesh; did; echo; ks_firewall_trust_mesh; echo "again: $(did)"
 echo "-- the rules of the home network"
 KS_LAN_FILE=$R/etc/lan.nft KS_STACK_LAN_RULES=("192.168.1.0/24 all" "192.168.20.0/24 tcp:443")
-nft() { case $1 in list) [[ -e $R/loaded ]] ;; -c) return 0 ;; -f) echo "nft $*" >> "$log"; touch "$R/loaded" ;; esac; }
+# (the table as the kernel has it: what was loaded last, until someone changes it there)
+nft() { case "$1 ${2:-}" in "-s list") cat "$R/loaded" 2>/dev/null ;; "-c -f") return 0 ;; "-f "*) echo "nft $*" >> "$log"; grep -v "^delete\|^table inet kiwi_lan$" "$2" > "$R/loaded" ;; esac; }
 ks_unit() { cat > /dev/null; }; ks_enable() { :; }
 ks_firewall_lan; did | sed "s|$R||g"; echo; ks_firewall_lan; echo "again: $(did)"
 rm "$R/loaded"; ks_firewall_lan >/dev/null; echo "not loaded any more: $(did | sed "s|$R||g")"
+printf "%s\n" "table inet kiwi_lan {" "}" > "$R/loaded"; ks_firewall_lan >/dev/null; echo "emptied by someone, the table still there: $(did | sed "s|$R||g")"
+sed -i "/192.168.20.0/d" "$R/loaded"; ks_firewall_lan >/dev/null; echo "a rule taken out by hand: $(did | sed "s|$R||g")"
+rm "$KS_LAN_FILE.loaded"; ks_firewall_lan >/dev/null; echo "an apply cut off before it loaded them: $(did | sed "s|$R||g")"
+ks_firewall_lan; echo "again: $(did)"
 KS_STACK_LAN_RULES=("192.168.1.0/24 all"); ks_firewall_lan >/dev/null; echo "other rules: $(did | sed "s|$R||g")"
 echo "-- the CA"
 KS_STATE_DIR=$R/state; declare -A KS_FILES=([ca_cert]="$(printf one | base64)")
@@ -767,6 +772,10 @@ say: the groups of the home network: 2 kept on this machine
 nft -f /etc/lan.nft;
 again: 
 not loaded any more: nft -f /etc/lan.nft;
+emptied by someone, the table still there: nft -f /etc/lan.nft;
+a rule taken out by hand: nft -f /etc/lan.nft;
+an apply cut off before it loaded them: nft -f /etc/lan.nft;
+again: 
 other rules: nft -f /etc/lan.nft;
 -- the CA
 say: fleet CA trusted
