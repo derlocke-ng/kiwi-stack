@@ -2192,6 +2192,7 @@ ks_stack_keep_app() { # APP CONTAINER...   — the containers as the backup know
     in=''
     for img in "${names[@]}"; do if [[ " ${KS_STACK_IMAGES[*]} $in " != *" $img "* ]]; then in+=" $img"; fi; done
     ks_array_swap KS_STACK_IMAGES "$out" "$in"
+    KS_ASKED+=("${names[@]}")           # (none of its images is fetched under the same name: ks_stack_backup_first looks up to the first newer one)
     KS_STACK_APPS[n]="$app|$old_s|$old_f|$old_u"
     for svc in $old_s; do
         KS_KEPT+=("$svc")
