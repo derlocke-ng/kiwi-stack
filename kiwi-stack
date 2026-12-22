@@ -229,8 +229,8 @@ fi
 # The network's names as this machine answers them (kiwi-server's docs/design/names.md): its view of the network's
 # zone, which kiwi-server's machine agent keeps, in a file of the names folder its Pi-hole reads, as its bundle says
 # (STACK_NAMES_VIEW). The library has it (ks_names_write): an apply writes the view too, before the files that leave
-# the network's records out (backlog 4, 18 Dec 2026). The agent runs this with every report: a gateway answers in the
-# range of a master that answers now.
+# the network's records out (backlog 4, 18 Dec 2026). The agent runs this with every report: a new zone is answered
+# within a minute. Every name has one address (kiwi-server's docs/design/one-address.md).
 if [[ ${1:-} == names ]]; then
     # (every machine's agent holds the zone since backlog 4's PR 6: one that answers no names has nothing to write)
     if [[ -z ${STACK_NAMES_VIEW:-} && ! -e ${STACK_DIR:-}/${STACK_PREFIX:-}-pihole/names/zone.hosts ]]; then exit 0; fi
