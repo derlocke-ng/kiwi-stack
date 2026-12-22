@@ -586,11 +586,63 @@ if out=$(STACK_DIR=$tmp/bf2 STACK_UNITS="kn-acme.timer kn-backup.timer" bash -c 
 uv=$(sed -n '/^update_verb() {/,/^}/p' kiwi-stack)
 for when in none apply; do
     out=$(when=$when e=$tmp/bf/env bash -c 'touch -d "1 hour ago" "$e" "$e.mark"; KS_STACK_ENV=$e KS_APPLIED=$e.mark STACK_RUNTIME=podman
-backup_first() { echo backup; }; update_podman() { echo update; }; old_images() { :; }
+backup_first() { echo backup; }; update_podman() { echo update; }; old_images() { :; }; update_due() { return 0; }
 apply_lock() { [[ $when == none ]] || touch -d "1 minute" "$e.mark"; echo lock; }
 '"$uv"$'\nupdate_verb')
     case $when in none) [[ $out == $'backup\nlock\nupdate' ]] ;; apply) [[ $out == $'backup\nlock\nan apply ran during the backup\nbackup\nupdate' ]] ;; esac
 done
+# A backup before an update only when the update has something to take (kiwi-server's backlog 269: a weekly update with
+# nothing newer still made its backup, which stops the apps that must stand still for it). podman's plan says whether an
+# image is newer: it asks the registry and pulls nothing. Nothing newer: no backup, and nothing is updated either, so
+# that nothing is ever taken without its backup. Whatever the plan cannot say (no answer, a failed line, a container
+# whose unit names its image otherwise) counts as newer.
+out=$(P=$tmp/due bash -c '
+set -euo pipefail
+mkdir -p "$P"
+eval "$(sed -n "/^starts_as() {/,/^}/p; /^update_done() {/p; /^update_due() {/,/^}/p; /^update_verb() {/,/^}/p" kiwi-stack)"
+podman() { cat "$P/plan"; return "$(cat "$P/rc")"; }
+plan() { printf "%s\n" "$@" > "$P/plan"; echo "${rc:-0}" > "$P/rc"; }
+due() { if update_due; then echo "$1: a backup, and the update"; else echo "$1: neither"; fi; }
+STACK_RUNTIME=podman STACK_AUTO_UPDATE=registry KS_QUADLET_DIR=$P WENT_BACK=$P/went-back
+plan "kn-web.service web:1 false" "kn-db.service db:1 false"; due "nothing newer"
+plan "kn-web.service web:1 false" "kn-db.service db:1 pending"; due "one image is newer"
+rc=125 plan "kn-web.service web:1 false"; due "the plan could not be made"
+plan "kn-web.service web:1 false" "kn-db.service db:1 failed"; due "one could not be asked for"
+printf "[Container]\nImage=web:1.2\n" > "$P/kn-web.container"
+plan "kn-web.service web:1 false"; due "its unit names its image otherwise"; rm "$P/kn-web.container"
+: > "$P/plan"; due "no container that updates by itself"
+echo "kn-web web:1 w2 w1 2026-12-01T00:00:00Z back unhealthy" > "$WENT_BACK"; plan "kn-web.service web:1 false"; due "a note of an earlier update"; : > "$WENT_BACK"
+STACK_AUTO_UPDATE=off; plan "kn-db.service db:1 pending"; due "auto_update off"; STACK_AUTO_UPDATE=registry
+STACK_RUNTIME=docker; due "docker (it has no plan)"; STACK_RUNTIME=podman
+# and the update itself: nothing newer, so no backup, no lock and no update; the old images are still looked at
+UPDATE_RC=0 UPDATE_USAGE=x POSTPONED=$P/postponed NOT_UPDATED=$P/not-updated; touch "$NOT_UPDATED" "$POSTPONED"; APPLY_LOCK=$P/lock
+marks() { echo "exit $UPDATE_RC, the marks of an unfinished update: $(ls "$P" | grep -c "^postponed$\|^not-updated$" || true)"; }
+backup_first() { echo "(a backup)"; }; apply_lock() { echo "(the lock)"; }; update_podman() { echo "(the update)"; }; old_images() { echo "(old images $*)"; }
+plan "kn-web.service web:1 false"; (update_verb; marks)
+touch "$POSTPONED"; STACK_AUTO_UPDATE=off; (update_verb; marks); STACK_AUTO_UPDATE=registry
+# an apply runs and has pulled an image whose container is not made yet: the old images are left to the next time
+(exec 7>"$APPLY_LOCK"; flock 7; update_verb)
+plan "kn-web.service web:1 pending"; update_verb')
+[[ $out == "nothing newer: neither
+one image is newer: a backup, and the update
+the plan could not be made: a backup, and the update
+one could not be asked for: a backup, and the update
+its unit names its image otherwise: a backup, and the update
+no container that updates by itself: neither
+a note of an earlier update: a backup, and the update
+auto_update off: neither
+docker (it has no plan): a backup, and the update
+no newer image: nothing to update, and no backup made for it
+(old images quiet)
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
+(old images quiet)
+exit 0, the marks of an unfinished update: 0
+no newer image: nothing to update, and no backup made for it
+(a backup)
+(the lock)
+(the update)
+(old images quiet)" ]] || { echo "a backup before an update only when something is newer:"; echo "$out"; exit 1; }
 # firewalld: a port goes into the permanent and the running configuration, one already there is
 # left alone, and nothing reloads (a reload dropped the stack network from the trusted sources and
 # the containers lost their DNS, 0.9.34); the stack's subnets, read from its quadlets, are kept
@@ -2526,7 +2578,7 @@ backup_first() { :; }; mesh_route() { :; }
 # (the old images have a test of their own: here, that an update looks at them when it ended well, and only then)
 old_images() { TIDIED=1; }
 update() {
-    UPDATE_RC=0 TIDIED=0; update_verb "$@"; exec 8>&-      # (the lock goes with each run, as with each process)
+    UPDATE_RC=0 TIDIED=0 REMEMBERED=0; update_verb "$@"; exec 8>&-      # (the lock and what it remembered go with each run, as with each process)
     (( $# )) || [[ $TIDIED == $(( UPDATE_RC == 0 )) ]] || echo "the old images: looked at ($TIDIED) after an update that ended with $UPDATE_RC"
 }
 notes() { if [[ -s $KS_WENT_BACK ]]; then cut -d' ' -f1-4,6- "$KS_WENT_BACK"; else echo "(no notes)"; fi; }
