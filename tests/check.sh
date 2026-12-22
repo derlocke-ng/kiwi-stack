@@ -872,7 +872,8 @@ done
 [[ $(ab podman 'bundle; KS_STACK_RUNTIME=docker; go podman "$W/here"' | head -n 1) == "say: kn-immich moves to docker, which takes its image anew" ]]
 # with auto_update off a container whose name stands for a newer image restarts with the apply (podman); one that waits does not
 [[ $(ab podman 'KS_STACK_AUTO_UPDATE=off; bundle; have immich:3 i3b; have immich-pg:14 p14b; KS_KEPT=(kn-immich-db); systemctl() { :; }; podman() { if [[ $1 == container ]]; then cut -d" " -f1 "$W/ctr.${*: -1}"; else engine "$@"; fi; }
-ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "kn-immich
+ks_stack_images_now; echo "${KS_IMAGES_MOVED[*]}"; KS_STACK_AUTO_UPDATE=registry; ks_stack_images_now; echo "on: ${KS_IMAGES_MOVED[*]}"') == "say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-immich
+kn-immich
 on: " ]]
 # held restarts: a backup now, for a machine that restarts by itself, and another one with `kiwi-stack held`, each app for itself
 [[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
