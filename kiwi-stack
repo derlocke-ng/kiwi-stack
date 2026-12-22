@@ -261,7 +261,9 @@ leave_first() {   # before an update (remember_images first): when the VPN serve
     [[ ${STACK_NAMES_VIEW:-} == master\ * ]] || return 0
     if [[ $STACK_RUNTIME == podman ]]; then
         while read -r unit state; do
-            if [[ $state == pending ]] && leans "${unit%.service}"; then "$0" leave || true; return 0; fi
+            # (one whose unit names its image otherwise than its container, RENAMED: podman asks by the container's name. It is
+            # said when it restarts: update_one_by_one)
+            if [[ $state == pending && -z ${RENAMED[${unit%.service}]:-} ]] && leans "${unit%.service}"; then "$0" leave || true; return 0; fi
         done < <(podman auto-update --dry-run --format '{{.Unit}} {{.Updated}}' 2>/dev/null || true)
     else
         for s in "${!WAS_REF[@]}"; do
@@ -498,8 +500,19 @@ wait_well() {   # MODE NAME...
 WENT_BACK=${KS_WENT_BACK:-/var/lib/kiwi-server/update-went-back}
 KEEP_TAG=localhost/kiwi-stack-before
 GOBACK_LABEL='{{index .Config.Labels "kiwi.update.go-back"}}'
-declare -A WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=()
+declare -A WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=() RENAMED=()
 UPDATE_RC=0      # the update's exit: not 0 when it failed, or left a container that is not well
+# The image name NAME starts with next: the one its unit names (podman), else REF, the one its container was made with.
+# They differ after an apply that changed nothing of a unit but that name, to another name of the image its container runs:
+# nothing restarted then (lib.sh, ks_stack_images_now), and the container carries the name it was made with until it does.
+# The stack goes by the unit's name: an update asks the registry for it, and a go-back points it at the earlier image.
+starts_as() {   # NAME REF
+    local q=''
+    if [[ $STACK_RUNTIME == podman ]]; then
+        q=$(sed -n 's/^Image=//p' "${KS_QUADLET_DIR:-/etc/containers/systemd}/$1.container" 2>/dev/null | head -n 1) || true
+    fi
+    echo "${q:-$2}"
+}
 note_of() { awk -v n="$1" '$1 == n' "$WENT_BACK" 2>/dev/null | head -n 1; }
 note_write() {   # NAME REF NEW OLD KIND WHY...: in place of the note NAME had
     mkdir -p "${WENT_BACK%/*}"
@@ -516,16 +529,18 @@ went_back_drop() {   # NAME: its note goes, and with a kept one the tag that kep
     return 0
 }
 remember_images() {   # [NAME...]: before an update, each running container's image, its image name, health and choice
-    local s id ref gb hs seen cid started n r old kind line lines=() field='{{.Config.Image}}'
+    local s id ref made gb hs seen cid started n r old kind line lines=() field='{{.Config.Image}}'
     [[ $STACK_RUNTIME == podman ]] && field='{{.ImageName}}'
-    if (( $# == 0 )); then WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=() WAS_LIFE=() NEVER_RAN=(); set -- $STACK_SERVICES; fi
+    if (( $# == 0 )); then WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=() WAS_LIFE=() NEVER_RAN=() RENAMED=(); set -- $STACK_SERVICES; fi
     for s in "$@"; do
-        id='' ref='' gb='' hs=''
-        IFS='|' read -r id ref gb <<<"$(ctr container inspect -f "{{.Image}}|$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
+        id='' made='' gb='' hs=''
+        IFS='|' read -r id made gb <<<"$(ctr container inspect -f "{{.Image}}|$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
         id=${id#sha256:}
-        [[ -n $id && -n $ref ]] || continue
+        [[ -n $id && -n $made ]] || continue
         seen=$(look "$s") || continue      # (a runtime that cannot show its health: not judged, as before)
         IFS='|' read -r _ hs _ cid started _ <<<"$seen" || true
+        ref=$(starts_as "$s" "$made")
+        if [[ $ref != "$made" ]]; then RENAMED[$s]=$made; fi
         WAS_IMAGE[$s]=$id WAS_REF[$s]=$ref WAS_GOOD[$s]=$id WAS_GOBACK[$s]=$gb WAS_HEALTH[$s]=$hs
         WAS_LIFE[$s]="${cid:--} $(epoch "$started")"
     done
@@ -626,6 +641,7 @@ may_go_back() {
         [[ -n $s ]] || continue
         ref='' gb=''
         IFS='|' read -r ref gb <<<"$(ctr container inspect -f "$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
+        [[ -z $ref ]] || ref=$(starts_as "$s" "$ref")
         if [[ $ref == "${WAS_REF[$1]}" && $gb != true ]]; then return 1; fi
     done
     return 0
@@ -642,7 +658,7 @@ name_held() {   # NAME
         [[ -n $s && $s != "$1" && -z ${NEVER_NOW[$s]:-} ]] || continue
         ref='' gb=''
         IFS='|' read -r ref gb <<<"$(ctr container inspect -f "$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
-        if [[ -z $ref ]]; then ref=${WAS_REF[$s]:-} gb=${WAS_GOBACK[$s]:-}; fi
+        if [[ -z $ref ]]; then ref=${WAS_REF[$s]:-} gb=${WAS_GOBACK[$s]:-}; else ref=$(starts_as "$s" "$ref"); fi
         if [[ $ref == "${WAS_REF[$1]:-}" && $gb != true ]]; then echo "$s"; return 0; fi
     done
     return 1
@@ -1190,19 +1206,36 @@ tries() {
 # `went-back`: the disk has room, but a container went back from an image, and podman auto-update would bring that one
 # again (it asks the registry for every container that runs, with no way to leave one out): each image is pulled here
 # and compared, and the old copies are dropped at the end. A restarted container is checked before its old copy goes.
+# `renamed`: a unit names its image otherwise than its container (RENAMED). podman auto-update asks by the container's
+# name: it would miss a newer image of the unit's name, and restart the container for a newer one of the name it no longer
+# has. Such a one is asked for by its unit's name here, whatever podman's plan says of it.
 # podman's plan (it asks the registry and pulls nothing): "UNIT IMAGE pending|false" lines into FILE
 update_plan() { podman auto-update --dry-run --format '{{.Unit}} {{.Image}} {{.Updated}}' > "$1"; }
 update_one_by_one() {   # [went-back]   (remember_images first)
-    local why=${1:-tight} unit image state name plan now kind r rc=0 failed=() moved=() lines=() line
+    local why=${1:-tight} unit image state name plan now kind r rc=0 failed=() moved=() lines=() line forgiven=()
     local -A pulled=()
     plan=$(mktemp)
     tries update_plan "$plan" || rc=$?          # (a registry away: asked again, then postponed, as the whole update is)
     mapfile -t lines < "$plan"
     rm -f "$plan"
-    if (( rc )); then UPDATE_RC=$rc; return 0; fi
+    # podman's plan asks the registry by the name each container was made with. For one whose unit names its image
+    # otherwise (RENAMED) the registry may no longer have that name: "failed" for that one, and podman ends with an
+    # error. That is this one's alone, and nothing is lost: it is asked for by its unit's name below. Any other failure
+    # ends the update here, as before
+    if (( rc )); then
+        for line in "${lines[@]}"; do
+            read -r unit image state <<<"$line" || continue
+            [[ $state == failed ]] || continue
+            if [[ -n ${RENAMED[${unit%.service}]:-} ]]; then forgiven+=("${unit%.service}"); else forgiven=(); break; fi
+        done
+        if (( ! ${#forgiven[@]} )); then UPDATE_RC=$rc; return 0; fi
+        for name in "${forgiven[@]}"; do
+            echo "update: $name: the registry no longer has ${RENAMED[$name]}, the name its container was made with: asked by its unit's name"
+        done
+    fi
     for line in "${lines[@]}"; do               # the registry has the image it went back to: the other one is gone
         read -r unit image state <<<"$line" || continue
-        [[ $state == false ]] || continue
+        [[ $state == false && -z ${RENAMED[${unit%.service}]:-} ]] || continue
         read -r _ r _ _ _ kind _ <<<"$(note_of "${unit%.service}")" || true
         if [[ ${kind:-} == back && $r == "$image" ]]; then
             echo "update: ${unit%.service}: the registry has the image it went back to again: its note goes"
@@ -1211,8 +1244,9 @@ update_one_by_one() {   # [went-back]   (remember_images first)
     done
     for line in "${lines[@]}"; do
         read -r unit image state <<<"$line" || continue
-        [[ $state == pending ]] || continue
         name=${unit%.service}
+        if [[ -n ${RENAMED[$name]:-} ]]; then image=${WAS_REF[$name]} state=pending; fi
+        [[ $state == pending ]] || continue
         if [[ $why == tight ]]; then echo "update: $image (for $unit), one at a time: the disk is nearly full"; fi
         if [[ -z ${pulled[$image]:-} ]]; then
             if podman pull -q "$image" </dev/null >/dev/null; then
@@ -1224,6 +1258,7 @@ update_one_by_one() {   # [went-back]   (remember_images first)
         fi
         now=$(image_id "$image" || true)
         if [[ ${pulled[$image]} == new && ( -z $now || $(runs_image "$name") != "$now" ) ]]; then
+            if [[ -n ${RENAMED[$name]:-} ]] && leans "$name"; then "$0" leave </dev/null || true; fi      # (leave_first left it out)
             if ! systemctl restart "$unit" </dev/null; then UPDATE_RC=1; NEVER_RAN[$name]=1; fi   # (judged below: it never ran)
             if [[ $why == tight ]]; then check_updated "$name" </dev/null; else moved+=("$name"); fi
         fi
@@ -1253,6 +1288,7 @@ update_podman() {
     leave_first
     if tight; then podman image prune -f >/dev/null 2>&1 || true; update_one_by_one; return 0; fi
     if awk '$6 == "back" {f = 1} END {exit !f}' "$WENT_BACK" 2>/dev/null; then update_one_by_one went-back; return 0; fi
+    if (( ${#RENAMED[@]} )); then update_one_by_one renamed; return 0; fi
     # podman puts the old image back by itself when a unit does not start on the new one (it never ran on it: nothing
     # can have changed data): "rolled back" in its report (a word podman writes with a space)
     out=$(mktemp)
