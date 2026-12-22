@@ -2983,21 +2983,25 @@ docker() {
         *HostConfig.NetworkMode*) [[ $s != kn-pihole ]] && net=drill || net=container:$(cat $d/id/kn-vpn-server); echo "$(cat $d/id/$s) $net true" ;;
         *Mounts*) case $s in kn-web) echo $d/web/f ;; kn-vpn-server) echo $d/vpn ;; esac ;;
         *config-hash*) echo "h1 i1 app:1" ;;
+        "inspect "*Config.Image*) echo "i1 $s:1" ;;
         "compose "*) echo "$s ${HASH:-h1}" ;;
-        "image "*) echo i1 ;;
+        "image "*) if [[ $s == "${NEWER:-}" ]]; then echo i2; else echo i1; fi ;;
         "restart "*) echo "restart: $s" >&2 ;;
     esac
 }
 printf "#!/bin/bash\n[[ ! -e $d/refuse ]] || exit 1\necho \"up\${KS_LEFT:+, left}\"\nfor s in \$(cat $d/anew 2>/dev/null); do echo \$s-2 > $d/id/\$s; done\n" > $d/cli; chmod +x $d/cli
 eval "$(declare -f ks_docker_up | sed "s|/usr/local/bin/kiwi-stack|$d/cli|")"
 for s in "${KS_STACK_SERVICES[@]}"; do echo $s-1 > $d/id/$s; done
-net="networks:\n  a: 1\n"; compose() { printf "services:\n  x: $1\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f
+net="networks:\n  a: 1\n"; PI=1; compose() { printf "services:\n  x: $1\n  kn-pihole:\n    network_mode: \"service:kn-vpn-server\"\n    e: $PI\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f
 apply() { echo "== $1"; ks_stack_remember; "${@:2}"; ks_stack_compare; ks_stack_note_pending; if ks_docker_runs && ks_docker_up; then echo "touched: ${KS_TOUCHED[*]:-none}"; else echo "the whole stack"; fi; }
 web() { echo 2 > $d/web/f; }; vpn() { echo 2 > $d/vpn/f; }
 apply "nothing" true
 apply "a file of the web part" web
 apply "a file of the VPN server" vpn
-echo kn-vpn-server kn-pihole > $d/anew; HASH=h2 apply "a setting of the VPN server" compose 2; rm $d/anew
+echo kn-vpn-server kn-pihole > $d/anew; HASH=h2 apply "a setting of the VPN server" compose 2
+echo kn-pihole > $d/anew; PI=2; apply "a setting of the Pi-hole alone, which lives in the VPN server'"'"'s network" compose 2
+NEWER=kn-pihole:1 apply "a newer image of the Pi-hole alone" true
+echo "== the same setting, and the apply was cut off before its up"; ks_stack_remember; PI=3; compose 2; ks_stack_compare; ks_stack_note_pending; apply "the next one" true; rm $d/anew
 touch $d/refuse; apply "compose fails" true; rm $d/refuse
 net="networks:\n  a: 2\n"; apply "a network" compose 2; apply "and the apply after one that was cut off there" true
 rm $d/etc/whole-pending; touch $d/off; apply "a stack that does not run" true
@@ -3019,6 +3023,19 @@ touched: kn-vpn-server kn-pihole
 leave: kn-vpn-server
 up, left
 touched: kn-vpn-server kn-pihole
+== a setting of the Pi-hole alone, which lives in the VPN server's network
+leave: kn-pihole
+up, left
+touched: kn-pihole
+== a newer image of the Pi-hole alone
+leave: kn-pihole
+up, left
+touched: kn-pihole
+== the same setting, and the apply was cut off before its up
+== the next one
+leave: kn-pihole
+up, left
+touched: kn-pihole
 == compose fails
 warn: docker compose up did not end well: the whole stack stops and starts
 the whole stack

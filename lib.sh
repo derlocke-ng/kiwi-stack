@@ -1210,7 +1210,7 @@ ks_log_open() {
 
 # ---- what an apply changed, so a running stack restarts only that (problem 55) ------------
 KS_QUADLET_DIR=${KS_QUADLET_DIR:-/etc/containers/systemd}
-declare -gA KS_BEFORE=() KS_BEFORE_NAMELESS=() KS_BEFORE_NAMES=() KS_BEFORE_IMAGELESS=()
+declare -gA KS_BEFORE=() KS_BEFORE_NAMELESS=() KS_BEFORE_NAMES=() KS_BEFORE_IMAGELESS=() KS_BEFORE_PARTS=()
 KS_CHANGED=()
 KS_NAMES_ONLY=()        # quadlets that changed in nothing but the names they give their container
 KS_IMAGE_ONLY=()        # quadlets that changed in nothing but the name of their image (and those names)
@@ -1251,6 +1251,10 @@ ks_stack_remember() {   # the files and quadlets as they are before the apply wr
         [[ -f ${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q ]] && KS_BEFORE[${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q]=$(sha256sum < "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q")
     done
     KS_BEFORE_NETWORKS=$(ks_compose_networks)
+    KS_BEFORE_PARTS=()
+    if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then
+        for q in "${KS_STACK_SERVICES[@]}"; do KS_BEFORE_PARTS[$q]=$(ks_app_unit here docker "$KS_STACK_DIR" "$q"); done
+    fi
     KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=(); KS_BEFORE_IMAGELESS=()
     local p
     for q in "${KS_STACK_QUADLETS[@]}"; do
@@ -1559,10 +1563,13 @@ ks_stack_restart_due() {        # what changed now, and what an earlier run did 
 }
 
 ks_docker_changed_services() {  # docker: the containers that mount a file that changed, by what they were made with
-    # (another setting, image, port or environment file is compose's: it makes that container anew)
+    # (another setting, image, port or environment file is compose's: it makes that container anew. One that lives in
+    # another's network is named for its own part of the file too: compose's hash of it cannot be asked for beforehand
+    # (ks_docker_made_anew), and a master's names lead away before its Pi-hole goes)
     local svc src p hit
     for svc in "${KS_STACK_SERVICES[@]}"; do
-        hit=0
+        hit=0 p=$(ks_app_unit here docker "$KS_STACK_DIR" "$svc")
+        if [[ -n ${KS_BEFORE_PARTS[$svc]:-} && $p != "${KS_BEFORE_PARTS[$svc]}" ]] && grep -Eq "^    network_mode: [\"']?service:" <<<"$p"; then hit=1; fi
         while IFS= read -r src; do
             [[ $src == /* ]] || continue
             for p in "${KS_CHANGED[@]}" "${KS_TLS_CHANGED[@]}"; do
@@ -3432,7 +3439,11 @@ ks_docker_made_anew() { # SERVICE: will `compose up` make this container anew? (
     has=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}} {{.Image}} {{.Config.Image}}' "$1" 2>/dev/null) || return 1
     want=$(docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile kiwi-leased config --hash "$1" 2>/dev/null | awk '{print $2}') || true
     [[ -z $want || $want == "${has%% *}" ]] || return 0
-    read -r _ has want <<<"$has"
+    ks_docker_newer_image "$1"
+}
+ks_docker_newer_image() { # SERVICE: does the name of its image stand for another one than it runs?
+    local has want
+    read -r has want < <(docker inspect -f '{{.Image}} {{.Config.Image}}' "$1" 2>/dev/null) || return 1
     want=$(docker image inspect -f '{{.Id}}' "$want" 2>/dev/null) || return 1
     [[ $want != "$has" ]]
 }
@@ -3445,7 +3456,7 @@ ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack
     # a master's names lead to the other one before its VPN server or its DNS goes
     for s in "$KS_STACK_PREFIX-vpn-server" "$KS_STACK_PREFIX-pihole"; do
         [[ -n ${was[$s]:-} && ${was[$s]} != - ]] || continue
-        if [[ " ${due[*]} " == *" $s "* ]] || { [[ $(ks_docker_look "$s") != *" container:"* ]] && ks_docker_made_anew "$s"; }; then
+        if [[ " ${due[*]} " == *" $s "* ]] || if [[ $(ks_docker_look "$s") == *" container:"* ]]; then ks_docker_newer_image "$s"; else ks_docker_made_anew "$s"; fi; then
             ks_stack_leave "$s"; left=1; break
         fi
     done
