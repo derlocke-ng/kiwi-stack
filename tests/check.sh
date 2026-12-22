@@ -688,8 +688,17 @@ echo "after a cut-off run, another image: ${KS_IMAGES_MOVED[*]}"
 # one that restarts anyway (a file it mounts changed) is not judged, and is not restarted twice
 ks_stack_remember; name kn-control registry.example/control:2; ks_stack_compare; ks_stack_note_pending
 ks_stack_images_now kn-control; echo "due already, another image: ${KS_IMAGES_MOVED[*]:-none}"
+# auto_update off: the apply is how images change, and it pulled the newer ones under the names they had. A container that
+# runs an earlier one restarts, whether its unit changed or not; one that does not run is not started for it, and one that
+# is due anyway is not named twice. With auto_update on that is for kiwi-stack update, which makes its backup first
+name kn-app app:1; ks_stack_remember; ks_stack_compare; ks_stack_note_pending; rm -f "$KS_PENDING"
+ks_stack_images_now; echo "on, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}"
+KS_STACK_AUTO_UPDATE=off
+ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING" 2>/dev/null || true)"
+rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
 # docker: nothing to judge (every apply starts its stack from nothing there)
-KS_STACK_RUNTIME=docker; if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
+KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
+if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
 [[ $out == "changed: kn-both.container; image name only: kn-control.container kn-app.container kn-new.container kn-named.container kn-down.container; names only: kn-named.container
 noted: kn-app kn-control kn-down kn-named kn-new 
 due: kn-both
@@ -698,7 +707,12 @@ say: left as they run, their image has another name and is the same: kn-control 
 another image: kn-app kn-down kn-new; noted still: no; to restart: kn-app kn-both kn-down kn-new 
 say: left as they run, their image has another name and is the same: kn-control
 after a cut-off run, another image: kn-app
-due already, another image: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
+due already, another image: none
+on, newer under the same name: none
+say: a newer image under the name they had (auto_update is off, so this apply brings it): kn-new
+off, newer under the same name: kn-new; to restart: kn-new 
+off, due already: none
+docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
 # A file that is there already as it should be is left alone (the same inode: a container has it
 # mounted), one whose content or mode differs is replaced; a unit that did not change costs no
