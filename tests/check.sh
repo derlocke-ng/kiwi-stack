@@ -2563,6 +2563,7 @@ done
 # ID, never by force. What a container uses, what a container of the stack ran before and what a note names stays: a
 # release built anew under the same name leaves the image before without a name, and that one is still there to go back
 # to. On a nearly full disk more goes, and it says so. The stand-in is the one of the old images above.
+shellcheck -S warning tests/old-images-podman.sh
 sed -n '1,/^tidy() {/p' "$tmp/old.sh" > "$tmp/nameless.sh"
 cat >> "$tmp/nameless.sh" <<'EOF'
 left() { awk '{print $1}' "$F/images" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//'; }

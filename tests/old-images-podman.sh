@@ -11,6 +11,8 @@
 # not this drill's subject. How full the disk is, too: 40 %, then 80 %.
 # Not tried here: a name by its digest only (podman tag takes none), and docker.
 # Ends with 1 when an image went that must stay, or stayed that must go. Not part of tests/check.sh: it needs podman.
+# (what is set here is read by the part of kiwi-stack that is evaluated below)
+# shellcheck disable=SC2034
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/kiwi-stack-images.XXXXXX") || exit 2
@@ -49,7 +51,6 @@ STACK_IMAGES="$C docker.io/library/nginx:1-alpine registry.example/db:16"
 declare -A WAS_IMAGE=()
 podman() { P "$@"; }
 WELL=0 USE=40
-# shellcheck disable=SC2034     # (read by old_images)
 verify() { STILL_STARTING=0; return "$WELL"; }
 df() { if [[ "$*" == *pcent* ]]; then printf 'Use%%\n %s%%\n' "$USE"; else command df "$@"; fi; }
 logger() { :; }
