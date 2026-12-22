@@ -2594,14 +2594,15 @@ image c7 100000000; known c7 registry.example/app/control:2
 echo c5 > "$F/named-since"; echo c6 > "$F/refuse"; tidy quiet; echo "left: $(left)"; rm "$F/named-since" "$F/refuse"; tidy quiet >/dev/null
 echo "-- the disk is nearly full, and it is not once the old images are gone: the one a container ran before stays"
 image c8 500000000 registry.example/app/control:2.0.0; echo 78 > "$F/use"; tidy quiet; echo "left: $(left)"
-echo "-- still nearly full: the image each container ran before goes too, with a name or without; what a note names stays"
+echo "-- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays"
 image n2 50000000 docker.io/library/nginx:1.27; sed -i 's/^kn-web n1/kn-web n2/' "$F/containers"; STACK_IMAGES=${STACK_IMAGES/nginx:1-alpine/nginx:1.27}
-printf '%s\n' "ran kn-control c4 c3" "ran kn-web n2 n1" > "$KS_IMAGES_STATE"; echo 80 > "$F/use"
-tidy quiet; echo "left: $(left)"; grep '^ran' "$KS_IMAGES_STATE"
+printf '%s\n' "ran kn-control c4 c3" "ran kn-web n2 n1" > "$KS_IMAGES_STATE"
+for u in 74 75 89 90; do echo "$u" > "$F/use"; echo "$u %:"; tidy quiet; echo "left: $(left)"; done; grep '^ran' "$KS_IMAGES_STATE"
 echo "-- nearly full, and a container is not well: the old images go all the same, the ones they ran before stay"
 image c9 100000000 registry.example/app/control:2; sed -i 's/^kn-control c4/kn-control c9/; s/^c4 \([0-9]*\) .*/c4 \1 /' "$F/containers" "$F/images"
 known c4 registry.example/app/control:2; image c0 100000000; known c0 registry.example/app/control:2
-WELL=1; tidy quiet; WELL=0; echo "left: $(left)"; echo 40 > "$F/use"
+WELL=1; for u in 74 75; do echo "$u" > "$F/use"; echo "$u %:"; tidy quiet; echo "left: $(left)"; done
+echo 95 > "$F/use"; echo "95 %:"; tidy quiet; WELL=0; echo "left: $(left)"; echo 40 > "$F/use"
 echo "-- a name of their own that somebody gave it once, and a name by its digest only"
 image m1 10000000; known m1 registry.example/app/control:2 localhost/mine:1; image p1 10000000 registry.example/app/control@sha256:abc
 tidy quiet; echo "left: $(left)"
@@ -2631,8 +2632,16 @@ old images removed: registry.example/app/control 2.0.0
 1 old image(s) removed: 500 MB more room for images
 (journal) 1 old image(s) removed: 500 MB more room for images
 left: b1 c3 c4 d1 n1 o1 u1 z1
--- still nearly full: the image each container ran before goes too, with a name or without; what a note names stays
-the disk under the images is 80% full: the image each container ran before goes too
+-- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays
+74 %:
+left: b1 c3 c4 d1 n1 n2 o1 u1 z1
+75 %:
+left: b1 c3 c4 d1 n1 n2 o1 u1 z1
+89 %:
+left: b1 c3 c4 d1 n1 n2 o1 u1 z1
+90 %:
+the disk under the images is 90% full: the images that kn-control kn-web ran before are removed, going back to the earlier version is no longer possible for them
+(journal) the disk under the images is 90% full: the images that kn-control kn-web ran before are removed, going back to the earlier version is no longer possible for them
 old images removed: nginx 1-alpine
 old images without a name removed: registry.example/app/control c3
 2 old image(s) removed: 150 MB more room for images
@@ -2642,10 +2651,16 @@ ran kn-control c4
 ran kn-web n2
 ran kn-db d1
 -- nearly full, and a container is not well: the old images go all the same, the ones they ran before stay
-the disk under the images is 79% full: old images go although not every container is running and healthy
+74 %:
+old images stay for now: not every container is running and healthy
+left: b1 c0 c4 c9 d1 n2 o1 u1 z1
+75 %:
+the disk under the images is 75% full: old images go although not every container is running and healthy
 old images without a name removed: registry.example/app/control c0
 1 old image(s) removed: 100 MB more room for images
 (journal) 1 old image(s) removed: 100 MB more room for images
+left: b1 c4 c9 d1 n2 o1 u1 z1
+95 %:
 left: b1 c4 c9 d1 n2 o1 u1 z1
 -- a name of their own that somebody gave it once, and a name by its digest only
 EOF

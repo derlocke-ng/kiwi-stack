@@ -8,7 +8,7 @@
 #   tests/old-images-podman.sh [DIR]   the store is made in a new folder under DIR (default: $TMPDIR, else /tmp) and
 #                                      removed at the end. The images are a few bytes each, made here (podman import).
 # The containers are made and never started, and their health is a stand-in (all well, or not): what a check says is
-# not this drill's subject. How full the disk is, too: 40 %, then 80 %.
+# not this drill's subject. How full the disk is, too: 40 %, then 89 %, then 90 %.
 # Not tried here: a name by its digest only (podman tag takes none), and docker.
 # Ends with 1 when an image went that must stay, or stayed that must go. Not part of tests/check.sh: it needs podman.
 # (what is set here is read by the part of kiwi-stack that is evaluated below)
@@ -82,8 +82,10 @@ echo "   stay: c3 (the control service ran it before), b1 (a note names it), u1 
 echo "   o0 o1 (another repository), m1 (it had a name of somebody's own), z1 (never named)"
 echo "3. podman refuses one a container was made from, by its ID too:"
 if P rmi "${ID[u1]}" > "$work/said" 2>&1; then echo "   WRONG: it removed it"; rc=1; else echo "   $(head -c 150 "$work/said" | head -n 1)"; fi
-echo "4. the disk 80 % full, all well: the image the control service ran before goes too (c3)"
-USE=80; old_images quiet | sed 's/^/   /'
+echo "4. the disk 89 % full, all well: the image the control service ran before stays (c3); at 90 % it goes too"
+USE=89; old_images quiet | sed 's/^/   /'
+is before "b1 c3 c4 d1 m1 n1 o0 o1 u1 z1"
+USE=90; old_images quiet | sed 's/^/   /'
 is tight "b1 c4 d1 m1 n1 o0 o1 u1 z1"
 echo "   $(grep '^ran kn-control' "$KS_IMAGES_STATE" | sed "s/${ID[c4]}/c4/")"
 echo "old-images-podman: $([ $rc = 0 ] && echo passed || echo FAILED)"
