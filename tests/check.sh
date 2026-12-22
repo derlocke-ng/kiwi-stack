@@ -3077,7 +3077,7 @@ docker() {
         "restart "*) echo "restart: $s" >&2 ;;
     esac
 }
-printf "#!/bin/bash\n[[ ! -e $d/refuse ]] || exit 1\necho \"up\${KS_LEFT:+, left}\"\nfor s in \$(cat $d/anew 2>/dev/null); do echo \$s-2 > $d/id/\$s; done\n" > $d/cli; chmod +x $d/cli
+printf "#!/bin/bash\n[[ ! -e $d/refuse ]] || exit 1\necho \"up\${KS_LEFT:+, left}\"\nfor s in \$(cat $d/anew 2>/dev/null); do echo \"\$(cat $d/id/\$s)+\" > $d/id/\$s; done\n" > $d/cli; chmod +x $d/cli
 eval "$(declare -f ks_docker_up | sed "s|/usr/local/bin/kiwi-stack|$d/cli|")"
 for s in "${KS_STACK_SERVICES[@]}"; do echo $s-1 > $d/id/$s; done
 net="networks:\n  a: 1\n"; PI=1; compose() { printf "services:\n  x: $1\n  kn-pihole:\n    network_mode: \"service:kn-vpn-server\"\n    e: $PI\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f
