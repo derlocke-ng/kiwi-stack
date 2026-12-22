@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.84 — the weekly update emptied means never
 
 - **Weekly image update emptied means never:** the timer of a machine that had one stayed, and it went on updating every week. The timer goes now, and a retry that waits.
 
