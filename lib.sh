@@ -1448,8 +1448,14 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
+    # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too)
+    [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
+        [[ " ${noted[*]} ${KS_KEPT[*]} $* " != *" $svc "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
+        img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
+        if [[ -n $(ks_image_id podman "$img") ]] && ! ks_stack_runs_image "$svc" "$img"; then KS_IMAGES_MOVED+=("$svc"); fi
+    done
     for svc in "${noted[@]}"; do
-        [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* " != *" $svc "* ]] || continue
+        [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* ${KS_KEPT[*]} " != *" $svc "* ]] || continue
         img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
         if ks_stack_runs_image "$svc" "$img"; then quiet+=("$svc"); else KS_IMAGES_MOVED+=("$svc"); fi
     done
@@ -1515,6 +1521,7 @@ ks_stack_note_pending() {
         install -d -m 0755 "$(dirname "$(ks_pending_units)")"; : > "$(ks_pending_units)"
     fi
     mapfile -t all < <(ks_stack_restart_due)
+    all+=("${KS_KEPT_DUE[@]}")
     if (( ${#all[@]} )); then
         printf '%s\n' "${all[@]}" > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
     fi
@@ -1526,7 +1533,7 @@ ks_stack_note_pending() {
 # (the agent runs it in the window, or at once when a person says so). True when they are held.
 ks_stack_hold() { # SERVICE...
     [[ ${KS_HOLD_RESTARTS:-0} == 1 ]] && (( $# )) || return 1
-    printf '%s\n' "$@" | sort -u > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
+    printf '%s\n' "$@" "${KS_KEPT_DUE[@]}" | sort -u > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
     ks_say "held for the update window: $* (kiwi-stack held restarts them now)"
     KS_HELD=1
     return 0
@@ -1550,9 +1557,15 @@ ks_stack_restart_due() {        # what changed now, and what an earlier run did 
     due=$(ks_stack_changed_services; if [[ -f $KS_PENDING ]]; then cat -- "$KS_PENDING"; fi)
     [[ -n $due ]] || return 0
     while IFS= read -r svc; do
-        if [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* ]]; then echo "$svc"; fi
+        # (of an app that waits for its backup: what an earlier apply left due stays due, ks_stack_restarted)
+        if [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " ${KS_KEPT[*]} " != *" $svc "* ]]; then echo "$svc"; fi
     done < <(printf '%s\n' "$due" | sort -u)
     return 0
+}
+
+ks_stack_restarted() {      # nothing is due any more, but what an earlier apply left due of an app that waits for its backup
+    if (( ${#KS_KEPT_DUE[@]} )); then printf '%s\n' "${KS_KEPT_DUE[@]}" > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
+    else rm -f "$KS_PENDING"; fi
 }
 
 ks_stack_changed_services() {   # the containers whose quadlet, or a file they mount or read, changed
@@ -1984,6 +1997,245 @@ ks_stack_preflight() {
     done
 }
 
+# ---- a new version of an app comes after a backup of it ----------------------------------------------------------------
+# The first start of a new version may change an app's data, and no older one opens it any more (Immich 3 to 4). So an app
+# whose containers get another image is backed up first, each app for itself. When that backup fails, the app stays on the
+# version it runs, with the files it has (ks_stack_keep_app); the rest of the apply goes on, and it fails at its end, naming
+# the app. A failed backup never counts as one, however fresh the last good one is.
+# KIWI_NO_BACKUP_FOR="APP...": these without a backup, this once (a person said so); KIWI_UPDATE_NO_BACKUP=1: none at all.
+# What the backup holds is asked of the script on the machine: SERVICES[app]="its containers".
+KS_WAITS=()             # "APP|WHY": the apps that wait for a backup of theirs that works
+KS_KEPT=()              # their containers
+KS_KEPT_DUE=()          # those of them an earlier apply left to restart: due again once the app goes on
+KS_ASKED=()             # images whose newer copy was asked for before the files (ks_stack_pull leaves them)
+declare -gA KS_RAN=()   # container -> "ID NAME" of the image it runs, or would start from
+KS_WAITING=${KS_WAITING:-/etc/kiwi-server/backup-waits}         # "APP SINCE WHY": for kiwi-stack status
+
+ks_content() { # KEY: the generator's file, on stdout
+    if [[ -n ${KS_FILES[$1]+there} ]]; then printf '%s' "${KS_FILES[$1]}" | base64 -d
+    elif ks_has_file "$1"; then cat -- "$(ks_bundle_path "$1")"; fi
+}
+# SERVICE's part of a compose file on stdin, as kiwi-modules writes it (two spaces before its name); without a name the networks
+ks_compose_part() { awk -v s="${1:-}" '/^[^ #]/ {top = $0; on = 0} top == "networks:" && s == "" {print} top == "services:" && /^  [^ #]/ {on = ($0 == "  " s ":")} on'; }
+ks_app_unit() { # here|bundle RUNTIME DIR SERVICE: what makes this container, installed in DIR or in the bundle: its quadlet, or its part of the compose file
+    case $1:$2 in
+        here:podman) cat -- "$KS_QUADLET_DIR/$4.container" 2>/dev/null ;;
+        here:*) ks_compose_part "$4" < "$3/docker-compose.yml" 2>/dev/null ;;
+        bundle:podman) ks_content "quadlet/$4.container" ;;
+        *) ks_content stack/docker-compose.yml | ks_compose_part "$4" ;;
+    esac || true
+}
+ks_unit_image() { sed -n -e 's/^Image=//p' -e 's/^    image: //p' | tr -d "\"'" | head -n 1 || true; }      # (of ks_app_unit, on stdin)
+ks_image_id() { # RUNTIME IMAGE: "" when it is not on this machine
+    local id
+    id=$("$1" image inspect --format '{{.Id}}' "$2" 2>/dev/null | head -n 1) || true
+    echo "${id#sha256:}"
+}
+ks_same_name() { [[ ${1#docker.io/} == "${2#docker.io/}" || ${1#docker.io/library/} == "${2#docker.io/library/}" ]]; }
+
+# With auto_update off an apply brings newer images under the same names (ks_stack_pull). Those of an app with a backup are
+# asked for before the files are written: whether it gets a new version is known then
+ks_ask_newer() { # IMAGE
+    [[ ${KS_STACK_AUTO_UPDATE:-registry} != registry && ${KS_STACK_ONLY:-0} != 1 && " ${KS_ASKED[*]} " != *" $1 "* ]] || return 0
+    KS_ASKED+=("$1")
+    if ks_pull_image "$1"; then ks_went_back_stays "$1"; else ks_warn "cannot pull $1: going on with the copy this machine has"; fi
+}
+ks_gets_newer() { # RUNTIME DIR SERVICE: does this container come back on another image? KS_RAN: the one it runs now
+    local rt=$1 svc=$3 unit want id name now
+    unit=$(ks_app_unit here "$@"); [[ -n $unit ]] || return 1               # not on this machine yet
+    ! grep -Eq "kiwi\.update\.go-back[=:] ?[\"']?true" <<<"$unit" || return 1    # it keeps nothing a new version would change
+    want=$(ks_app_unit bundle "$KS_STACK_RUNTIME" "$KS_STACK_DIR" "$svc" | ks_unit_image)
+    name=$(ks_unit_image <<<"$unit")
+    id=$("$rt" container inspect --format '{{.Image}} {{.Config.Image}}' "$svc" 2>/dev/null | head -n 1) || true
+    if [[ -n ${id// } ]]; then name=${id#* }; id=${id%% *}; id=${id#sha256:}; else id=$(ks_image_id "$rt" "$name"); fi
+    KS_RAN[$svc]="${id:--} $name"
+    [[ -n $want ]] || { ks_say "$svc goes with the new version of its app"; return 0; }
+    # another runtime takes every image anew, the newest its name stands for
+    [[ $rt == "$KS_STACK_RUNTIME" ]] || { ks_say "$svc moves to $KS_STACK_RUNTIME, which takes its image anew"; return 0; }
+    now=$(ks_image_id "$rt" "$want")
+    if [[ -n $now ]]; then
+        ks_ask_newer "$want"; now=$(ks_image_id "$rt" "$want")
+        [[ -z $id || $now != "$id" ]] || return 1                           # the image it runs, whatever it is called
+        # (the same name, and auto_update on: only kiwi-stack update brings a newer one, after a backup of its own)
+        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ks_same_name "$name" "$want"; then return 1; fi
+    fi
+    ks_say "$svc gets another image: $name${id:+ (${id:0:12})} goes, $want${now:+ (${now:0:12})} comes"
+}
+
+ks_stack_backup_first() { # [RUNTIME DIR]: what the stack moves away from (nothing can stay as it is then)
+    local rt=${1:-$KS_STACK_RUNTIME} dir=${2:-$KS_STACK_DIR} note=${KS_PENDING%/*}/backup-pending script app list svc out why due=()
+    local -A of=()
+    script=$dir/kiwi/backup.sh
+    rm -f "$note"
+    [[ -x $script && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || { rm -f "$KS_WAITING"; return 0; }
+    while read -r app list; do
+        [[ " ${KS_STACK_MODULES[*]} " == *" $app "* ]] || continue          # it leaves the machine: its data stays as it is
+        for svc in $list; do
+            if [[ " ${KS_STACK_READY[*]:-} " != *" $svc "* ]] && ks_gets_newer "$rt" "$dir" "$svc"; then due+=("$app"); of[$app]=$list; break; fi
+        done
+    done < <(sed -n 's/^SERVICES\[\([a-z0-9-]*\)\]="\(.*\)"$/\1 \2/p' "$script")
+    (( ${#due[@]} )) || { rm -f "$KS_WAITING"; return 0; }
+    if [[ ! -f $dir/kiwi/backup/last-success ]]; then
+        ks_warn "no backup has worked on this machine yet: no backup before the new version of ${due[*]}"
+        rm -f "$KS_WAITING"; return 0
+    fi
+    KS_KEEP_TMP=$(mktemp -d); out=$KS_KEEP_TMP/said         # (root's alone: what is worked on there holds the stack's secrets)
+    install -d -m 0755 "${note%/*}"
+    for app in "${due[@]}"; do
+        if [[ " ${KIWI_NO_BACKUP_FOR:-} " == *" $app "* ]]; then ks_warn "$app gets its new version without a backup, as asked"; continue; fi
+        ks_say "a backup of $app first"
+        if "$script" backup "$app" </dev/null 2>&1 | tee "$out"; then
+            # restarted in the update window (KS_HOLD_RESTARTS): `kiwi-stack held` makes another one right before. This one is
+            # for a machine that restarts by itself until then: the app starts with its new version there
+            [[ ${KS_HOLD_RESTARTS:-0} != 1 ]] || echo "$app ${of[$app]}" >> "$note"
+            continue
+        fi
+        why=$(grep . "$out" | tail -n 1 | tr -d '\r|' | cut -c1-200) || true
+        # shellcheck disable=SC2086
+        if [[ -n ${1:-} ]] || ! ks_stack_keep_app "$app" ${of[$app]}; then
+            rm -rf "$KS_KEEP_TMP"
+            ks_die "the backup before the new version of $app failed (its own words above), and this apply cannot leave $app as it is:" \
+                   "the container runtime, the stack's folder or its network change with it, or an earlier apply broke off half way." \
+                   "The stack was not touched: every service runs as before. Repair the backup and apply again, or without one, this once: KIWI_NO_BACKUP_FOR=$app"
+        fi
+        KS_WAITS+=("$app|${why:-it gave no reason}")
+        # (its restart is due since an earlier apply: `kiwi-stack held` still makes a backup before it)
+        for svc in ${of[$app]}; do if [[ " ${KS_KEPT_DUE[*]} " == *" $svc "* ]]; then echo "$app ${of[$app]}" >> "$note"; break; fi; done
+        ks_warn "$app stays on the version it runs: the backup before its new one failed. The rest goes on"
+    done
+    rm -rf "$KS_KEEP_TMP"
+    ks_waits_noted
+}
+ks_waits_noted() { # KS_WAITING: since when an app waits stays as it was
+    local w since
+    (( ${#KS_WAITS[@]} )) || { rm -f "$KS_WAITING"; return 0; }
+    for w in "${KS_WAITS[@]}"; do
+        since=$(awk -v a="${w%%|*}" '$1 == a {print $2; exit}' "$KS_WAITING" 2>/dev/null) || true
+        echo "${w%%|*} ${since:-$(date -u +%FT%TZ)} ${w#*|}"
+    done > "$KS_WAITING.tmp" && ks_replace "$KS_WAITING.tmp" "$KS_WAITING"
+}
+ks_waits_said() {
+    local w said=''
+    for w in "${KS_WAITS[@]}"; do said+="${said:+; }${w%%|*} waits for its backup and stays on the version it runs (${w#*|})"; done
+    [[ -z $said ]] || echo "$said. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP"
+}
+ks_stack_waits() { # the end of an apply that left an app on its version (one that found more wrong names it with that)
+    (( ! ${#KS_WAITS[@]} )) || ks_not_up "$(ks_waits_said)"
+}
+
+# KS_STACK_APPS says what of the bundle is each app's: "APP|its containers|its files|its host units"; stack.env keeps the last
+# apply's (STACK_APPS). An app that stays as it is: what the bundle has of it is replaced by what is installed, and what only
+# its new version has is left out. Every later step then finds nothing changed of it. 1: this apply changes what it stands on
+ks_array_swap() { # ARRAY OUT IN: the words of OUT leave it, those of IN come in the place of the first of them
+    local -n ks_arr=$1
+    local e x done_=0 new=()
+    for e in "${ks_arr[@]}"; do
+        if [[ " $2 " != *" $e "* ]]; then new+=("$e"); continue; fi
+        (( done_ )) || for x in $3; do new+=("$x"); done
+        done_=1
+    done
+    (( done_ )) || for x in $3; do new+=("$x"); done
+    ks_arr=("${new[@]}")
+}
+ks_stack_keep_app() { # APP CONTAINER...   — the containers as the backup knows them
+    local app=$1 e i now='' was='' svc rel n img f new_s new_f new_u old_s old_f old_u out in names=()
+    shift
+    for i in "${!KS_STACK_APPS[@]}"; do [[ ${KS_STACK_APPS[$i]%%|*} != "$app" ]] || { now=${KS_STACK_APPS[$i]}; n=$i; }; done
+    [[ -n $now ]] || return 1
+    IFS='|' read -r _ new_s new_f new_u <<<"$now"
+    was=$(sed -n 's/^STACK_APPS="\(.*\)"$/\1/p' "$KS_STACK_ENV" 2>/dev/null | tr ';' '\n' | awk -F'|' -v a="$app" '$1 == a {print; exit}') || true
+    IFS='|' read -r _ old_s old_f old_u <<<"${was:-$app|$*|$new_f|$new_u}"
+    # what it stands on is as it was: the network its containers are in; and with docker what a run that broke off left (its
+    # compose file names the new image already, and docker starts the whole stack anew)
+    if [[ $KS_STACK_RUNTIME == podman ]]; then
+        for e in "${KS_STACK_QUADLETS[@]}"; do
+            [[ $e != *.network ]] || [[ $(ks_content "quadlet/$e" | sha256sum) == "$(sha256sum < "$KS_QUADLET_DIR/$e" 2>/dev/null)" ]] || return 1
+        done
+    else
+        [[ $(ks_content stack/docker-compose.yml | ks_compose_part) == "$(ks_compose_part < "$KS_STACK_DIR/docker-compose.yml")" ]] || return 1
+    fi
+    for svc in $old_s; do
+        img=$(ks_app_unit here "$KS_STACK_RUNTIME" "$KS_STACK_DIR" "$svc" | ks_unit_image)
+        [[ -n $img ]] || continue
+        names+=("$img")
+        read -r i e <<<"${KS_RAN[$svc]:-}" || true
+        [[ -n $i && $i != - ]] || continue
+        if ks_same_name "$e" "$img"; then
+            # a newer image under the same name is here (auto_update off): the name goes back to the one it runs
+            [[ $(ks_image_id "$KS_STACK_RUNTIME" "$img") == "$i" ]] || "$KS_STACK_RUNTIME" tag "$i" "$img" 2>/dev/null || return 1
+        elif [[ $KS_STACK_RUNTIME == docker ]]; then return 1; fi
+    done
+    # its images: the ones only its new version names are not fetched
+    for svc in $new_s; do ks_app_unit bundle "$KS_STACK_RUNTIME" "$KS_STACK_DIR" "$svc" | ks_unit_image; done > "$KS_KEEP_TMP/new-images"
+    f=$KS_KEEP_TMP/file
+    if [[ $KS_STACK_RUNTIME == docker ]]; then
+        # its part of the compose file as it is installed, at the end of the services
+        ks_content stack/docker-compose.yml | awk -v out=" $new_s $old_s " '/^[^ #]/ {top = $0; on = 0}
+            top == "services:" && /^  [^ #]/ {s = $1; sub(/:$/, "", s); on = index(out, " " s " ")} !on' > "$f"
+        for svc in $old_s; do ks_app_unit here docker "$KS_STACK_DIR" "$svc"; done > "$f.app"
+        awk -v app="$f.app" 'function its() {while ((getline l < app) > 0) print l; done = 1}
+            /^[^ #]/ {if (top == "services:") its(); top = $0} {print} END {if (!done) its()}' "$f" > "$f.yml"
+        docker compose -f "$f.yml" config -q >/dev/null 2>&1 || return 1
+        KS_FILES[stack/docker-compose.yml]=$(base64 -w0 < "$f.yml")
+    else
+        out='' in=''
+        for svc in $new_s; do out+=" $svc.container"; done
+        for svc in $old_s; do
+            [[ -f $KS_QUADLET_DIR/$svc.container ]] || continue
+            KS_FILES[quadlet/$svc.container]=$(base64 -w0 < "$KS_QUADLET_DIR/$svc.container"); in+=" $svc.container"
+        done
+        ks_array_swap KS_STACK_QUADLETS "$out" "$in"
+    fi
+    # the backup goes on as it is for this app: its new version may keep its data elsewhere
+    ks_content stack/kiwi/backup.sh | ks_backup_keep "$app" "$KS_STACK_DIR/kiwi/backup.sh" > "$f"
+    if [[ -s $f ]]; then
+        bash -n "$f" 2>/dev/null || return 1
+        KS_FILES[stack/kiwi/backup.sh]=$(base64 -w0 < "$f")
+    fi
+    ks_array_swap KS_STACK_SERVICES "$new_s" "$old_s"
+    for svc in $new_s; do
+        if [[ " ${KS_STACK_LEASED[*]:-} " == *" $svc "* ]]; then ks_array_swap KS_STACK_LEASED "$new_s" "$old_s"; break; fi
+    done
+    out='' in=''
+    for e in "${KS_STACK_FILES[@]}"; do if [[ " $new_f " == *" ${e%:*} "* ]]; then out+=" $e"; fi; done
+    for rel in $old_f; do
+        [[ -f $KS_STACK_DIR/$rel ]] || continue
+        KS_FILES[stack/$rel]=$(base64 -w0 < "$KS_STACK_DIR/$rel"); in+=" $rel:$(stat -c %04a "$KS_STACK_DIR/$rel")"
+    done
+    ks_array_swap KS_STACK_FILES "$out" "$in"
+    in=''
+    for e in $old_u; do
+        [[ -f $KS_SYSTEMD_DIR/$e ]] || continue
+        KS_FILES[unit/$e]=$(base64 -w0 < "$KS_SYSTEMD_DIR/$e"); in+=" $e"
+    done
+    ks_array_swap KS_STACK_UNITS "$new_u" "$in"
+    for svc in "${KS_STACK_SERVICES[@]}" "${KS_STACK_READY[@]}"; do
+        ks_app_unit bundle "$KS_STACK_RUNTIME" "$KS_STACK_DIR" "$svc" | ks_unit_image
+    done > "$KS_KEEP_TMP/still-images"
+    out=$(grep -vxFf "$KS_KEEP_TMP/still-images" "$KS_KEEP_TMP/new-images" | tr '\n' ' ') || true
+    in=''
+    for img in "${names[@]}"; do if [[ " ${KS_STACK_IMAGES[*]} $in " != *" $img "* ]]; then in+=" $img"; fi; done
+    ks_array_swap KS_STACK_IMAGES "$out" "$in"
+    KS_STACK_APPS[n]="$app|$old_s|$old_f|$old_u"
+    for svc in $old_s; do
+        KS_KEPT+=("$svc")
+        if grep -qxF -- "$svc" "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_images)" 2>/dev/null; then KS_KEPT_DUE+=("$svc"); fi
+    done
+    return 0
+}
+# The backup script on stdin, with what OLD says of APP: its containers, its folders, what is done before and after
+ks_backup_keep() { # APP OLD
+    awk -v app="$1" '
+        /^[a-z_]+\(\)/ {fn = $1}
+        {var = ""; if ($0 ~ /^[A-Z_]+\[/ && index($0, "[" app "]=")) {var = $0; sub(/\[.*/, "", var)}; arm = ($0 == "        " app ")")}
+        FNR == NR {if (var != "") said[var] = $0; if (arm) on = 1; if (on) arms[fn] = arms[fn] $0 "\n"; if ($0 == "            ;;") on = 0; next}
+        var != "" {print (var in said) ? said[var] : $0; next}
+        arm {skip = 1}
+        skip {if ($0 == "            ;;") skip = 0; next}
+        /^        \*\) / && arms[fn] != "" {printf "%s", arms[fn]}
+        {print}' "$2" -
+}
+
 ks_stack_folders() { # DIR USER   — the stack's folders in DIR: the rendered files' are root's, the data's are USER's
     local dd=$1 u=$2 d
     for d in "${KS_STACK_DIRS[@]}"; do
@@ -2019,7 +2271,7 @@ ks_stack_unpack() {
     # user, whose uid the containers that drop privileges (PUID, sftp) use.
     # An absolute directory that already exists (a mounted data disk) is left
     # exactly as it is.
-    local dd=$KS_STACK_DIR u=$KS_STACK_USER d entry rel mode unit old_rt='' old_dir='' old_services='' svc keep
+    local dd=$KS_STACK_DIR u=$KS_STACK_USER d entry rel mode unit old_rt='' old_dir='' old_services='' svc keep moved=0
     if [[ -f $KS_STACK_ENV ]]; then
         local old_seed
         old_seed=$(sed -n 's/^STACK_SEED_ID=//p' "$KS_STACK_ENV")
@@ -2044,13 +2296,15 @@ ks_stack_unpack() {
     if [[ -n $old_rt && ( $old_rt != "$KS_STACK_RUNTIME" || ( -n $old_dir && $old_dir != "$dd" ) ) ]] && [[ -x /usr/local/bin/kiwi-stack ]]; then
         # the installed kiwi-stack still speaks the old runtime and directory: take that stack
         # down before stack.env describes the new one, or both fight for the same ports
+        ks_stack_backup_first "$old_rt" "${old_dir:-$dd}"
         ks_say "the stack moves from $old_rt in $old_dir to $KS_STACK_RUNTIME in $dd — stopping the old stack first"
         /usr/local/bin/kiwi-stack stop || ks_warn "the old stack did not stop cleanly — check with podman ps / docker ps"
-        old_services=''
+        old_services='' moved=1
     fi
     # after the block above: until then a move from docker still has its stack running there
     [[ $KS_STACK_RUNTIME != podman ]] || ks_retire_docker
     ks_stack_preflight
+    (( moved )) || ks_stack_backup_first
     ks_stack_remember
     if [[ $KS_STACK_RUNTIME == podman && -n $old_services ]]; then
         # a container whose module left the stack: its quadlet goes below, the running
@@ -2149,6 +2403,7 @@ ks_stack_unpack() {
         echo "STACK_UNITS=\"${KS_STACK_UNITS[*]}\""
         echo "STACK_FILES=\"${files[*]}\""
         echo "STACK_MODULES=\"${KS_STACK_MODULES[*]}\""
+        echo "STACK_APPS=\"$(ks_stack_app_lists)\""
         echo "STACK_SEED_ID=${KS_SEED_ID:-}"
         echo "STACK_AUTO_UPDATE=${KS_STACK_AUTO_UPDATE:-registry}"
         echo "STACK_IMAGES=\"$(ks_stack_image_names)\""
@@ -2156,6 +2411,15 @@ ks_stack_unpack() {
         if [[ -n ${KS_STACK_NAMES_ASK:-} ]]; then echo "STACK_NAMES_ASK=\"$(ks_stack_names_ask)\""; fi
     } | ks_write "$KS_STACK_ENV" 0644
     ks_stack_names after
+}
+
+# What is each app's, for stack.env (ks_stack_keep_app). An entry with other characters is left out: stack.env is read by bash.
+ks_stack_app_lists() {
+    local e named=()
+    for e in "${KS_STACK_APPS[@]}"; do
+        if [[ $e =~ ^[A-Za-z0-9._/@\ -]+(\|[A-Za-z0-9._/@\ -]*){3}$ ]]; then named+=("$e"); fi
+    done
+    (IFS=';'; printf '%s' "${named[*]}")
 }
 
 # Every image name of the stack (its containers', and those its scripts run), for stack.env: kiwi-stack old-images keeps
@@ -2566,7 +2830,8 @@ ks_stack_snapshot() { # — each container of the stack now: "NAME ID STATE HEAL
                 esac
             fi
         else
-            line=$(docker container inspect -f '{{.Id}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$s" 2>/dev/null || true)
+            # (unhealthy with no check failed: only paused a moment ago, by a backup)
+            line=$(docker container inspect -f '{{.ID}} {{.State.Status}} {{if .State.Health}}{{if or (ne .State.Health.Status "unhealthy") .State.Health.FailingStreak}}{{.State.Health.Status}}{{end}}{{end}}' "$s" 2>/dev/null || true)
             [[ -n $line ]] || line="- absent"
         fi
         id='' st='' hs=''
@@ -2582,7 +2847,7 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
     return 0
 }
 ks_stack_verified() {
-    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)"
+    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)${KS_WAITS[0]:+. And $(ks_waits_said)}"
 }
 
 # After an apply that ended well, the images of the stack's own repositories that nothing needs any more go (kiwi-stack
@@ -2598,6 +2863,14 @@ ks_or_missing() { # MESSAGE   — a step failed: with an image that could not be
     ks_die "$1"
 }
 
+ks_pull_image() { # IMAGE: three tries
+    local n
+    for n in 1 2 3; do
+        "$KS_STACK_RUNTIME" pull -q "$1" >/dev/null && return 0
+        ks_warn "pull of $1 failed (try $n of 3)"; sleep $((n * 10))
+    done
+    return 1
+}
 ks_stack_pull() {
     # Every image before the first start, one after the other with retries and a
     # visible name: a target that starts a dozen cold pulls at once on a home
@@ -2606,11 +2879,11 @@ ks_stack_pull() {
     # (the weekly timer, kiwi-stack update, kiwi-server apply --update), so an apply that changes
     # a setting does not wait for every registry (the owner, 18 Nov 2026: 31 images on papaya at
     # every apply). With auto_update off the apply is how images change: then every one is asked.
-    local img n ok want=()
+    local img want=()
     KS_PULL_MISSING=()
     [[ ${#KS_STACK_IMAGES[@]} -gt 0 ]] || return 0
     for img in "${KS_STACK_IMAGES[@]}"; do
-        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ks_image_here "$img"; then
+        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry || " ${KS_ASKED[*]} " == *" $img "* ]] && ks_image_here "$img"; then
             continue
         fi
         want+=("$img")
@@ -2626,16 +2899,7 @@ ks_stack_pull() {
         ks_say "pulling ${#want[@]} images (auto_update is off: the apply brings the newer ones)"
     fi
     for img in "${want[@]}"; do
-        ok=0
-        for n in 1 2 3; do
-            if [[ $KS_STACK_RUNTIME == podman ]]; then
-                podman pull -q "$img" >/dev/null && ok=1 && break
-            else
-                docker pull -q "$img" >/dev/null && ok=1 && break
-            fi
-            ks_warn "pull of $img failed (try $n of 3)"; sleep $((n * 10))
-        done
-        if (( ! ok )); then
+        if ! ks_pull_image "$img"; then
             # a registry that is down must not stop an apply that has the image already
             if { [[ $KS_STACK_RUNTIME == podman ]] && podman image exists "$img"; } ||
                { [[ $KS_STACK_RUNTIME == docker ]] && docker image inspect "$img" >/dev/null 2>&1; }; then
@@ -3110,7 +3374,7 @@ ks_stack_apply() {
         done
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
         ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
-        (( failed )) || rm -f "$KS_PENDING"
+        (( failed )) || ks_stack_restarted
     else
         # the first apply, a stopped stack or a recreated network: everything from the start
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
@@ -3133,7 +3397,7 @@ ks_stack_apply() {
     # (for an update that made its backup while this ran: kiwi-stack update)
     mkdir -p "${KS_APPLIED%/*}" && touch "$KS_APPLIED"
     if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then
-        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?"
+        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?${KS_WAITS[0]:+ And $(ks_waits_said)}"
     fi
     ks_stack_verified
     ks_stack_old_images; ks_took ks_stack_old_images
@@ -3148,6 +3412,7 @@ ks_stack_apply() {
 ks_stack_parts() {
     [[ -x /usr/local/bin/kiwi-stack && -f $KS_STACK_ENV ]] || { ks_say "no stack here yet: the whole role instead"; return 1; }
     local restarted=0 touched=()
+    KS_STACK_ONLY=1         # (no image is asked for: ks_ask_newer)
     ks_stack_snapshot
     ks_say "only the stack changed: its names and files, and what changed restarts"
     ks_stack_hosts
@@ -3171,7 +3436,7 @@ ks_stack_parts() {
         done
         if (( ${#changed[@]} )); then ks_mesh_route_again; fi
         ks_stack_tls_reload "${changed[@]}" || failed=1      # new certificates: at once, held restarts or not
-        (( failed )) || rm -f "$KS_PENDING"
+        (( failed )) || ks_stack_restarted
     else
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
         rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
@@ -3226,6 +3491,7 @@ ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a r
     rm -f "$KS_FAILED"
     date -u +%FT%TZ > "$KS_STATE_DIR/stack.applied"
     ks_say "stack applied — log: $KS_LOG"
+    ks_stack_waits
 }
 
 # ---- base -----------------------------------------------------------------------------
@@ -3317,4 +3583,5 @@ ks_main() {
     else
         chmod 0600 "$0" 2>/dev/null || true
     fi
+    ks_stack_waits      # (last: all of it is done but that)
 }
