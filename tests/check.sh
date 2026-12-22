@@ -1324,6 +1324,60 @@ on "master"
 if KIWI_STACK_LIB=$PWD/lib.sh bash "$d/kiwi-stack" names "$d/zone.tsv" 2>/dev/null; then echo "kiwi-stack names: a bad view must fail"; exit 1; fi
 if KIWI_STACK_LIB=$d/nothing bash "$d/kiwi-stack" names "$d/zone.tsv" 2>/dev/null; then echo "kiwi-stack names without its library must fail"; exit 1; fi
 '
+# a master with a second one in use says so before it stops (lib.sh: ks_leave, ks_stay): its names lead to the other one, a
+# mark answers, it waits; back up, its own again. podman and docker, their wg and sleep are stand-ins
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+d=$KS_TMP/leave; mkdir -p "$d/bin" "$d/stack/km-pihole/names"; z=$d/zone.tsv; out=$d/stack/km-pihole/names/zone.hosts
+printf "kiwi-zone\t1\tkiwi\tgate\tgate-b\nA\tm1.kiwi\t-\t-\t-\t10.8.0.6\t10.9.0.6\n" > "$z"
+sed "s|/etc/kiwi-server/stack.env|$d/stack.env|g; s|/etc/kiwi-server/restart-pending|$d/pending|g" kiwi-stack > "$d/kiwi-stack"; chmod +x "$d/kiwi-stack"
+on() { printf "STACK_DIR=%s\nSTACK_PREFIX=km\nSTACK_RUNTIME=podman\nSTACK_SERVICES=\"km-vpn-server km-pihole km-tor\"\nSTACK_UNITS=\nSTACK_DNS_IP=\nSTACK_NAMES_VIEW=\"%s\"\n" "$d/stack" "$1" > "$d/stack.env"; }
+cat > "$d/bin/podman" <<EOF
+#!/bin/bash
+case "\$*" in
+    "exec km-vpn-server wg show all latest-handshakes") echo "wg0 KEY= \$(( \$(date +%s) - \$(cat $d/ago) ))" ;;
+    "auto-update --dry-run "*) cat $d/plan ;;
+    *) echo "podman \$*" >> $d/log ;;
+esac
+EOF
+for c in systemctl ip docker; do printf "#!/bin/bash\necho \"$c \$*\" >> %s\n" "$d/log" > "$d/bin/$c"; done
+printf "#!/bin/bash\necho \"sleep \$* names \$(sed 1d %s | tr \"\\\\n\" \" \")\" >> %s\n" "$out" "$d/log" > "$d/bin/sleep"
+chmod +x "$d"/bin/*
+export PATH=$d/bin:$PATH KIWI_STACK_LIB=$PWD/lib.sh KS_NAMES_ZONE=$z KS_LEAVING=$d/run/leaving
+ks() { : > "$d/log"; bash "$d/kiwi-stack" "$@"; }
+usual="10.8.0.6 m1.kiwi"; other="10.9.0.6 m1.kiwi 192.0.2.1 _kiwi-leaving.kiwi"
+is() { [[ $(sed 1d "$out" | tr "\n" " ") == "$1 " ]] || { echo "the names: $(cat "$out")"; exit 1; }; }
+echo 20 > "$d/ago"; on "master gate"; ks names >/dev/null; is "$usual"
+[[ $(ks leave) == *"its names lead to gate-b until it is back" ]]; is "$other"
+grep -qx "sleep 35 names $other " "$d/log"                             # it waits with the names of the other one in place
+ks names >/dev/null; is "$other"                                        # (the agent, meanwhile)
+[[ -z $(ks leave) && ! -s $d/log ]]                                     # said already: no second wait
+ks stay; is "$usual"; [[ ! -e $d/run/leaving ]]
+ks leave >/dev/null; rm "$d/run/leaving"; ks stay; is "$usual"         # the machine started again: only its disk still says it
+ks leave >/dev/null; touch -d "40 minutes ago" "$d/run/leaving"; ks names >/dev/null; is "$usual"; rm "$d/run/leaving"      # cut off
+echo 200 > "$d/ago"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; is "$usual"; echo 20 > "$d/ago"       # nobody is connected
+sed -i "1s/\tgate-b//" "$z"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; sed -i "1s/$/\tgate-b/" "$z"  # one master
+on "gateway home 192.168.1.0/24 gate 10.8.0.1"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; on "master gate"
+# stop: said and waited for before anything stops
+ks stop >/dev/null 2>&1 || true
+[[ $(grep -n "^sleep 35" "$d/log" | cut -d: -f1) -lt $(grep -n "^systemctl stop" "$d/log" | head -n 1 | cut -d: -f1) ]]; is "$other"; ks stay
+# what waited for the update window: only when the VPN server or the DNS is among it
+echo km-tor > "$d/pending"; ks held >/dev/null 2>&1 || true; ! grep -q "^sleep 35" "$d/log"
+printf "km-tor\nkm-vpn-server\n" > "$d/pending"; ks held >/dev/null 2>&1 || true
+[[ $(grep -n "^sleep 35" "$d/log" | cut -d: -f1) -lt $(grep -n "^systemctl restart" "$d/log" | head -n 1 | cut -d: -f1) ]]; is "$usual"
+grep -q "^systemctl restart km-tor.service" "$d/log"; grep -q "^systemctl restart km-vpn-server.service" "$d/log"
+# an apply: the same two (ks_stack_leave), and its end (ks_stack_stay)
+. ./lib.sh
+KS_STACK_RUNTIME=podman KS_STACK_PREFIX=km KS_STACK_DIR=$d/stack KS_STACK_NAMES_VIEW="master gate"; : > "$d/log"
+ks_stack_leave km-tor km-nginx >/dev/null; [[ ! -s $d/log ]]; ks_stack_leave >/dev/null; [[ ! -s $d/log ]]
+ks_stack_leave km-tor km-pihole >/dev/null; grep -q "^sleep 35" "$d/log"; is "$other"; ks_stack_stay; is "$usual"
+# an update: when one of the two gets another image
+block=$(sed -n "/^leans() {/p; /^leave_first() {/,/^}/p" kiwi-stack)
+printf "km-tor.service pending\nkm-pihole.service false\n" > "$d/plan"; : > "$d/log"
+upd() { ( set -euo pipefail; . "$d/stack.env"; eval "${block//\"\$0\"/\"$d/kiwi-stack\"}"; leave_first ) >/dev/null; }
+upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; grep -q "^sleep 35" "$d/log"
+'
+grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
 set -euo pipefail
@@ -1746,6 +1800,7 @@ export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not
 eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+leave_first() { :; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
 key() { printf '%s' "$1" | tr '/:@' '___'; }
