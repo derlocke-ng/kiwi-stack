@@ -320,7 +320,8 @@ set +e; (set -e; verify >/dev/null); rc=$?; set -e
     set +e
     tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
     FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
-    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    # (its end a moment ahead: made before the look, it was the second before when the clock went on in between)
+    during() { touch -d "+2 seconds" "$KS_RESTORING.ended"; verify_settled; }
     FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
     FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
     running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
