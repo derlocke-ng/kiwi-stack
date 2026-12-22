@@ -1398,6 +1398,26 @@ apply_lock() {   # again|once: again, the update is tried again later (6 h) when
     return 1
 }
 UPDATE_USAGE="usage: kiwi-stack update [--go-back NAME | --forget NAME]"
+# Has this update anything to take? A backup comes before every update ("we backup before updates"), and the backup
+# stops the apps that must stand still for it: a weekly update with nothing newer did that every week for nothing.
+# podman's plan says it: it asks the registry and pulls nothing. Whatever the plan cannot say counts as newer: no answer,
+# a line that is neither `false` nor `pending` (one it could not ask for), a container whose unit names its image
+# otherwise (podman asked by the name it was made with), a note of an earlier update. docker has no plan: its pull is
+# the question, so as before.
+# With auto_update off this update takes no image at all.
+update_due() {
+    local plan unit image state
+    [[ $STACK_RUNTIME == podman ]] || return 0
+    [[ ${STACK_AUTO_UPDATE:-registry} == registry ]] || return 1
+    [[ ! -s $WENT_BACK ]] || return 0      # (a note of an earlier update: the update looks at it, and may take it away)
+    plan=$(podman auto-update --dry-run --format '{{.Unit}} {{.Image}} {{.Updated}}' 2>/dev/null) || return 0
+    while read -r unit image state; do
+        [[ -n $unit ]] || continue
+        [[ $state == false ]] || return 0
+        [[ $(starts_as "${unit%.service}" "$image") == "$image" ]] || return 0
+    done <<<"$plan"
+    return 1
+}
 update_verb() {   # [--go-back NAME | --forget NAME]
     case ${1:-} in
         '') ;;
@@ -1408,6 +1428,13 @@ update_verb() {   # [--go-back NAME | --forget NAME]
         --go-back) apply_lock once || exit 75; go_back_by_hand "$2" || UPDATE_RC=1; return 0 ;;
         --forget) apply_lock once || exit 75; forget_note "$2" || exit 1; exit 0 ;;
     esac
+    # nothing newer: no backup, and no update either (what came meanwhile is the next update's, with its backup)
+    if ! update_due; then
+        echo "no newer image: nothing to update, and no backup made for it"
+        update_done
+        old_images quiet || true
+        return 0
+    fi
     local began; began=$(mktemp)
     backup_first || { rm -f "$began"; exit 1; }     # (before the lock: a long backup does not hold an apply back)
     apply_lock again || { rm -f "$began"; exit 75; }     # (75: kiwi-stack-update.service counts it as done; it runs again in 6 h)
