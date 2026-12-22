@@ -1004,7 +1004,7 @@ ks_stack_drop_units() {
     # A host unit the last apply installed and this one does not (a module or a
     # setting such as dns.mullvad_socks turned off) is stopped and removed:
     # kiwi-stack no longer knows it, so nothing else would ever stop it.
-    local old='' unit u keep
+    local old='' unit u keep cmd
     [[ -f $KS_STACK_ENV ]] && old=$(sed -n 's/^STACK_UNITS="\(.*\)"$/\1/p' "$KS_STACK_ENV")
     for unit in $old; do
         [[ $unit =~ ^[A-Za-z0-9@._-]+\.(service|timer|path|socket)$ ]] || continue
@@ -1012,7 +1012,15 @@ ks_stack_drop_units() {
         for u in "${KS_STACK_UNITS[@]}"; do [[ $u == "$unit" ]] && keep=1; done
         (( keep )) && continue
         ks_say "removing the host unit $unit — no module installs it any more"
-        systemctl disable --now "$unit" 2>/dev/null || true
+        if systemctl is-active -q "$unit" 2>/dev/null; then
+            systemctl disable --now "$unit" 2>/dev/null || true
+        else
+            # stopped with the stack before (kiwi-stack stop, a move to another runtime), when it was to come back: what it
+            # does once it goes for good, it does now
+            systemctl disable --now "$unit" 2>/dev/null || true
+            while read -r cmd; do bash -c "$cmd" >/dev/null 2>&1 || true; done \
+                < <(sed -n 's/^ExecStopPost=-\{0,1\}//p' "$KS_SYSTEMD_DIR/$unit" 2>/dev/null)
+        fi
         rm -f "${KS_SYSTEMD_DIR:?}/$unit"
         KS_RELOAD_DUE=1
     done
