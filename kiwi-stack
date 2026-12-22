@@ -873,8 +873,8 @@ forget_note() {   # NAME (kiwi-stack update --forget): the note goes; the next u
 # go back to.
 # On a disk that is nearly full more goes, and it says so. From 75 % on (tight): the old images also while a container is
 # not well. From 90 % on, when the other outcome is a full disk, and while all are well: the images the containers ran
-# before too. Going back to those is not possible any more then, and the line names the containers. Not earlier: 75 % is
-# normal for a machine with media.
+# before too, and the line names the containers. The one `update --go-back` uses is in a note, and stays at any level. Not
+# earlier: 75 % is normal for a machine with media.
 IMAGES_STATE=${KS_IMAGES_STATE:-/var/lib/kiwi-server/stack-images}     # "repository REPO" and "ran NAME NOW BEFORE" lines
 STILL_STARTING=0      # verify: a container's health check has not said healthy yet
 image_repo() {   # NAME: its repository, the same for both runtimes (docker lists docker.io's without that, and without library/)
@@ -1019,7 +1019,7 @@ old_images() {   # [quiet]: nothing said when there is nothing to remove (an app
                 said=''
                 for s in "${order[@]}"; do [[ -z ${pre[$s]} || -z ${gone[${pre[$s]}]:-} ]] || said+=" $s"; done
                 if [[ -n $said ]]; then
-                    said="the disk under the images is ${use}% full: the images that$said ran before are removed, going back to the earlier version is no longer possible for them"
+                    said="the disk under the images is ${use}% full: earlier images of$said are removed; the one an update's Go back uses stays"
                     echo "$said"; told=1
                     logger -t kiwi-stack "$said" 2>/dev/null || true
                 fi

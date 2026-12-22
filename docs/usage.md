@@ -235,9 +235,9 @@ says so:
   not healthy.
 - From 90 % full on, if every container is well and removing the old images did
   not bring the disk below that, the images that the containers ran before go
-  too. The output and the machine's log then name the containers for which going
-  back to the earlier version is no longer possible. An image that a note of an
-  update names still stays, so `kiwi-stack update --go-back` keeps working.
+  too. The output and the machine's log then name the containers. The image that
+  `kiwi-stack update --go-back` uses always stays: a note of the update names
+  it.
 
 kiwi-stack removes an image name by name, one without a name by its ID, and
 never by force, so podman or docker refuses an image that something uses after

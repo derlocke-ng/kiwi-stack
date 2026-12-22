@@ -2640,8 +2640,8 @@ left: b1 c3 c4 d1 n1 n2 o1 u1 z1
 89 %:
 left: b1 c3 c4 d1 n1 n2 o1 u1 z1
 90 %:
-the disk under the images is 90% full: the images that kn-control kn-web ran before are removed, going back to the earlier version is no longer possible for them
-(journal) the disk under the images is 90% full: the images that kn-control kn-web ran before are removed, going back to the earlier version is no longer possible for them
+the disk under the images is 90% full: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
+(journal) the disk under the images is 90% full: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
 old images removed: nginx 1-alpine
 old images without a name removed: registry.example/app/control c3
 2 old image(s) removed: 150 MB more room for images
