@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
@@ -320,7 +320,8 @@ set +e; (set -e; verify >/dev/null); rc=$?; set -e
     set +e
     tries verify_settled;                       (( rc == 0 && n == 1 )) || bad "nothing restored"
     FAILS=9 tries verify_settled;               (( rc == 1 && n == 1 )) || bad "a failure without a restore is one"
-    during() { touch "$KS_RESTORING.ended"; verify_settled; }
+    # (its end a moment ahead: made before the look, it was the second before when the clock went on in between)
+    during() { touch -d "+2 seconds" "$KS_RESTORING.ended"; verify_settled; }
     FAILS=1 tries during;                       (( rc == 0 && n == 2 )) || bad "one that ended meanwhile: looked at again"
     FAILS=9 tries during;                       (( rc == 1 && n == 2 )) || bad "still down after the restore: fails"
     running() { sleep 0.5 & echo $! > "$KS_RESTORING"; verify_settled; }
@@ -432,7 +433,21 @@ set -euo pipefail
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80" "192.168.30.0/24 none" "192.168.40.0/24 all" "bad x")
 out=$(ks_lan_nft 2>/dev/null)
 grep -q "^delete table inet kiwi_lan$" <<<"$out"
-grep -q "fib daddr type != local accept" <<<"$out"
+# two chains with the same rules: what is addressed to the machine itself, before a published port is rewritten
+# (prerouting), and what is sent to everybody or to an anycast address of the machine, where only its own copy passes
+# (input: on a bridge of the machine, prerouting sees the frames it only carries too)
+chain() { sed -n "/^  chain $1 {/,/^  }/p" <<<"$out"; }
+[[ $(grep -c "^  chain " <<<"$out") == 2 ]]
+chain pre | grep -q "^    type filter hook prerouting priority -160; policy accept;$"
+chain pre | grep -q "^    fib daddr type != local accept$"
+chain everybody | grep -q "^    type filter hook input priority -160; policy accept;$"
+chain everybody | grep -q "^    fib daddr type != { broadcast, multicast, anycast } accept$"
+[[ $(chain pre | sed "1,/^    fib daddr type != local accept$/d") == "$(chain everybody | sed "1,/^    fib saddr type local accept$/d")" ]]
+# what the machine sends to everybody itself is no group (the line before the rules); what only claims its address over
+# IPv6 goes before, while IPv6 is limited
+[[ $(chain everybody | sed -n 4p) == "    fib saddr type local accept" ]]
+[[ $(chain pre | sed -n 3p) == "    meta nfproto ipv6 meta l4proto != ipv6-icmp fib daddr type { multicast, anycast } fib saddr type local fib saddr . iif oif missing drop" ]]
+out=$(chain everybody)
 grep -q "ip saddr 192.168.20.0/24 tcp dport 443 accept" <<<"$out"
 grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
@@ -441,16 +456,16 @@ if grep -q "bad" <<<"$out"; then exit 1; fi
 # over IPv6 no group is known: only what every group may open. Here one group may open nothing
 grep -q "^    iifname \"lo\" accept$" <<<"$out"
 grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
-[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 3 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 2 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
 KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
-out=$(ks_lan_nft)
+out=$(ks_lan_nft); out=$(chain pre)
 [[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
     meta nfproto ipv6 udp dport 5000-5010 accept
     meta nfproto ipv6 drop" ]]
 if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
 # every group may open everything: nothing to keep from IPv6
 KS_STACK_LAN_RULES=("192.168.40.0/24 all")
-if ks_lan_nft | grep -q "nfproto ipv6 drop"; then exit 1; fi
+if ks_lan_nft | grep -q "nfproto ipv6 drop\|oif missing"; then exit 1; fi
 '
 # the same table on this kernel, with a device beside it that tries the ports over both families
 # (tests/lan-netns.sh), wherever a network namespace can be made
@@ -1658,6 +1673,42 @@ rm "$tmp/nm/router"
 if nm_try 10.79.0.119/24 10.79.0.9 2>/dev/null; then echo "an address without its router must fail"; exit 1; fi
 [[ $(cat "$tmp/nm/up") == "Wired connection 1" && $(cat "$tmp/nm/has") == 10.79.0.121/24 ]] || { echo "the connection from before is not back"; exit 1; }
 if grep -q kiwi-static "$tmp/nm/profiles"; then echo "the profile that did not work is still there"; exit 1; fi
+# A calendar timer that runs and gets another time is stopped before systemd reads it, and counts from now when it starts
+# again: else it fires at once when the new time lies between its last run and now (tests/timer-systemd.sh shows that with
+# systemd itself). A persistent one: its stamp set to now, also when it does not run or its unit is new (turned off and on
+# again: the stamp stays on the disk). Any other: disabled and enabled anew. One that is as it was is left alone.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+T=$KS_TMP/timer; mkdir -p "$T/units" "$T/stamps"; me=$(id -un):$(id -gn); : > "$T/log"; : > "$T/active"
+KS_SYSTEMD_DIR=$T/units KS_TIMER_STAMPS=$T/stamps KS_RELOAD_MARK=$T/read
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }
+systemctl() { case $1 in is-active) grep -qx "$3" "$T/active" ;; *) echo "$*" >> "$T/log" ;; esac; }
+did() { tr "\n" ";" < "$T/log"; : > "$T/log"; }
+old() { echo "$(( ($(date +%s) - $(stat -c %Y "$T/stamps/stamp-kiwi-stack-update.timer")) / 3600 )) h old"; }
+weekly() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=true" | ks_timer kiwi-stack-update.timer; }
+daily() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=false" | ks_timer kiwi-stack-vpn-restart.timer; }
+weekly "Sun 00:00"; daily "04:00"; echo "new: $(did)"
+printf "%s\n" kiwi-stack-update.timer kiwi-stack-vpn-restart.timer > "$T/active"; touch -d "3 days ago" "$T/stamps/stamp-kiwi-stack-update.timer"
+weekly "Sun 00:00"; daily "04:00"; echo "as they were: $(did)"
+weekly "Mon 03:30"; echo "the weekly one, another day: $(did) its stamp is $(old)"
+daily "05:00"; echo "the daily one, another hour: $(did)"
+: > "$T/active"; weekly "Tue 03:30"; daily "06:00"; echo "neither runs: $(did)"
+three() { touch -d "3 days ago" "$T/stamps/stamp-kiwi-stack-update.timer"; }
+three; weekly "Tue 03:30"; echo "as it was, does not run: $(did) $(old)"
+three; weekly "Wed 03:30"; echo "another day, does not run: $(did) $(old)"
+three; rm "$T/units/kiwi-stack-update.timer"; weekly "Thu 03:30"; echo "turned off and on again: $(did) $(old)"
+rm "$T/stamps/stamp-kiwi-stack-update.timer" "$T/units/kiwi-stack-update.timer"; weekly "Thu 03:30"; echo "never ran: $(did) $(ls "$T/stamps")"') || { echo "a timer with another time ended early: $out"; exit 1; }
+[[ $out == "new: daemon-reload;daemon-reload;
+as they were: 
+the weekly one, another day: stop kiwi-stack-update.timer;daemon-reload;start kiwi-stack-update.timer; its stamp is 0 h old
+the daily one, another hour: disable -q --now kiwi-stack-vpn-restart.timer;daemon-reload;enable -q --now kiwi-stack-vpn-restart.timer;
+neither runs: daemon-reload;daemon-reload;
+as it was, does not run:  72 h old
+another day, does not run: daemon-reload; 0 h old
+turned off and on again: daemon-reload; 0 h old
+never ran: daemon-reload; " ]] || { echo "a timer with another time:"; echo "$out"; exit 1; }
+[[ $(grep -c "^        ks_timer kiwi-stack-\(update\|vpn-restart\).timer <<UNIT$" lib.sh) == 2 ]] || { echo "the two calendar timers must go through ks_timer"; exit 1; }
 # the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
