@@ -70,7 +70,10 @@ changed. The apply restarts systemd-resolved only for a setting it has not
 read yet. It writes the files with the kernel settings and kernel modules only
 when they differ. It loads the rules for the groups of the home network only
 when they differ or are not loaded. It adds the network's CA to the system's
-trust store once for each certificate.
+trust store once for each certificate. It writes the files of the tagged
+interfaces (VLANs) and sets the interfaces up only when a file differs or an
+interface is not as the bundle says. It asks again which of the parts that run
+by a permission may run only when one of them changed.
 
 ## Restarts that wait
 
