@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Weekly image update emptied means never:** the timer of a machine that had one stayed, and it went on updating every week. The timer goes now, and a retry that waits.
+
 ## 0.9.83 — a restart takes 90 seconds less
 
 - **A restart takes 90 seconds less:** on a machine with plain WireGuard the stack's stop waited for the VPN, whose stop waits for the stack, until systemd gave up. `systemctl stop kiwi-stack` hung the same way.

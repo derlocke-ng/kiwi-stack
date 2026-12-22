@@ -1049,6 +1049,25 @@ ks_stack_units
 grep -qx "disable --now kiwi-stack-vpn-restart.timer" "$log"
 [[ ! -e $d/units/kiwi-stack-vpn-restart.timer && ! -e $d/units/kiwi-stack-vpn-restart.service ]]
 '
+# the weekly update emptied: never. Its timer and service go, and a retry that waits (0.9.84; the machine went on updating)
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/wu; mkdir -p "$d/units"; log=$d/log; : > "$log"
+touch "$d/units/kiwi-stack-update.timer" "$d/units/kiwi-stack-update.service"
+ks_unit() { cat >/dev/null; echo "unit $1" >> "$log"; }; ks_enable() { echo "enable $*" >> "$log"; }; ks_disable() { echo "disable $*" >> "$log"; }
+systemctl() { echo "systemctl $*" >> "$log"; }
+KS_SYSTEMD_DIR=$d/units KS_ROLE_DAILY_VPN_RESTART="" KS_STACK_RUNTIME=podman KS_ROLE=node
+KS_STACK_MODULES=(dns) KS_STACK_VPN_CONTAINER="" KS_STACK_DIR=$d KS_STACK_PREFIX=km
+KS_ROLE_WEEKLY_UPDATE="Sun *-*-* 00:00" ks_stack_units
+grep -qx "enable --now kiwi-stack-update.timer" "$log"
+if grep -q "disable" "$log"; then echo "a weekly update that is set must stay"; exit 1; fi
+: > "$log"
+KS_ROLE_WEEKLY_UPDATE="" ks_stack_units
+grep -qx "disable --now kiwi-stack-update.timer" "$log" || { echo "the weekly update emptied keeps its timer"; exit 1; }
+[[ ! -e $d/units/kiwi-stack-update.timer && ! -e $d/units/kiwi-stack-update.service ]]
+grep -q "systemctl stop kiwi-stack-update-again" "$log"
+'
 # one image that cannot be pulled (and no copy here): the rest goes on, the apply fails at its end (C1)
 bash -c '
 set -euo pipefail
