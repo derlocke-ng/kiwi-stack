@@ -2014,4 +2014,21 @@ not running: kn-paperless (exited)
 not running: kn-paperless-db (exited)
 exit 1"
 [[ $out == "$want" ]] || { echo "kept down:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
+
+# the stack's folders: a data folder that root holds becomes the stack user's; one that is a link is left as it is (chown
+# followed it, and a container that is root can put a link that is root's into a folder it may write)
+D=$(mktemp -d); mkdir -p "$D/stack/app" "$D/stack/plain" "$D/stack/theirs" "$D/stack/cfg" "$D/elsewhere"; ln -s "$D/elsewhere" "$D/stack/app/data"
+out=$(D=$D bash -s <<'EOF'
+. ./lib.sh
+stat() { [[ $3 == */theirs ]] && echo 999 || echo 0; }; chown() { echo "chown $*"; }; chmod() { echo "chmod $*"; }; install() { echo "install $*"; }
+KS_STACK_DIRS=(app/data cfg new plain theirs "$D/elsewhere"); KS_STACK_FILES=(cfg/a.conf:0644)
+ks_stack_folders "$D/stack" core
+EOF
+)
+want="chown root:root stack/cfg
+chmod go-w stack/cfg
+install -d -m 0755 -o core -g core stack/new
+chown -h core:core stack/plain"
+[[ ${out//"$D/"/} == "$want" ]] || { echo "folders:"; diff <(echo "$want") <(echo "${out//"$D/"/}") || true; exit 1; }
+rm -rf "$D"
 echo "kiwi-stack checks: ok"
