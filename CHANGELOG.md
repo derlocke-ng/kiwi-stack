@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A changed update time starts nothing at once:** a weekly update set to another day, or a daily VPN restart set to another hour, started the same day when the new time lay between the timer's last run and now: systemd counts from the last run it knows. The timer is stopped before systemd reads its new time, and counts from now.
 - **Old images go:** after an update or an apply that ended well, kiwi-stack removes the images of the stack's own repositories that no container uses and no image name of the stack points at. The image each container ran before stays, and what a note of an update keeps. A control node held 80 images of its control service, 6.5 of 7.0 GB unused; a master in RAM keeps them in its memory. It says what went and how much room that gave. `kiwi-stack old-images` does it by hand.
 - **Another name for the same image restarts nothing:** an apply that changes nothing of a container's unit file but the name of its image leaves the container running when that name points at the image it runs (podman). A control node's unit file named its image `…:2` at one apply and `…:2.415.0` at the next: it restarted each time, its page was away for a second, and the log of the job that ran was gone. Another image, or one that is not on the machine, restarts as before. The next update asks the registry for the name in the unit file.
 

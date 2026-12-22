@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/timer-systemd.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 
@@ -1104,6 +1104,32 @@ rm "$tmp/nm/router"
 if nm_try 10.79.0.119/24 10.79.0.9 2>/dev/null; then echo "an address without its router must fail"; exit 1; fi
 [[ $(cat "$tmp/nm/up") == "Wired connection 1" && $(cat "$tmp/nm/has") == 10.79.0.121/24 ]] || { echo "the connection from before is not back"; exit 1; }
 if grep -q kiwi-static "$tmp/nm/profiles"; then echo "the profile that did not work is still there"; exit 1; fi
+# A calendar timer that runs and gets another time is stopped before systemd reads it, and counts from now when it starts
+# again: else it fires at once when the new time lies between its last run and now (tests/timer-systemd.sh shows that with
+# systemd itself). A persistent one: its stamp set to now. Any other: disabled and enabled anew. One that is as it was, or
+# does not run, is only written.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+T=$KS_TMP/timer; mkdir -p "$T/units" "$T/stamps"; me=$(id -un):$(id -gn); : > "$T/log"; : > "$T/active"
+KS_SYSTEMD_DIR=$T/units KS_TIMER_STAMPS=$T/stamps KS_RELOAD_MARK=$T/read
+ks_write() { mkdir -p "$(dirname "$1")"; cat > "$1.tmp"; ks_put "$1.tmp" "$1" "${2:-0644}" "$me"; }
+systemctl() { case $1 in is-active) grep -qx "$3" "$T/active" ;; *) echo "$*" >> "$T/log" ;; esac; }
+did() { tr "\n" ";" < "$T/log"; : > "$T/log"; }
+weekly() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=true" | ks_timer kiwi-stack-update.timer; }
+daily() { printf "%s\n" "[Timer]" "OnCalendar=$1" "Persistent=false" | ks_timer kiwi-stack-vpn-restart.timer; }
+weekly "Sun 00:00"; daily "04:00"; echo "new: $(did)"
+printf "%s\n" kiwi-stack-update.timer kiwi-stack-vpn-restart.timer > "$T/active"; touch -d "3 days ago" "$T/stamps/stamp-kiwi-stack-update.timer"
+weekly "Sun 00:00"; daily "04:00"; echo "as they were: $(did)"
+weekly "Mon 03:30"; echo "the weekly one, another day: $(did) its stamp is $(( ($(date +%s) - $(stat -c %Y "$T/stamps/stamp-kiwi-stack-update.timer")) / 3600 )) h old"
+daily "05:00"; echo "the daily one, another hour: $(did)"
+: > "$T/active"; weekly "Tue 03:30"; daily "06:00"; echo "neither runs: $(did)"') || { echo "a timer with another time ended early: $out"; exit 1; }
+[[ $out == "new: daemon-reload;daemon-reload;
+as they were: 
+the weekly one, another day: stop kiwi-stack-update.timer;daemon-reload;start kiwi-stack-update.timer; its stamp is 0 h old
+the daily one, another hour: disable -q --now kiwi-stack-vpn-restart.timer;daemon-reload;enable -q --now kiwi-stack-vpn-restart.timer;
+neither runs: daemon-reload;daemon-reload;" ]] || { echo "a timer with another time:"; echo "$out"; exit 1; }
+[[ $(grep -c "^        ks_timer kiwi-stack-\(update\|vpn-restart\).timer <<UNIT$" lib.sh) == 2 ]] || { echo "the two calendar timers must go through ks_timer"; exit 1; }
 # the daily VPN restart emptied (a node on the network's own master): its timer and service go (0.9.60)
 KS_TMP=$tmp bash -c '
 set -euo pipefail
