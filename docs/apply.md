@@ -33,10 +33,11 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 7. **The start.** It fetches every image, with retries. An image that an
    update [went back](usage.md#when-a-new-image-does-not-work) from is not
    taken: the image name points at the old image again. On a first apply it
-   starts the whole stack. On a machine whose stack already runs, it starts
-   what is new and restarts only the containers whose files changed. Then it
-   starts the host units and the timers the bundle asks for: a daily restart
-   of the VPN client and a weekly update.
+   starts the whole stack. On a machine whose stack already runs under podman,
+   it starts what is new and restarts only the containers whose files changed.
+   With docker it stops and starts the whole stack. Then it starts the host
+   units and the timers the bundle asks for: a daily restart of the VPN client
+   and a weekly update.
 8. **The check.** It runs `kiwi-stack verify`. Every container must be
    running, and the containers this apply made, started or restarted must be
    healthy where they have a health check of their own. verify waits for
@@ -45,6 +46,9 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    apply did not touch, or that was not well already when the apply began, is
    named, and the apply goes on. If the check fails, the apply still runs the
    steps after it and fails at its end, naming the containers.
+9. **The old images.** When the check passed, it removes the images of the
+   stack's own repositories that nothing needs any more, as
+   [Using kiwi-stack](usage.md#old-images) describes.
 
 ## Applying again
 
@@ -71,6 +75,22 @@ workers finish their connections. This happens at once, also while other restart
 nginx refuses, it restarts instead, or waits with the held restarts. An apply that ends before
 the reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts
 the proxy's certificate, such as Kanidm's, restarts for it as before.
+
+## Another name for the same image
+
+An image can have several names: a tag for a major version, a tag for each
+release, a digest. With podman, when the unit file of a container changes in
+nothing but the name of its image, the apply fetches the images first and then
+looks at the image that the new name points at on the machine. When it is the
+image the running container was made from, the container is not restarted. The
+apply says `left as they run, their image has another name and is the same`
+and names the containers. The unit file is written, so the next start of the
+container and the next [update](usage.md#updates) use the new name.
+
+The container restarts as for any other change when the new name points at
+another image, when that image is not on the machine, or when the container
+does not run. An apply that ends before it has looked notes the containers in
+`/etc/kiwi-server/images-pending`, and the next apply looks.
 
 ## Known noise in the log
 

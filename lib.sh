@@ -1075,9 +1075,11 @@ ks_log_open() {
 
 # ---- what an apply changed, so a running stack restarts only that (problem 55) ------------
 KS_QUADLET_DIR=${KS_QUADLET_DIR:-/etc/containers/systemd}
-declare -gA KS_BEFORE=() KS_BEFORE_NAMELESS=() KS_BEFORE_NAMES=()
+declare -gA KS_BEFORE=() KS_BEFORE_NAMELESS=() KS_BEFORE_NAMES=() KS_BEFORE_IMAGELESS=()
 KS_CHANGED=()
 KS_NAMES_ONLY=()        # quadlets that changed in nothing but the names they give their container
+KS_IMAGE_ONLY=()        # quadlets that changed in nothing but the name of their image (and those names)
+KS_IMAGES_MOVED=()      # of those, the services that restart after all (ks_stack_images_now)
 KS_LIVE_CHANGED=()      # files that changed and that their part reads again by itself (KS_STACK_LIVE)
 KS_TLS_CHANGED=()       # the reverse proxy's certificates and keys that changed: a reload takes them (ks_tls_file)
 KS_NAMES_FAILED=()
@@ -1088,6 +1090,11 @@ KS_NAMES_FAILED=()
 # Nor for its [Install] lines (the last section: who starts it at boot): a warm standby's container has none, and after a
 # switchover the apply restarted all seven of Nextcloud's, the app away a second time (18 Dec 2026).
 ks_nameless() { sed -e '/^AddHost=/d' -e '/^\[Install\]$/,$d' -e '/^$/d' -- "$1" | sha256sum; }
+# And without the name of its image. One image has several names (a tag for the major version, one for each release, a
+# digest). A control node's quadlet named …:2 after it updated itself and …:2.415.0 after every other apply, the same image,
+# and restarted each time: its page was away for a second, and the log of the job that ran was gone (22 Dec 2026). Whether
+# the new name is the image the container runs is known once the images are here (ks_stack_images_now).
+ks_imageless() { sed -e '/^Image=/d' -e '/^AddHost=/d' -e '/^\[Install\]$/,$d' -e '/^$/d' -- "$1" | sha256sum; }
 ks_quadlet_path() { # NAME: where the stack's quadlet list entry lies (its target is a plain unit)
     case $1 in *.target) echo "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1" ;; *) echo "$KS_QUADLET_DIR/$1" ;; esac
 }
@@ -1103,7 +1110,7 @@ ks_stack_remember() {   # the files and quadlets as they are before the apply wr
     for q in "${KS_STACK_UNITS[@]}"; do      # the stack's own units (a part's script that runs on the machine)
         [[ -f ${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q ]] && KS_BEFORE[${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q]=$(sha256sum < "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q")
     done
-    KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=()
+    KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=(); KS_BEFORE_IMAGELESS=()
     local p
     for q in "${KS_STACK_QUADLETS[@]}"; do
         p=$(ks_quadlet_path "$q")
@@ -1112,6 +1119,7 @@ ks_stack_remember() {   # the files and quadlets as they are before the apply wr
         if [[ $q == *.container ]]; then
             KS_BEFORE_NAMELESS[$p]=$(ks_nameless "$p")
             KS_BEFORE_NAMES[$p]=$(ks_names_of "$p")
+            KS_BEFORE_IMAGELESS[$p]=$(ks_imageless "$p")
         fi
     done
     return 0
@@ -1152,12 +1160,15 @@ ks_stack_compare() {    # KS_CHANGED: every file or quadlet that is new or diffe
         p=${KS_SYSTEMD_DIR:-/etc/systemd/system}/$q
         [[ -f $p && ${KS_BEFORE[$p]:-} == "$(sha256sum < "$p")" ]] || KS_CHANGED+=("$p")
     done
-    KS_NAMES_ONLY=()
+    KS_NAMES_ONLY=(); KS_IMAGE_ONLY=()
     for q in "${KS_STACK_QUADLETS[@]}"; do
         p=$(ks_quadlet_path "$q")       # (until 0.9.37 the target was looked for among the quadlets: "changed" at every apply)
         [[ -f $p && ${KS_BEFORE[$p]:-} == "$(sha256sum < "$p")" ]] && continue
         if [[ -f $p && -n ${KS_BEFORE_NAMELESS[$p]:-} && ${KS_BEFORE_NAMELESS[$p]} == "$(ks_nameless "$p")" ]]; then
             KS_NAMES_ONLY+=("$p")       # the same container with other names: they reach it while it runs
+        elif [[ -f $p && -n ${KS_BEFORE_IMAGELESS[$p]:-} && ${KS_BEFORE_IMAGELESS[$p]} == "$(ks_imageless "$p")" ]]; then
+            KS_IMAGE_ONLY+=("$p")       # the same container, its image under another name: restarts only for another image
+            [[ ${KS_BEFORE_NAMES[$p]:-} == "$(ks_names_of "$p")" ]] || KS_NAMES_ONLY+=("$p")
         else
             KS_CHANGED+=("$p")
         fi
@@ -1277,6 +1288,42 @@ ks_stack_names_now() {      # the names reach the running containers; KS_NAMES_F
     return 0
 }
 
+# SERVICE IMAGE: its unit runs, and its container was made from the image this name points at on the machine now
+ks_stack_runs_image() {
+    local has want
+    [[ $KS_STACK_RUNTIME == podman && -n $2 ]] || return 1
+    systemctl is-active -q "$1.service" 2>/dev/null || return 1
+    has=$(podman container inspect -f '{{.Image}}' "$1" 2>/dev/null) || return 1
+    want=$(podman image inspect -f '{{.Id}}' "$2" 2>/dev/null) || return 1
+    has=${has#sha256:}; want=${want#sha256:}
+    [[ -n $has && $has == "$want" ]]
+}
+
+# The containers whose quadlet changed in nothing but the name of its image (KS_IMAGE_ONLY, and those an earlier run noted
+# and did not get to), after the pull: one that runs the image the new name points at is left as it runs. Its unit is
+# written and read already, so its next start and the next update go by the new name (kiwi-stack update asks by the
+# unit's name, not the container's). Another image, a name that is not on this machine, or a container that does not
+# run: KS_IMAGES_MOVED, and it restarts as for any other change.
+ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged)
+    local svc q img quiet=() noted=()
+    KS_IMAGES_MOVED=()
+    mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
+                         for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
+    for svc in "${noted[@]}"; do
+        [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* " != *" $svc "* ]] || continue
+        img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
+        if ks_stack_runs_image "$svc" "$img"; then quiet+=("$svc"); else KS_IMAGES_MOVED+=("$svc"); fi
+    done
+    # (kept until they have restarted, with the others that are due)
+    if (( ${#KS_IMAGES_MOVED[@]} )); then
+        { cat -- "$KS_PENDING" 2>/dev/null || true; printf '%s\n' "${KS_IMAGES_MOVED[@]}"; } | sort -u > "$KS_PENDING.tmp" \
+            && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
+    fi
+    rm -f "$(ks_pending_images)"
+    (( ! ${#quiet[@]} )) || ks_say "left as they run, their image has another name and is the same: ${quiet[*]}"
+    return 0
+}
+
 # What changed and has not restarted yet, kept across a failed apply: the files of a run that
 # ended before its restarts (an image that did not pull) are the same at the next run, which
 # then saw nothing to restart and left the old container serving the old settings.
@@ -1285,6 +1332,7 @@ KS_PENDING=${KS_PENDING:-/etc/kiwi-server/restart-pending}
 ks_pending_names() { echo "${KS_PENDING_NAMES:-${KS_PENDING%/*}/names-pending}"; }
 ks_pending_units() { echo "${KS_PENDING_UNITS:-${KS_PENDING%/*}/units-pending}"; }
 ks_pending_reloads() { echo "${KS_PENDING_RELOADS:-${KS_PENDING%/*}/reload-pending}"; }
+ks_pending_images() { echo "${KS_PENDING_IMAGES:-${KS_PENDING%/*}/images-pending}"; }
 ks_stack_note_pending() {
     local svc q all=()
     install -d -m 0755 "$(dirname "$KS_PENDING")"
@@ -1294,8 +1342,14 @@ ks_stack_note_pending() {
     if (( ${#KS_NAMES_ONLY[@]} )); then
         for q in "${KS_NAMES_ONLY[@]}"; do basename "$q" .container; done > "$(ks_pending_names)"
     fi
-    if [[ ${KS_TIMES:-0} == 1 ]] && (( ${#KS_CHANGED[@]} + ${#KS_NAMES_ONLY[@]} + ${#KS_LIVE_CHANGED[@]} + ${#KS_TLS_CHANGED[@]} )); then    # with the times: what changed, by name
-        echo "[times] changed: ${KS_CHANGED[*]##*/}${KS_NAMES_ONLY[*]:+; names only: ${KS_NAMES_ONLY[*]##*/}}${KS_LIVE_CHANGED[*]:+; read again while running: ${KS_LIVE_CHANGED[*]##*/}}${KS_TLS_CHANGED[*]:+; reloaded: ${KS_TLS_CHANGED[*]##*/}}"
+    # the containers whose quadlet names its image otherwise now: judged once the images are here (ks_stack_images_now), at
+    # this apply or, when it ends before, at the next
+    if (( ${#KS_IMAGE_ONLY[@]} )); then
+        { cat -- "$(ks_pending_images)" 2>/dev/null || true; for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } \
+            | sort -u > "$(ks_pending_images).tmp" && ks_replace "$(ks_pending_images).tmp" "$(ks_pending_images)"
+    fi
+    if [[ ${KS_TIMES:-0} == 1 ]] && (( ${#KS_CHANGED[@]} + ${#KS_NAMES_ONLY[@]} + ${#KS_IMAGE_ONLY[@]} + ${#KS_LIVE_CHANGED[@]} + ${#KS_TLS_CHANGED[@]} )); then    # with the times: what changed, by name
+        echo "[times] changed: ${KS_CHANGED[*]##*/}${KS_NAMES_ONLY[*]:+; names only: ${KS_NAMES_ONLY[*]##*/}}${KS_IMAGE_ONLY[*]:+; image name only: ${KS_IMAGE_ONLY[*]##*/}}${KS_LIVE_CHANGED[*]:+; read again while running: ${KS_LIVE_CHANGED[*]##*/}}${KS_TLS_CHANGED[*]:+; reloaded: ${KS_TLS_CHANGED[*]##*/}}"
     fi
     # the proxies that reload for their new certificates, at this apply or, when it ends before, at the next
     local reloads=()
@@ -1539,6 +1593,10 @@ ks_stack_folders() { # DIR USER   — the stack's folders in DIR: the rendered f
     done
 }
 
+ks_seed_before() { # ID   — is it a seed the fleet had before this one, as it says (KS_SEED_FROM)?
+    [[ -n ${1:-} && " ${KS_SEED_FROM:-} " == *" $1 "* ]]
+}
+
 ks_stack_unpack() {
     # Everything the generator rendered (compose file, module configs, gw.sh)
     # is root's: root runs the stack and the host units execute some of these
@@ -1550,8 +1608,9 @@ ks_stack_unpack() {
     if [[ -f $KS_STACK_ENV ]]; then
         local old_seed
         old_seed=$(sed -n 's/^STACK_SEED_ID=//p' "$KS_STACK_ENV")
-        if [[ -n $old_seed && -n ${KS_SEED_ID:-} && $old_seed != "$KS_SEED_ID" && $old_seed == "${KS_SEED_FROM:-}" ]]; then
-            # the fleet replaced its seed and says so: what changed with it are secrets the
+        if [[ -n $old_seed && -n ${KS_SEED_ID:-} && $old_seed != "$KS_SEED_ID" ]] && ks_seed_before "$old_seed"; then
+            # the fleet replaced its seed and says so, by the seeds before this one that a machine may still have
+            # (one that was off or skipped in two rotations has not the last of them): what changed with it are secrets the
             # containers read at every start (the fleet keeps the others as they were), and
             # the containers that read them restart below
             ks_say "the fleet's seed was replaced ($old_seed -> $KS_SEED_ID): the secrets that follow it change now"
@@ -1677,10 +1736,22 @@ ks_stack_unpack() {
         echo "STACK_MODULES=\"${KS_STACK_MODULES[*]}\""
         echo "STACK_SEED_ID=${KS_SEED_ID:-}"
         echo "STACK_AUTO_UPDATE=${KS_STACK_AUTO_UPDATE:-registry}"
+        echo "STACK_IMAGES=\"$(ks_stack_image_names)\""
         echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""
         if [[ -n ${KS_STACK_NAMES_ASK:-} ]]; then echo "STACK_NAMES_ASK=\"$(ks_stack_names_ask)\""; fi
     } | ks_write "$KS_STACK_ENV" 0644
     ks_stack_names after
+}
+
+# Every image name of the stack (its containers', and those its scripts run), for stack.env: kiwi-stack old-images keeps
+# the images they point at, and takes their repositories for the stack's own. One that is no image name is left out:
+# stack.env is read by bash.
+ks_stack_image_names() {
+    local i named=()
+    for i in "${KS_STACK_IMAGES[@]}"; do
+        if [[ $i =~ ^[A-Za-z0-9._/:@-]+$ ]]; then named+=("$i"); fi
+    done
+    printf '%s' "${named[*]}"
 }
 
 # How this machine answers the network's names from its zone (ks_names_write; kiwi-server sets it for a master and a
@@ -2066,6 +2137,13 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
 }
 ks_stack_verified() {
     (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)"
+}
+
+# After an apply that ended well, the images of the stack's own repositories that nothing needs any more go (kiwi-stack
+# old-images has the rules, and says what went and how much room that gave). Never a reason for an apply to fail.
+ks_stack_old_images() {
+    /usr/local/bin/kiwi-stack old-images quiet || ks_warn "the old images of the stack could not be looked at (kiwi-stack old-images)"
+    return 0
 }
 
 ks_or_missing() { # MESSAGE   — a step failed: with an image that could not be pulled that is expected, and the apply
@@ -2570,6 +2648,7 @@ ks_stack_apply() {
         local changed=() svc
         mapfile -t changed < <(ks_stack_restart_due)
         ks_stack_names_now; changed+=("${KS_NAMES_FAILED[@]}")
+        ks_stack_images_now "${changed[@]}"; changed+=("${KS_IMAGES_MOVED[@]}")
         ks_say "the stack is running: restarting what changed (${changed[*]:-nothing}), starting what is new"
         KS_RELOADED=1 /usr/local/bin/kiwi-stack up || ks_or_missing "the stack did not start — journalctl -u kiwi-stack"
         local failed=0
@@ -2588,7 +2667,7 @@ ks_stack_apply() {
     else
         # the first apply, a stopped stack or a recreated network: everything from the start
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
         restarted=1
     fi
     ks_took "up, and the restarts of what changed"
@@ -2608,6 +2687,7 @@ ks_stack_apply() {
         ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?"
     fi
     ks_stack_verified
+    ks_stack_old_images; ks_took ks_stack_old_images
     ks_say "stack is up in $KS_STACK_DIR — manage it with: sudo kiwi-stack start|stop|update|status|verify|logs"
     for url in "${KS_STACK_URLS[@]}"; do ks_say "  $url"; done
 }
@@ -2628,6 +2708,7 @@ ks_stack_parts() {
         local changed=() svc failed=0
         mapfile -t changed < <(ks_stack_restart_due)
         ks_stack_names_now; changed+=("${KS_NAMES_FAILED[@]}")
+        ks_stack_images_now "${changed[@]}"; changed+=("${KS_IMAGES_MOVED[@]}")
         ks_say "restarting what changed (${changed[*]:-nothing}), starting what is new"
         KS_RELOADED=1 /usr/local/bin/kiwi-stack up || ks_or_missing "the stack did not start — journalctl -u kiwi-stack"
         if ks_stack_hold "${changed[@]}"; then failed=1; else touched=("${changed[@]}"); fi      # (held: the list of what waits stays)
@@ -2644,7 +2725,7 @@ ks_stack_parts() {
         (( failed )) || rm -f "$KS_PENDING"
     else
         systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
-        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)"
+        rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)"
         restarted=1
     fi
     ks_say "checking that every container is running, and healthy where it has a check"
@@ -2659,6 +2740,7 @@ ks_stack_parts() {
     (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
     sync -f "$KS_STACK_DIR" 2>/dev/null || sync
     ks_stack_verified
+    ks_stack_old_images
     return 0
 }
 
