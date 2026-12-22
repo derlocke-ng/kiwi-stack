@@ -246,16 +246,16 @@ it, kiwi-stack removes more, and says so:
   `kiwi-stack update --go-back` uses always stays: a note of the update names
   it.
 - When the pull of a new image fails because the disk has no room, the images
-  that the containers ran before go at any level, if every container is well.
-  Then the pull is tried once more.
+  that the containers ran before go at any level, each if its own container is
+  well. The old images go too. Then the pull is tried once more. What a
+  container ran before a running update stays until that update has checked it.
 
 kiwi-stack removes an image name by name, one without a name by its ID, and
 never by force, so podman or docker refuses an image that something uses after
 all. It never touches an image that has or had a name from another repository,
-or one that was made on the machine and never had a name. With podman it also
-leaves an image alone that was pulled by its digest and has no other name. With
-docker such an image looks like one that lost its name, so it goes when its
-repository is the stack's and nothing uses it.
+or one that was made on the machine and never had a name. An image that was
+pulled by its digest goes like one that lost its name: when its repository is
+the stack's and nothing uses it.
 
 Nothing else in kiwi-stack removes images. An image of a repository the stack
 does not use stays until you remove it yourself, for example with

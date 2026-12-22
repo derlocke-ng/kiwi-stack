@@ -887,7 +887,8 @@ forget_note() {   # NAME (kiwi-stack update --forget): the note goes; the next u
 # On a disk that is nearly full more goes, and it says so. From 75 % on (tight): the old images also while a container is
 # not well. From 90 % on, when the other outcome is a full disk, and while all are well: the images the containers ran
 # before too, and the line names the containers. The one `update --go-back` uses is in a note, and stays at any level. Not
-# earlier: 75 % is normal for a machine with media.
+# earlier: 75 % is normal for a machine with media; but when a pull finds no room (room), at any level, each container's
+# while that one is well.
 IMAGES_STATE=${KS_IMAGES_STATE:-/var/lib/kiwi-server/stack-images}     # "repository REPO" and "ran NAME NOW BEFORE" lines
 STILL_STARTING=0      # verify: a container's health check has not said healthy yet
 image_repo() {   # NAME: its repository, the same for both runtimes (docker lists docker.io's without that, and without library/)
@@ -942,12 +943,17 @@ old_images_go() {   # ID...: removed, name by name, one without a name by its ID
     done
 }
 OLD_GONE=0       # how many images the last look removed
+is_well() {      # CONTAINER: it runs, and its health check, where it has one, says healthy
+    local st='' hs=''
+    IFS='|' read -r st hs _ <<<"$(look "$1" || true)" || true
+    [[ $st == running && ( -z $hs || $hs == healthy ) ]]
+}
 old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to remove (an apply, an update); room: quiet, and
     # a pull just found no room: the images the containers ran before go at any level, not only from 90 % full on
     local quiet=${1:-} level=90 out kind a b c s id repo tag name plain prev now n=0 said root use='' well=0 told=0
-    local -A repos=() named=() keep=() before=() used=() runs=() ran_now=() ran_before=() names=() byname=() leave=() todo=() tags=() shown=() has=()
+    local -A repos=() named=() keep=() before=() used=() runs=() ran_now=() ran_before=() names=() byname=() todo=() tags=() shown=() has=()
     local -A nameless=() known=() byid=() gone=() cur=() pre=()
-    local ids=() order=() stale=() spare=()
+    local ids=() order=() stale=() spare=() ids_ok=()
     OLD_GONE=0
     [[ $quiet != room ]] || { quiet=quiet; level=0; }
     if [[ -z ${STACK_IMAGES:-} ]]; then      # (a stack.env no apply of this release wrote: what the stack names is not known)
@@ -971,8 +977,8 @@ old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to r
     while read -r id repo tag; do
         id=${id#sha256:}; [[ -n $id ]] || continue
         if [[ $repo == "<none>" || $tag == "<none>" ]]; then
-            # without a name; podman: with a name by its digest only when it lists a repository, and that one is left alone
-            if [[ $repo == "<none>" || $STACK_RUNTIME == docker ]]; then nameless[$id]=1; else leave[$id]=1; fi
+            # without a name, or with one by its digest only (an image named NAME:TAG@sha256): judged by what it is known by
+            nameless[$id]=1
             continue
         fi
         names[$id]+="$repo:$tag "; byname[$repo:$tag]=$id; has[$(image_repo "$repo:$tag")]=1
@@ -998,11 +1004,12 @@ old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to r
     # each container of the stack: the image it runs, and the one it ran before that one (one without a container now, asleep
     # or kept ready, keeps what was noted). In an update, the one it ran when the update began (remember_images)
     for s in $STACK_SERVICES ${STACK_READY:-}; do
+        # (what it ran when this update began stays until the update has looked at it, whatever is noted: it may go back to that)
+        [[ -z ${WAS_IMAGE[$s]:-} || -n ${JUDGED[$s]:-} ]] || keep[${WAS_IMAGE[$s]}]=1
         now=${runs[$s]:-} prev=''
         if [[ -z $now ]]; then now=${ran_now[$s]:-} prev=${ran_before[$s]:-}
         elif [[ -n ${WAS_IMAGE[$s]:-} && ${WAS_IMAGE[$s]} != "$now" ]]; then
             prev=${WAS_IMAGE[$s]}
-            [[ -n ${JUDGED[$s]:-} ]] || keep[$prev]=1      # (this update has not looked at it yet: it may go back to that one)
         elif [[ $now == "${ran_now[$s]:-}" ]]; then prev=${ran_before[$s]:-}
         else prev=${ran_now[$s]:-}; fi
         [[ -n $now ]] || continue
@@ -1014,7 +1021,7 @@ old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to r
         [[ -z ${b:-} ]] || keep[$b]=1
     done < <(cat "$WENT_BACK" 2>/dev/null || true)
     for id in "${!names[@]}" "${!known[@]}"; do
-        [[ -z ${used[$id]:-} && -z ${keep[$id]:-} && -z ${leave[$id]:-} ]] || continue
+        [[ -z ${used[$id]:-} && -z ${keep[$id]:-} ]] || continue
         for name in ${names[$id]:-${known[$id]}}; do
             plain=$(image_repo "$name")
             # a name of another repository: not the stack's to remove (its own mark for a go-back is its own, where podman remembers it)
@@ -1030,8 +1037,18 @@ old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to r
         STILL_STARTING=0
         if verify now >/dev/null 2>&1 && (( ! STILL_STARTING )); then well=1; fi
         prev=$(images_disk avail "$root")
-        if (( well )); then
+        if (( ! well && ! level )); then
+            # room for a pull, and one container is not well: the update may be what repairs it. The earlier image of one
+            # that is well goes all the same; of one that is not, or of several of which one is not, it stays
             old_images_go "${stale[@]}"
+            a=' '
+            for s in "${order[@]}"; do [[ -z ${pre[$s]} ]] || is_well "$s" || a+="${pre[$s]} "; done
+            for id in "${spare[@]}"; do [[ $a == *" $id "* ]] || ids_ok+=("$id"); done
+            spare=("${ids_ok[@]}")
+        elif (( well )); then
+            old_images_go "${stale[@]}"
+        fi
+        if (( well || ! level )); then
             if (( n )); then use=$(images_disk pcent "$root"); fi      # (as full as it is now that those are gone)
             if (( ${#spare[@]} )) && (( ${use:-0} >= level )); then
                 old_images_go "${spare[@]}"

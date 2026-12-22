@@ -2839,6 +2839,7 @@ podman() { fake podman "$@"; }; docker() { fake docker "$@"; }
 df() { case "$*" in *pcent*) printf 'Use%%\n %s%%\n' "$(cat "$F/use" 2>/dev/null || echo 40)" ;; *) printf 'Avail\n%s\n' "$(cat "$F/free")" ;; esac; }
 logger() { echo "(journal) ${*:3}"; }
 WELL=0 STARTING=0; verify() { STILL_STARTING=$STARTING; return "$WELL"; }
+look() { if grep -qx "$1" "$F/sick" 2>/dev/null; then echo "running|unhealthy"; else echo "running|"; fi; }
 here() { awk '{$2 = ""; print}' "$F/images" | tr -s ' ' | sed 's/ $//' | LC_ALL=C sort | tr '\n' ';'; }
 tidy() { : > "$F/log"; old_images "$@" 2>&1 | sed 's|docker.io/library/||; s|docker.io/||'; }
 echo 5000000000 > "$F/free"
@@ -2980,10 +2981,15 @@ image c8 500000000 registry.example/app/control:2.0.0; echo 78 > "$F/use"; tidy 
 echo "-- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays"
 image n2 50000000 docker.io/library/nginx:1.27; sed -i 's/^kn-web n1/kn-web n2/' "$F/containers"; STACK_IMAGES=${STACK_IMAGES/nginx:1-alpine/nginx:1.27}
 printf '%s\n' "ran kn-control c4 c3" "ran kn-web n2 n1" > "$KS_IMAGES_STATE"
-cp -r "$F" "$F.was"; cp "$KS_IMAGES_STATE" "$F.state"; echo 76 > "$F/use"; echo "76 %, and a pull found no room:"
-WELL=1; tidy room; WELL=0; echo "left: $(left)"
-WAS_IMAGE[kn-web]=n1 WAS_IMAGE[kn-control]=c3 JUDGED[kn-control]=1; cp -r "$F" "$F.one"; echo "this update has not looked at kn-web yet:"; tidy room; echo "left: $(left)"
-WAS_IMAGE=() JUDGED=(); rm -rf "$F"; mv "$F.one" "$F"; cp "$F.state" "$KS_IMAGES_STATE"; tidy room; echo "left: $(left)"; rm -rf "$F"; mv "$F.was" "$F"; cp "$F.state" "$KS_IMAGES_STATE"
+cp -r "$F" "$F.was"; cp "$KS_IMAGES_STATE" "$F.state"; echo 76 > "$F/use"; cp -r "$F" "$F.one"
+again() { rm -rf "$F"; cp -r "$F.one" "$F"; cp "$F.state" "$KS_IMAGES_STATE"; WAS_IMAGE=() JUDGED=() WELL=0; }
+echo "76 %, and a pull found no room; kn-control is not well, only its earlier image stays:"
+echo kn-control > "$F/sick"; WELL=1; tidy room; echo "left: $(left)"; again
+echo "kn-web has no container on its new image, and what is noted is older than this update:"
+sed -i '/^kn-web /d' "$F/containers"; printf '%s\n' "ran kn-control c4 c3" "ran kn-web y1 y0" > "$KS_IMAGES_STATE"
+WAS_IMAGE[kn-web]=n1 WELL=1; tidy room; echo "left: $(left)"; again
+WAS_IMAGE[kn-web]=n1 WAS_IMAGE[kn-control]=c3 JUDGED[kn-control]=1; echo "this update has not looked at kn-web yet:"; tidy room; echo "left: $(left)"
+again; echo "all well:"; tidy room; echo "left: $(left)"; rm -rf "$F" "$F.one"; mv "$F.was" "$F"; cp "$F.state" "$KS_IMAGES_STATE"
 for u in 74 75 89 90; do echo "$u" > "$F/use"; echo "$u %:"; tidy quiet; echo "left: $(left)"; done; grep '^ran' "$KS_IMAGES_STATE"
 echo "-- nearly full, and a container is not well: the old images go all the same, the ones they ran before stay"
 image c9 100000000 registry.example/app/control:2; sed -i 's/^kn-control c4/kn-control c9/; s/^c4 \([0-9]*\) .*/c4 \1 /' "$F/containers" "$F/images"
@@ -2992,6 +2998,7 @@ WELL=1; for u in 74 75; do echo "$u" > "$F/use"; echo "$u %:"; tidy quiet; echo 
 echo 95 > "$F/use"; echo "95 %:"; tidy quiet; WELL=0; echo "left: $(left)"; echo 40 > "$F/use"
 echo "-- a name of their own that somebody gave it once, and a name by its digest only"
 image m1 10000000; known m1 registry.example/app/control:2 localhost/mine:1; image p1 10000000 registry.example/app/control@sha256:abc
+[[ $STACK_RUNTIME != podman ]] || known p1 registry.example/app/control:3@sha256:abc
 tidy quiet; echo "left: $(left)"
 EOF
 expect_nameless() { cat <<'EOF'
@@ -3020,8 +3027,20 @@ old images removed: registry.example/app/control 2.0.0
 (journal) 1 old image(s) removed: 500 MB more room for images
 left: b1 c3 c4 d1 n1 o1 u1 z1
 -- from 90 % full on the image each container ran before goes too, with a name or without; what a note names stays
-76 %, and a pull found no room:
-left: b1 c3 c4 d1 n1 n2 o1 u1 z1
+76 %, and a pull found no room; kn-control is not well, only its earlier image stays:
+a new image has no room on the disk: earlier images of kn-web are removed; the one an update's Go back uses stays
+(journal) a new image has no room on the disk: earlier images of kn-web are removed; the one an update's Go back uses stays
+old images removed: nginx 1-alpine
+1 old image(s) removed: 50 MB more room for images
+(journal) 1 old image(s) removed: 50 MB more room for images
+left: b1 c3 c4 d1 n2 o1 u1 z1
+kn-web has no container on its new image, and what is noted is older than this update:
+a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
+(journal) a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
+old images without a name removed: registry.example/app/control c3
+1 old image(s) removed: 100 MB more room for images
+(journal) 1 old image(s) removed: 100 MB more room for images
+left: b1 c4 d1 n1 n2 o1 u1 z1
 this update has not looked at kn-web yet:
 a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
 (journal) a new image has no room on the disk: earlier images of kn-control are removed; the one an update's Go back uses stays
@@ -3029,6 +3048,7 @@ old images without a name removed: registry.example/app/control c3
 1 old image(s) removed: 100 MB more room for images
 (journal) 1 old image(s) removed: 100 MB more room for images
 left: b1 c4 d1 n1 n2 o1 u1 z1
+all well:
 a new image has no room on the disk: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
 (journal) a new image has no room on the disk: earlier images of kn-control kn-web are removed; the one an update's Go back uses stays
 old images removed: nginx 1-alpine
@@ -3067,8 +3087,9 @@ left: b1 c4 c9 d1 n2 o1 u1 z1
 left: b1 c4 c9 d1 n2 o1 u1 z1
 -- a name of their own that somebody gave it once, and a name by its digest only
 EOF
-# (podman knows both for what they are, and they stay; docker lists both like an old copy of the stack's own repository)
-if [[ $1 == podman ]]; then echo "left: b1 c4 c9 d1 m1 n2 o1 p1 u1 z1"; else printf '%s\n' \
+# (podman remembers the name somebody gave it, and it stays; docker lists both like an old copy of the stack's own repository)
+if [[ $1 == podman ]]; then printf '%s\n' "old images without a name removed: registry.example/app/control p1" \
+    "1 old image(s) removed: 10 MB more room for images" "(journal) 1 old image(s) removed: 10 MB more room for images" "left: b1 c4 c9 d1 m1 n2 o1 u1 z1"; else printf '%s\n' \
     "old images without a name removed: registry.example/app/control m1 p1" "2 old image(s) removed: 20 MB more room for images" \
     "(journal) 2 old image(s) removed: 20 MB more room for images" "left: b1 c4 c9 d1 n2 o1 u1 z1"; fi; }
 for rt in podman docker; do
