@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
@@ -213,7 +213,7 @@ ks_stack_compare
 [[ -z $(ks_stack_changed_services) ]]                         # nothing written: nothing restarts
 echo new > "$d/stack/kn-vault/config.hcl"                      # under a mounted directory
 echo new > "$d/stack/kiwi/env/kn-pihole.env"                   # an env file
-printf "Image=portainer:2\n" > "$q/kn-portainer.container"     # a quadlet
+printf "Image=portainer\nEnvironment=TZ=UTC\n" > "$q/kn-portainer.container"     # a quadlet
 ks_stack_compare
 [[ $(ks_stack_changed_services | tr "\n" " ") == "kn-vault kn-pihole kn-portainer " ]]
 # a run that ends before its restarts (an image did not pull): the next one still restarts them
@@ -417,7 +417,30 @@ grep -q "ip saddr 192.168.20.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.30.0/24 drop" <<<"$out"
 grep -q "ip saddr 192.168.40.0/24 accept" <<<"$out"
 if grep -q "bad" <<<"$out"; then exit 1; fi
+# over IPv6 no group is known: only what every group may open. Here one group may open nothing
+grep -q "^    iifname \"lo\" accept$" <<<"$out"
+grep -q "^    meta nfproto ipv6 udp dport { 546, 547 } accept$" <<<"$out"
+[[ $(grep -c "nfproto ipv6" <<<"$out") == 2 && $(tail -n 3 <<<"$out" | head -n 1) == "    meta nfproto ipv6 drop" ]]
+KS_STACK_LAN_RULES=("192.168.20.0/24 tcp:443,tcp:80,udp:5000-5010" "192.168.40.0/24 all" "192.168.30.0/24 udp:5000-5010,tcp:443")
+out=$(ks_lan_nft)
+[[ $(grep "nfproto ipv6" <<<"$out" | tail -n 3) == "    meta nfproto ipv6 tcp dport 443 accept
+    meta nfproto ipv6 udp dport 5000-5010 accept
+    meta nfproto ipv6 drop" ]]
+if grep -q "nfproto ipv6 tcp dport 80 " <<<"$out"; then exit 1; fi
+# every group may open everything: nothing to keep from IPv6
+KS_STACK_LAN_RULES=("192.168.40.0/24 all")
+if ks_lan_nft | grep -q "nfproto ipv6 drop"; then exit 1; fi
 '
+# the same table on this kernel, with a device beside it that tries the ports over both families
+# (tests/lan-netns.sh), wherever a network namespace can be made
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/lan-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/lan-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/lan-netns.sh
+    else echo "left out: tests/lan-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/lan-netns.sh (no nft, ip or nsenter here)"
+fi
 # tagged interfaces: names that fit, a bad entry left out, the card of the default route when none is named
 bash -c '
 set -euo pipefail
@@ -598,7 +621,7 @@ podman() { [[ $4 == kn-app ]] && echo "$HOSTS"; }
 KS_STACK_DIR=/nonexistent; KS_STACK_FILES=(); KS_STACK_UNITS=(); KS_STACK_QUADLETS=(kn-app.container kn-other.container); KS_STACK_SERVICES=(kn-app kn-other)
 ks_stack_remember
 sed -i "s/^AddHost=gone.m.home.*/AddHost=vault.m.home:172.128.0.5/" "$KS_QUADLET_DIR/kn-app.container"
-sed -i "s/^Image=b/Image=c/" "$KS_QUADLET_DIR/kn-other.container"; echo "AddHost=vault.m.home:172.128.0.5" >> "$KS_QUADLET_DIR/kn-other.container"
+printf "%s\n" "Environment=TZ=UTC" "AddHost=vault.m.home:172.128.0.5" >> "$KS_QUADLET_DIR/kn-other.container"
 ks_stack_compare
 ks_stack_note_pending
 echo "changed: ${KS_CHANGED[*]##*/}; names only: ${KS_NAMES_ONLY[*]##*/}; noted: $(cat "$KS_PENDING_NAMES")"
@@ -616,6 +639,67 @@ failed: none; noted still: no
 after a cut-off run, due: kn-app " ]]
 [[ $(cat "$tmp/nm/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.9\tkn-app\n172.128.0.5\tcloud.m.home\n172.128.0.5\tvault.m.home' ]]
 [[ $(stat -c %i "$tmp/nm/hosts") == "$inode" ]]                   # written in place: the container sees it
+# A quadlet that names its image by another name, and is the same in everything else, restarts nothing when that name points
+# at the image its container runs: the unit is written and read, the container goes on (a control node's unit named its
+# image …:2 at one apply and …:2.415.0 at the next, the same image: its page was away for a second each time, and the log of
+# the job that ran was gone, 22 Dec 2026). Another image, a name that is not on the machine, a container that does not run
+# and any other difference restart as before. One an apply did not get to judge (it ended before) is judged by the next.
+mkdir -p "$tmp/im/q" "$tmp/im/etc"
+for s in kn-control=registry.example/control:2 kn-app=app:1 kn-new=new:1 kn-both=both:1 kn-named=named:1 kn-down=down:1; do
+    printf '[Container]\nImage=%s\nAddHost=cloud.m.home:172.128.0.5\nVolume=/data:/data\n\n[Install]\nWantedBy=kiwi-stack.target\n' "${s#*=}" > "$tmp/im/q/${s%%=*}.container"
+done
+printf '127.0.0.1\tlocalhost\n172.128.0.5\tcloud.m.home\n' > "$tmp/im/hosts"
+out=$(KS_QUADLET_DIR=$tmp/im/q KS_PENDING=$tmp/im/etc/restart-pending KS_PENDING_NAMES=$tmp/im/etc/names-pending KS_PENDING_UNITS=$tmp/im/etc/units-pending KS_PENDING_IMAGES=$tmp/im/etc/images-pending KS_SYSTEMD_DIR=$tmp/im/units HOSTS=$tmp/im/hosts bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+ks_say() { echo "say: $*"; }
+ks_replace() { mv "$1" "$2"; }
+systemctl() { [[ $1 == is-active && $3 != kn-down.service ]]; }
+podman() {      # the image each name points at on the machine, and the one each container was made from
+    case "$1 $2" in
+        "image inspect") case $5 in
+            registry.example/control:2|registry.example/control:2.4.0) echo c1 ;; app:1) echo a1 ;; app:2) echo a2 ;;
+            both:1|both:2) echo b1 ;; named:1|named:latest) echo n1 ;; down:1|down:2) echo d1 ;; *) return 125 ;; esac ;;
+        "container inspect") case $5 in
+            kn-control) echo c1 ;; kn-app) echo a1 ;; kn-new) echo x1 ;; kn-both) echo b1 ;; kn-named) echo n1 ;; *) return 125 ;; esac ;;
+        "inspect -f") echo "$HOSTS" ;;
+    esac
+}
+q=$KS_QUADLET_DIR; name() { sed -i "s|^Image=.*|Image=$2|" "$q/$1.container"; }
+KS_STACK_RUNTIME=podman KS_STACK_DIR=/nonexistent; KS_STACK_FILES=(); KS_STACK_UNITS=()
+KS_STACK_SERVICES=(kn-control kn-app kn-new kn-both kn-named kn-down); KS_STACK_QUADLETS=("${KS_STACK_SERVICES[@]/%/.container}")
+ks_stack_remember
+name kn-control registry.example/control:2.4.0; name kn-app app:2; name kn-new new:2; name kn-down down:2
+name kn-both both:2; sed -i "s|^Volume=.*|Volume=/other:/data|" "$q/kn-both.container"
+name kn-named named:latest; sed -i "s|^AddHost=.*|AddHost=vault.m.home:172.128.0.5|" "$q/kn-named.container"
+ks_stack_compare
+ks_stack_note_pending
+echo "changed: ${KS_CHANGED[*]##*/}; image name only: ${KS_IMAGE_ONLY[*]##*/}; names only: ${KS_NAMES_ONLY[*]##*/}"
+echo "noted: $(tr "\n" " " < "$KS_PENDING_IMAGES")"
+mapfile -t due < <(ks_stack_restart_due); echo "due: ${due[*]}"
+ks_stack_names_now
+ks_stack_images_now "${due[@]}"
+echo "another image: ${KS_IMAGES_MOVED[*]}; noted still: $([[ -e $KS_PENDING_IMAGES ]] && echo yes || echo no); to restart: $(tr "\n" " " < "$KS_PENDING")"
+# an apply that ended before it judged them: the next one does (one that left the stack since is nobody to judge)
+printf "%s\n" kn-control kn-app kn-gone > "$KS_PENDING_IMAGES"; rm -f "$KS_PENDING"
+ks_stack_remember; ks_stack_compare; ks_stack_note_pending; ks_stack_images_now
+echo "after a cut-off run, another image: ${KS_IMAGES_MOVED[*]}"
+# one that restarts anyway (a file it mounts changed) is not judged, and is not restarted twice
+ks_stack_remember; name kn-control registry.example/control:2; ks_stack_compare; ks_stack_note_pending
+ks_stack_images_now kn-control; echo "due already, another image: ${KS_IMAGES_MOVED[*]:-none}"
+# docker: nothing to judge (every apply starts its stack from nothing there)
+KS_STACK_RUNTIME=docker; if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
+[[ $out == "changed: kn-both.container; image name only: kn-control.container kn-app.container kn-new.container kn-named.container kn-down.container; names only: kn-named.container
+noted: kn-app kn-control kn-down kn-named kn-new 
+due: kn-both
+say: 1 container(s) took the machine's new names without a restart
+say: left as they run, their image has another name and is the same: kn-control kn-named
+another image: kn-app kn-down kn-new; noted still: no; to restart: kn-app kn-both kn-down kn-new 
+say: left as they run, their image has another name and is the same: kn-control
+after a cut-off run, another image: kn-app
+due already, another image: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
+[[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
 # A file that is there already as it should be is left alone (the same inode: a container has it
 # mounted), one whose content or mode differs is replaced; a unit that did not change costs no
 # reload of systemd
@@ -706,6 +790,86 @@ restart kn-broken.service
 -- an earlier apply ended before its units ran
 5
 marker left: no" ]]
+# An apply that changes nothing restarts, reloads and rewrites nothing (kiwi-server's backlog 269). systemd-resolved
+# restarts only for a setting it has not read; the kernel's settings and modules files are written whole and only when
+# they differ; the home network's rules are loaded only when they differ or are not loaded; the network's CA goes into
+# the trust store once. Each said only when it was done.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+R=$KS_TMP/unchanged; mkdir -p "$R/state" "$R/etc"; me=$(id -un):$(id -gn); log=$R/log; : > "$log"
+ks_say() { echo "say: ${*%% (*}"; }
+ks_write() { mkdir -p "$R$(dirname "$1")"; cat > "$R$1.tmp"; ks_put "$R$1.tmp" "$R$1" "${2:-0644}" "$me"; echo "write $1 $KS_WROTE" >> "$log"; }
+install() { :; }; modprobe() { :; }; sysctl() { echo "sysctl $*" >> "$log"; }
+systemctl() { case $1 in is-active) return 0 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+did() { grep -v "^write .* 0$" "$log" | tr "\n" ";" || true; : > "$log"; }
+echo "-- systemd-resolved"
+KS_RESOLVED_OWN=/etc/systemd/resolved.conf.d/90-kiwi-stack.conf KS_RESOLV_CONF=$R/etc/resolv.conf
+ss() { cat "$R/listening" 2>/dev/null || true; }
+KS_STACK_NO_RESOLVED_STUB=1 KS_STACK_DNS_IP=172.128.0.2
+ks_resolved_setup; did; echo
+ks_resolved_setup; echo "again: $(did)"
+echo "UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*" > "$R/listening"; ks_resolved_setup >/dev/null; echo "its listener is still there: $(did)"; rm "$R/listening"
+rm "$KS_RESOLV_CONF"; ks_resolved_setup >/dev/null; echo "its resolv.conf is another: $(did)"
+KS_STACK_NO_RESOLVED_STUB=0; ks_resolved_setup >/dev/null; echo "another setting: $(did)"; ks_resolved_setup; echo "again: $(did)"
+echo "-- the kernel"
+KS_STACK_RUNTIME=docker KS_STACK_NO_RESOLVED_STUB=0 KS_STACK_DNS_IP= KS_STACK_KMODS=(wireguard) KS_STACK_SYSCTL=(net.ipv4.ip_forward=1)
+ks_resolved_setup() { :; }; systemctl() { case $1 in is-active) return 1 ;; *) echo "systemctl $*" >> "$log" ;; esac; }
+ks_stack_host_prep; did; echo; ks_stack_host_prep; echo "again: $(did)"
+KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_MESH_VIA=172.128.0.3
+ks_firewall_trust_mesh; did; echo; ks_firewall_trust_mesh; echo "again: $(did)"
+echo "-- the rules of the home network"
+KS_LAN_FILE=$R/etc/lan.nft KS_STACK_LAN_RULES=("192.168.1.0/24 all" "192.168.20.0/24 tcp:443")
+# (the table as the kernel has it: what was loaded last, until someone changes it there)
+nft() { case "$1 ${2:-}" in "-s list") cat "$R/loaded" 2>/dev/null ;; "-c -f") return 0 ;; "-f "*) echo "nft $*" >> "$log"; grep -v "^delete\|^table inet kiwi_lan$" "$2" > "$R/loaded" ;; esac; }
+ks_unit() { cat > /dev/null; }; ks_enable() { :; }
+ks_firewall_lan; did | sed "s|$R||g"; echo; ks_firewall_lan; echo "again: $(did)"
+rm "$R/loaded"; ks_firewall_lan >/dev/null; echo "not loaded any more: $(did | sed "s|$R||g")"
+printf "%s\n" "table inet kiwi_lan {" "}" > "$R/loaded"; ks_firewall_lan >/dev/null; echo "emptied by someone, the table still there: $(did | sed "s|$R||g")"
+sed -i "/192.168.20.0/d" "$R/loaded"; ks_firewall_lan >/dev/null; echo "a rule taken out by hand: $(did | sed "s|$R||g")"
+rm "$KS_LAN_FILE.loaded"; ks_firewall_lan >/dev/null; echo "an apply cut off before it loaded them: $(did | sed "s|$R||g")"
+ks_firewall_lan; echo "again: $(did)"
+KS_STACK_LAN_RULES=("192.168.1.0/24 all"); ks_firewall_lan >/dev/null; echo "other rules: $(did | sed "s|$R||g")"
+echo "-- the CA"
+KS_STATE_DIR=$R/state; declare -A KS_FILES=([ca_cert]="$(printf one | base64)")
+ks_file() { KS_WROTE=$KS_WROTE_NEXT; }; ks_is_debian() { return 0; }; ks_apt() { :; }
+update-ca-trust() { echo "trust store" >> "$log"; return "${rc:-0}"; }; update-ca-certificates() { update-ca-trust; }
+KS_WROTE_NEXT=1; ks_trust_ca; did; echo; KS_WROTE_NEXT=0; ks_trust_ca; echo "again: $(did)"
+rm "$KS_STATE_DIR/ca.trusted"; ks_trust_ca >/dev/null; echo "cut off before the trust store had it: $(did)"
+KS_FILES[ca_cert]=$(printf two | base64); rc=1; ks_trust_ca >/dev/null; echo "another CA, and the trust store fails: $(did)"
+rc=0; ks_trust_ca >/dev/null; echo "the next apply: $(did)"; ks_trust_ca; echo "again: $(did)"' 2>&1) || { echo "an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+[[ $out == "-- systemd-resolved
+say: systemd-resolved: the host resolves through this stack's Pi-hole at 172.128.0.2 while the stack runs
+write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+its listener is still there: systemctl restart systemd-resolved;
+its resolv.conf is another: systemctl restart systemd-resolved;
+another setting: write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
+again: 
+-- the kernel
+write /etc/modules-load.d/kiwi-wireguard.conf 1;write /etc/sysctl.d/90-kiwi-stack.conf 1;sysctl -q -w net.ipv4.ip_forward=1;
+again: sysctl -q -w net.ipv4.ip_forward=1;
+write /etc/modules-load.d/kiwi-br_netfilter.conf 1;write /etc/sysctl.d/91-kiwi-mesh.conf 1;sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+again: sysctl -q -w net.bridge.bridge-nf-call-iptables=1;
+-- the rules of the home network
+say: the groups of the home network: 2 kept on this machine
+nft -f /etc/lan.nft;
+again: 
+not loaded any more: nft -f /etc/lan.nft;
+emptied by someone, the table still there: nft -f /etc/lan.nft;
+a rule taken out by hand: nft -f /etc/lan.nft;
+an apply cut off before it loaded them: nft -f /etc/lan.nft;
+again: 
+other rules: nft -f /etc/lan.nft;
+-- the CA
+say: fleet CA trusted
+trust store;
+again: 
+cut off before the trust store had it: trust store;
+another CA, and the trust store fails: trust store;
+the next apply: trust store;
+again: " ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
 # The role's log is root's alone, and a trace (bash -x) is switched off before anything goes into
 # it: the script carries the stack's files in its variables
 touch "$tmp/role.log"; chmod 0644 "$tmp/role.log"
@@ -1385,10 +1549,25 @@ ks_stack_leave km-tor km-pihole >/dev/null; grep -q "^sleep 35" "$d/log"; is "$o
 # an update: when one of the two gets another image
 block=$(sed -n "/^leans() {/p; /^leave_first() {/,/^}/p" kiwi-stack)
 printf "km-tor.service pending\nkm-pihole.service false\n" > "$d/plan"; : > "$d/log"
-upd() { ( set -euo pipefail; . "$d/stack.env"; eval "${block//\"\$0\"/\"$d/kiwi-stack\"}"; leave_first ) >/dev/null; }
+upd() { ( set -euo pipefail; . "$d/stack.env"; declare -A RENAMED=(); for n in "$@"; do RENAMED[$n]=old:1; done
+          eval "${block//\"\$0\"/\"$d/kiwi-stack\"}"; leave_first ) >/dev/null; }
 upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; grep -q "^sleep 35" "$d/log"
+# (one whose unit names its image otherwise than its container: podman asks by the container'"'"'s name. Said when it restarts)
+: > "$d/log"; rm -f "$d/run/leaving"; upd km-vpn-server; [[ ! -s $d/log ]]
 '
 grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
+[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
+# a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
+bash -c '
+set -euo pipefail
+. ./lib.sh
+known() { ( set +u; KS_SEED_FROM=$1; ks_seed_before "$2" ); }
+known "aaaa11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" bbbb11112222
+for none in "|aaaa11112222" "aaaa11112222|" "aaaa11112222|aaaa1111" "aaaa11112222 bbbb11112222|cccc11112222" "aaaa bbbb|aaaa bbbb x"; do
+    if known "${none%|*}" "${none#*|}"; then echo "a seed the fleet never named was taken: $none"; exit 1; fi
+done
+grep -q "ks_seed_before \"\$old_seed\"; then" lib.sh
+'
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
 set -euo pipefail
@@ -1430,6 +1609,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 kn-db.service|db:1|true
 kn-web.service|web:1|false
@@ -1600,6 +1783,23 @@ kiwi-stack: something has applied on this machine for 15 minutes: try again when
 exit 75
 kiwi-stack: something has applied on this machine for 15 minutes: try again when it is done
 exit 75
+-- an apply gave a unit another name of the image its container runs, and restarted nothing: the update asks by the unit's name
+restarted: no, runs w11, web:1 is w11, exit 0
+podman pull -q web:1.2
+-- a newer image by the unit's name: taken, and the container is made with that name
+update: new images for kn-web: waiting until they are well
+runs w12, made as web:1.2
+-- one it is not well on, after another such apply: the unit's name goes back
+update: new images for kn-web: waiting until they are well
+went back: kn-web w13 unhealthy, w12 restored
+runs w12 (web:1.3 is w12), exit 0
+kn-web web:1.3 w13 w12 back unhealthy
+-- the registry no longer has the name a container was made with: that one is asked for by its unit's name, and the update goes on
+update: kn-web: the registry no longer has web:1, the name its container was made with: asked by its unit's name
+update: new images for kn-web: waiting until they are well
+runs w14, exit 0
+-- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before
+exit 125
 -- a full disk, one image at a time: each is checked before its old copy goes
 update: web:1 (for kn-web.service), one at a time: the disk is nearly full
 update: new images for kn-web: waiting until they are well
@@ -1637,6 +1837,10 @@ web:1 is w1
 update: kn-web: a newer image than w2 came; it is tried
 update: new images for kn-web: waiting until they are well
 waited 5s, runs w4, (no notes)
+-- the stack's own units start again after an update only when a container of the stack restarted in it
+after that one: yes
+after one that found nothing newer: no
+after one that did not look at the images (auto_update off): no
 -- one without a check that restarts on its new image, one that stays up
 (pulled)
 update: new images for kn-db: waiting until they are well
@@ -1806,12 +2010,12 @@ EOF
 # containers in files (the code looks at them in subshells); nothing real is run.
 cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
-F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead"
-export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock
+F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead" "$F/quadlets"
+export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets
 eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
-leave_first() { :; }         # (a master's word before it stops has a test of its own)
+leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
 key() { printf '%s' "$1" | tr '/:@' '___'; }
@@ -1823,6 +2027,8 @@ image() { local id=$1; shift; echo "$*" > "$F/health/$id"; }
 registry() { echo "$2" > "$F/remote/$(key "$1")"; }              # REF ID: what the registry has now
 here() { echo "$2" > "$F/tag/$(key "$1")"; }                      # REF ID: what the name points at on the machine
 label() { echo true > "$F/label/$1"; }                            # NAME: it may go back by itself
+unit() { printf '[Container]\nImage=%s\n' "$2" > "$F/quadlets/$1.container"; }      # NAME REF: its unit names REF from now on
+starts() { sed -n 's/^Image=//p' "$F/quadlets/$1.container" 2>/dev/null || true; }      # NAME: the name its unit starts, when it has one here
 unlabel() { rm -f "$F/label/$1"; }
 tick() { echo $(( $(cat "$F/clock" 2>/dev/null || echo 100) + 1 )) > "$F/clock"; cat "$F/clock"; }
 create() {                                                         # NAME REF: a new container of what REF points at now
@@ -1883,10 +2089,13 @@ fake() {
         "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
         "healthcheck run") touch "$F/c/$3/asked" ;;
-        "auto-update --dry-run")
+        "auto-update --dry-run")      # (a name the registry no longer has: "failed" for that one, the others as they are, and 125)
+            n=0
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
-                if [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
-            done ;;
+                if [[ ! -e $F/remote/$(key "$d") ]]; then echo "$c.service $d failed"; echo "Error: checking image updates for container $c: reading manifest of $d: manifest unknown" >&2; n=125
+                elif [[ $(cat "$F/remote/$(key "$d")") != "$(runs "$c")" ]]; then echo "$c.service $d pending"; else echo "$c.service $d false"; fi
+            done
+            return "$n" ;;
         "auto-update --format")   # as podman: every new image pulled first, then the units restarted one by one; one that
             local -A had=()           # does not start gets the image it had, its name points there again: "rolled back"
             for c in "$F"/c/*; do d=$(cat "$c/ref"); [[ -n ${had[$d]:-} ]] || had[$d]=$(tagged "$d"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
@@ -1908,7 +2117,7 @@ podman() { fake podman "$@"; }
 docker() { fake docker "$@"; }
 systemctl() {
     case $1 in
-        restart) create "${2%.service}" "$(cat "$F/c/${2%.service}/ref")" ;;
+        restart) create "${2%.service}" "$(n=$(starts "${2%.service}"); echo "${n:-$(cat "$F/c/${2%.service}/ref")}")" ;;
         is-active) if [[ -d $F/c/${2%.service} ]] && ! dead "${2%.service}"; then echo active; else echo failed; fi ;;
         is-failed) [[ -d $F/c/${3%.service} ]] && dead "${3%.service}" ;;
     esac
@@ -1946,6 +2155,10 @@ echo "-- an apply that pulls it (auto_update off)"; (
 echo "-- a newer image comes"; slept >/dev/null
 registry web:1 w4
 update; echo "waited $(slept)s, runs $(runs kn-web), $(notes)"
+echo "-- the stack's own units start again after an update only when a container of the stack restarted in it"
+echo "after that one: $(any_restarted && echo yes || echo no)"
+update >/dev/null; echo "after one that found nothing newer: $(any_restarted && echo yes || echo no)"
+( REMEMBERED=0; echo "after one that did not look at the images (auto_update off): $(any_restarted && echo yes || echo no)" )
 echo "-- one without a check that restarts on its new image, one that stays up"
 registry db:1 d2
 update; echo "waited $(slept)s, runs $(runs kn-db)"
@@ -2051,6 +2264,25 @@ exec 9>"$KS_APPLY_LOCK"; flock 9; backup_first() { echo "(a backup)"; }
 ( KS_APPLY_LOCK_WAIT=0; update --forget kn-tang ) 2>&1 || echo "exit $?"
 exec 9>&-; backup_first() { :; }
 [[ $STACK_RUNTIME == podman ]] || exit 0
+echo "-- an apply gave a unit another name of the image its container runs, and restarted nothing: the update asks by the unit's name"
+STACK_SERVICES="kn-web kn-db"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w11 healthy; image w12 healthy; image w13 starting unhealthy; image d1 -
+here web:1 w11; here web:1.2 w11; registry web:1.2 w11; here db:1 d1; registry db:1 d1; create kn-web web:1; create kn-db db:1; label kn-web
+unit kn-web web:1.2; registry web:1 w12; : > "$F/log"        # (the name it was made with has a newer image: not its unit's)
+was=$(life kn-web); update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), web:1 is $(tagged web:1), exit $UPDATE_RC"
+grep -E "^podman (pull|auto-update --format)" "$F/log"
+echo "-- a newer image by the unit's name: taken, and the container is made with that name"
+registry web:1.2 w12; update; echo "runs $(runs kn-web), made as $(cat "$F/c/kn-web/ref")"
+echo "-- one it is not well on, after another such apply: the unit's name goes back"
+unit kn-web web:1.3; here web:1.3 w12; registry web:1.3 w13
+update; echo "runs $(runs kn-web) (web:1.3 is $(tagged web:1.3)), exit $UPDATE_RC"; notes; slept >/dev/null
+echo "-- the registry no longer has the name a container was made with: that one is asked for by its unit's name, and the update goes on"
+rm -f "$KS_WENT_BACK"; here web:1 w12; create kn-web web:1; unit kn-web web:1.4; here web:1.4 w12; image w14 healthy; registry web:1.4 w14
+rm -f "$F/remote/$(key web:1)"
+update > "$F/out" 2>&1; grep -v '^Error' "$F/out" || true; echo "runs $(runs kn-web), exit $UPDATE_RC"
+echo "-- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before"
+unit kn-web web:1.5; here web:1.5 w14; registry web:1.5 w14; rm -f "$F/remote/$(key db:1)"
+update > "$F/out" 2>&1; grep -v '^Error' "$F/out" || true; echo "exit $UPDATE_RC"; registry db:1 d1
+rm -f "$F/quadlets"/*
 echo "-- a full disk, one image at a time: each is checked before its old copy goes"
 STACK_SERVICES="kn-web"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w9 healthy; image w10 starting unhealthy
 here web:1 w9; registry web:1 w10; create kn-web web:1; label kn-web; tight() { return 0; }; : > "$F/log"
