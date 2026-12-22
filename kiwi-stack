@@ -499,7 +499,6 @@ KEEP_TAG=localhost/kiwi-stack-before
 GOBACK_LABEL='{{index .Config.Labels "kiwi.update.go-back"}}'
 declare -A WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=()
 UPDATE_RC=0      # the update's exit: not 0 when it failed, or left a container that is not well
-REMEMBERED=0     # remember_images ran: the update looked at the containers before it changed anything
 note_of() { awk -v n="$1" '$1 == n' "$WENT_BACK" 2>/dev/null | head -n 1; }
 note_write() {   # NAME REF NEW OLD KIND WHY...: in place of the note NAME had
     mkdir -p "${WENT_BACK%/*}"
@@ -518,7 +517,7 @@ went_back_drop() {   # NAME: its note goes, and with a kept one the tag that kep
 remember_images() {   # [NAME...]: before an update, each running container's image, its image name, health and choice
     local s id ref gb hs seen cid started n r old kind line lines=() field='{{.Config.Image}}'
     [[ $STACK_RUNTIME == podman ]] && field='{{.ImageName}}'
-    if (( $# == 0 )); then WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=() WAS_LIFE=() NEVER_RAN=(); REMEMBERED=1; set -- $STACK_SERVICES; fi
+    if (( $# == 0 )); then WAS_IMAGE=() WAS_REF=() WAS_GOOD=() WAS_GOBACK=() WAS_HEALTH=() WAS_LIFE=() NEVER_RAN=(); set -- $STACK_SERVICES; fi
     for s in "$@"; do
         id='' ref='' gb='' hs=''
         IFS='|' read -r id ref gb <<<"$(ctr container inspect -f "{{.Image}}|$field|$GOBACK_LABEL" "$s" 2>/dev/null || true)" || true
@@ -529,6 +528,7 @@ remember_images() {   # [NAME...]: before an update, each running container's im
         WAS_IMAGE[$s]=$id WAS_REF[$s]=$ref WAS_GOOD[$s]=$id WAS_GOBACK[$s]=$gb WAS_HEALTH[$s]=$hs
         WAS_LIFE[$s]="${cid:--} $(epoch "$started")"
     done
+    REMEMBERED=1
     # one an earlier update kept on its new image: to go back is to the image it had before that one
     [[ -s $WENT_BACK ]] || return 0
     mapfile -t lines < "$WENT_BACK"
@@ -544,6 +544,7 @@ remember_images() {   # [NAME...]: before an update, each running container's im
 # unchanged network, 22 Dec 2026; the sshd log fail2ban reads began empty each time). True when a container of the stack
 # is another one than when the update began, is gone, or is new; false for an update that did not look at the images at
 # all (auto_update off).
+REMEMBERED=0     # remember_images ran: the update looked at the containers before it changed anything
 any_restarted() {
     local s seen cid started life
     (( REMEMBERED )) || return 1
