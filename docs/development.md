@@ -30,9 +30,10 @@ process is systemd, without a network:
 bash tests/timer-systemd.sh
 ```
 
-It needs podman and takes about four minutes. It shows that a timer whose
-time is changed while it runs would start its service at once, and that an
-apply's timers do not. It is not part of `tests/check.sh`.
+It needs podman and takes about ten minutes. It shows that a timer whose
+time is changed while it runs, or passes while the stack is stopped, would
+start its service at once, and that the timers of kiwi-stack and of its parts
+do not. It is not part of `tests/check.sh`.
 
 ## What CI checks
 

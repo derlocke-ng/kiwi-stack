@@ -2350,7 +2350,9 @@ ks_stack_unpack() {
     done
     ks_stack_drop_old "$dd"
     for unit in "${KS_STACK_UNITS[@]}"; do
-        ks_file "unit/$unit" "$KS_SYSTEMD_DIR/$unit" 0644
+        # (a part's own calendar timer, the backup's or the VPN client's, does not start at once for another time either)
+        if [[ $unit == *.timer ]] && ks_content "unit/$unit" | grep -qi '^OnCalendar='; then ks_content "unit/$unit" | ks_timer "$unit"
+        else ks_file "unit/$unit" "$KS_SYSTEMD_DIR/$unit" 0644; fi
     done
     if [[ $KS_STACK_RUNTIME == podman ]]; then
         # the quadlets: every unit this tool wrote before goes first, so a module
