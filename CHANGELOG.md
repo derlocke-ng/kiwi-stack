@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.86 — Masters that leave quietly
 
 - **A master that is about to stop answers no ping.** A machine asks its DNS server whether it stops only then. Asked every few seconds, the question went into Pi-hole's log, which keeps 91 days: 48 MB for each machine.
 - **A bundle from a newer kiwi-modules** that sets something this kiwi-stack does not know is refused by `kiwi-stack apply DIR` before anything is touched. It was left out without a word.
