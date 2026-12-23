@@ -2526,7 +2526,9 @@ ks_stack_unpack() {
             ks_say "the fleet's seed was replaced ($old_seed -> $KS_SEED_ID): the secrets that follow it change now"
         elif [[ -n $old_seed && -n ${KS_SEED_ID:-} && $old_seed != "$KS_SEED_ID" ]]; then
             ks_die "the fleet's seed changed ($old_seed -> $KS_SEED_ID): the generated secrets differ from the ones the" \
-                   "running databases were set up with. Restore secrets/seed from the fleet backup; to start over with" \
+                   "running databases were set up with. Nothing changed here. A network that was restored from an older" \
+                   "backup: rotate its service secrets (kiwi-server rotate NETWORK seed), which brings every machine onto" \
+                   "one set. Its secrets/seed was lost: restore that file from the network backup. To start over with" \
                    "new secrets on an empty stack, remove $KS_STACK_ENV and the data directories first"
         fi
         old_rt=$(sed -n 's/^STACK_RUNTIME=//p' "$KS_STACK_ENV")

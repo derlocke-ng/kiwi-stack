@@ -19,8 +19,11 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    of the stack are derived. The bundle carries a short name of its seed.
    When the machine already runs a stack from another seed, the apply stops:
    the running databases know the old passwords. The one exception is a
-   bundle that names the running seed as the one it replaced. kiwi-server
-   makes such bundles when it replaces a fleet's seed.
+   bundle that names the running seed as one that it replaced. kiwi-server
+   makes such bundles when it replaces a fleet's seed. A network that was
+   restored from an older backup may not know the running seed: rotating its
+   service secrets (`kiwi-server rotate NETWORK seed`) brings every machine
+   onto one set again.
 4. **A backup before a new version.** When the bundle brings another image
    for an app whose data the backup app keeps, that app is backed up first. A
    new version may change the data at its first start, and an older version

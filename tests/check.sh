@@ -2238,6 +2238,12 @@ for none in "|aaaa11112222" "aaaa11112222|" "aaaa11112222|aaaa1111" "aaaa1111222
     if known "${none%|*}" "${none#*|}"; then echo "a seed the fleet never named was taken: $none"; exit 1; fi
 done
 grep -q "ks_seed_before \"\$old_seed\"; then" lib.sh
+# one it never named ends the apply before anything changes, and the message names both ways out
+t=$(mktemp -d); trap "rm -rf \"$t\"" EXIT
+echo STACK_SEED_ID=cccc11112222 > "$t/stack.env"
+said=$( ( set +eu; KS_STACK_ENV=$t/stack.env KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+    ks_stack_preflight() { exit 0; }; ks_retire_docker() { :; }; ks_stack_unpack ) 2>&1 ) && { echo "a seed the fleet never named was taken"; exit 1; }
+[[ $said == *"rotate NETWORK seed"* && $said == *"restore that file from the network backup"* && ! -e $t/stack ]] || { echo "the refusal of another seed must name the ways out: $said"; exit 1; }
 '
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '
