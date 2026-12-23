@@ -2231,7 +2231,7 @@ grep -q '^        start)   proxy_start; "$0" stay' kiwi-stack && [[ $(grep -c '^
 # a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
 bash -c '
 set -euo pipefail
-. ./lib.sh
+. <(sed "s/\[\[ \$EUID -eq 0 \]\]/true/" lib.sh)   # (the checks run without root, too)
 known() { ( set +u; KS_SEED_FROM=$1; ks_seed_before "$2" ); }
 known "aaaa11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" bbbb11112222
 for none in "|aaaa11112222" "aaaa11112222|" "aaaa11112222|aaaa1111" "aaaa11112222 bbbb11112222|cccc11112222" "aaaa bbbb|aaaa bbbb x"; do
