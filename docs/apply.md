@@ -50,7 +50,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    their image name stands for now.
    With docker it does the same: `docker compose up` replaces the containers
    whose settings or image changed, and a container that mounts a changed file
-   restarts. The whole stack stops and starts when one of its networks changed,
+   restarts. The reverse proxy reloads for a new configuration or certificate.
+   The whole stack stops and starts when one of its networks changed,
    and when `docker compose up` fails. Then it starts the other
    host units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
@@ -115,15 +116,24 @@ that name the new image. Then the apply stops before it changes the stack.
 With `auto_update` off, an apply also fetches newer images under the same names. It asks for those
 of the apps with a backup first, so a newer one counts as a new version here.
 
-## New certificates
+## A new configuration or certificate of the reverse proxy
 
-A new TLS certificate chain or private key of the reverse proxy (the `.pem` files in its
-`PREFIX-nginx` folder) restarts nothing. The apply writes the file in place, so the running
-container sees it, and nginx reloads: it checks its configuration with the new files and its
-workers finish their connections. This happens at once, also while other restarts wait. If
-nginx refuses, it restarts instead, or waits with the held restarts. An apply that ends before
-the reload does it at the next run (`/etc/kiwi-server/reload-pending`). Another container that mounts
-the proxy's certificate, such as Kanidm's, restarts for it as before.
+A new `nginx.conf`, TLS certificate chain or private key of the reverse proxy (`nginx.conf` and the
+`.pem` files in its `PREFIX-nginx` folder) restarts nothing. The apply writes the file in place, so
+the running container sees it, and nginx reloads: it checks its configuration with the new files and
+its workers finish their connections. The apply waits until the new workers run. This happens at once, also while other restarts wait. An apply
+that ends before the reload does it at the next run. Another container that mounts the proxy's
+certificate, such as Kanidm's, restarts for it as before. A new image, unit file or mounted file of
+the proxy still restarts it.
+
+If nginx refuses a new configuration, the file it runs with goes back in place. The apply prints
+nginx's reason, runs its other steps and returns the exit code 76. While a restart of the proxy waits
+anyway, the new configuration waits with it. If nginx refuses a new certificate, it restarts, or waits
+with the held restarts. The same applies when its check passes but the running nginx does not take the
+files, for example because a port is in use: the apply prints nginx's reason.
+
+A power cut during the write leaves the complete file next to the cut-off one, as `FILE.whole`.
+`kiwi-stack start`, which every boot runs, puts it in place before the proxy starts.
 
 ## Another name for the same image
 
