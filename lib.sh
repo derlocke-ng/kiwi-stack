@@ -1658,6 +1658,22 @@ ks_stack_hold() { # SERVICE...
     printf '%s\n' "$@" "${KS_KEPT_DUE[@]}" | sort -u > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
     ks_say "held for the update window: $* (kiwi-stack held restarts them now)"
     KS_HELD=1
+    ks_held_past_vpn "$@"
+    return 0
+}
+# An app that is to go out through the VPN only from now on runs as it was until its restart (podman; docker holds none): said.
+# Its unit asks for the rule of its new address before it starts; asked here for the address it has now
+ks_held_past_vpn() { # SERVICE...
+    local svc ask ip past=()
+    for svc; do
+        ask=$(sed -n 's/^ExecStartPre=\(.*through-vpn\.sh has\) [0-9.]*$/\1/p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
+        [[ -n $ask ]] || continue
+        for ip in $(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$svc" 2>/dev/null); do
+            # shellcheck disable=SC2086   # a command line, as systemd splits it
+            $ask "$ip" >/dev/null 2>&1 </dev/null || { past+=("$svc"); break; }
+        done
+    done
+    (( ! ${#past[@]} )) || ks_warn "${past[*]}: not through the VPN before the restart in the update window (kiwi-stack held: now)"
     return 0
 }
 # A master's VPN server restarted on its own (above, after `kiwi-stack up`): its stack network is torn

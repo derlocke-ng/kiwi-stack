@@ -55,3 +55,19 @@ Host units are in `host-units/`, the unit files of the containers in
 
 The names say `kiwi-server` because a machine installed by kiwi-server and a
 machine applied by hand end up the same.
+
+## A container with a condition
+
+A service in the bundle's `docker-compose.yml` can name a command that has to succeed before the
+container starts:
+
+```yaml
+services:
+  kn-app:
+    x-kiwi-check: /usr/bin/bash /home/user/docker/kiwi/through-vpn.sh has 172.28.0.40
+```
+
+kiwi-stack asks it before each `docker compose up`. When the command fails, this container and those
+that need it (`depends_on`, or its network) do not start, or are removed when they run. The rest of
+the stack starts, and `kiwi-stack verify` names what is missing. With podman, kiwi-modules writes the command into the
+container's unit as `ExecStartPre`.
