@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.91 — The journal of the unit that failed
+
+- An apply that ends because units did not start names the journal of the one that failed, not of one that only waited for it.
+
 ## 0.9.90 — A held apply no longer fails for a service that waits for the window
 
 - An apply whose restarts are held for the maintenance window no longer fails for a new service that waits for the window too. One that has to run before the containers still counts.
