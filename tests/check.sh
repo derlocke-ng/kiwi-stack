@@ -755,6 +755,10 @@ ks_firewall_trust_stack')
 looks=$(sed -n '/^LOOK=/,/^}$/p; /^docker_state() /p; /^ctr() /p' kiwi-stack)
 [[ $(bash -c "set -euo pipefail; $looks"'
 docker() { echo; return 1; }; STACK_RUNTIME=docker; docker_state kn-x') == missing ]]
+# ... and in an apply: a container that is not there is said as one, in one line (the empty one was read, and what came after it
+# met a closed pipe: an apply that went well left role.failed on the machine, 23 Dec 2026)
+[[ $(bash -c 'set -euo pipefail; . ./lib.sh; docker() { echo; return 1; }; ks_docker_look kn-x') == "- - false" ]]
+[[ $(bash -c 'set -euo pipefail; . ./lib.sh; docker() { echo "abc bridge true"; }; ks_docker_look kn-x') == "abc bridge true" ]]
 [[ $(bash -c "$looks"'
 docker() { echo "$4"; }; podman() { echo "$4"; }; for STACK_RUNTIME in docker podman; do look kn-x; done' | grep -c '{{\.ID}}') == 2 ]]
 [[ $(bash -c "$looks"'
