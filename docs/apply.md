@@ -39,7 +39,9 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 6. **Itself.** It installs the `kiwi-stack` command and its library, and
    writes `/etc/kiwi-server/stack.env`, which the command reads later.
 7. **The firewall.** It opens the stack's ports in firewalld or ufw.
-8. **The start.** It fetches every image, with retries. An image that an
+8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
+   first when it changed, before any container is started or made anew. Then the
+   apply fetches every image, with retries. An image that an
    update [went back](usage.md#when-a-new-image-does-not-work) from is not
    taken: the image name points at the old image again. On a first apply it
    starts the whole stack. On a machine whose stack already runs under podman,
@@ -49,8 +51,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    With docker it does the same: `docker compose up` replaces the containers
    whose settings or image changed, and a container that mounts a changed file
    restarts. The whole stack stops and starts when one of its networks changed,
-   and when `docker compose up` fails. Then it starts the host
-   units and the timers the bundle asks for: a daily restart of the VPN client
+   and when `docker compose up` fails. Then it starts the other
+   host units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
 9. **The check.** It runs `kiwi-stack verify`. Every container must be
    running, and the containers this apply made, started or restarted must be
@@ -85,7 +87,9 @@ by a permission may run only when one of them changed.
 With `KS_HOLD_RESTARTS=1` in its environment, an apply on a stack that runs writes every file and
 starts what is new, but restarts nothing: the services that would restart are listed in
 `/etc/kiwi-server/restart-pending` and keep running as they were, and the parts' own scripts on
-the machine wait with them. `kiwi-stack held` restarts them later. kiwi-server uses this for a
+the machine wait with them, except those that start before the stack
+(`Before=kiwi-stack.service`): these start at once when they changed. `kiwi-stack held` restarts
+what waits later. kiwi-server uses this for a
 change that reached the machine as an effect of something elsewhere: its agent runs
 `kiwi-stack held` in the machine's update window. A first apply, and an apply without the
 variable, restart at once as before.

@@ -613,11 +613,12 @@ unit_status')
 [[ $out == $'status --no-pager -n 0 km-acme.timer\nstatus --no-pager -n 10 km-broken.service' ]]
 # the stack's stop waits for its own units, but not for one that systemd stops after the stack (kn-mesh): that one waits
 # for this very stop, and a restart took 90 seconds longer
-out=$(bash -c "$(sed -n '/^host_units_stop() {/,/^}/p' kiwi-stack)"'
+out=$(bash -c "$(sed -n '/^before_stack() {/p; /^units_before() {/,/^}/p; /^host_units_stop() {/,/^}/p' kiwi-stack)"'
 STACK_UNITS="kn-backup.timer kn-mesh.service"
 systemctl() { if [[ $1 == show ]]; then if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; else echo shutdown.target; fi; else echo "$*"; fi; }
-host_units_stop')
-[[ $out == $'stop kn-backup.timer\nstop --no-block kn-mesh.service' ]]
+host_units_stop; units_before')
+[[ $out == $'stop kn-backup.timer\nstop --no-block kn-mesh.service\nstart kn-mesh.service' ]]
+[[ $(grep -c "units_before; \(systemctl start kiwi-stack.target\|up_all\)" kiwi-stack) == 4 ]]
 [[ $(grep -c "own_dns off; host_units_stop;" kiwi-stack) == 2 ]]
 # the backup before an update asks the backup module for a backup (its script wants the verb:
 # without it, it prints its usage and every update stopped, 0.9.31)
@@ -1123,7 +1124,26 @@ run "a host-side file no unit names" "$KS_STACK_DIR/kiwi/something-new.conf"
 echo "-- from nothing"; KS_CHANGED=(); ks_stack_units_start 1 | grep -c "^restart"
 echo "-- an earlier apply ended before its units ran"; : > "$(ks_pending_units)"; KS_STACK_FILES=(); KS_STACK_QUADLETS=(); KS_STACK_SERVICES=()
 ks_stack_note_pending; ks_stack_units_start 0 | grep -c "^restart"
-echo "marker left: $([[ -e $(ks_pending_units) ]] && echo yes || echo no)"' _ "$tmp/un")
+echo "marker left: $([[ -e $(ks_pending_units) ]] && echo yes || echo no)"
+# the ones that say Before=kiwi-stack.service start before the containers, and not a second time after them
+printf "[Unit]\nBefore=docker.service kiwi-stack.service\n[Service]\nExecStart=/usr/bin/bash $KS_STACK_DIR/kiwi/way.sh watch\n" > "$KS_SYSTEMD_DIR/kn-way.service"
+KS_STACK_UNITS=(kn-gateway.service kn-way.service); KS_UNITS_WERE_PENDING=0
+both() { echo "-- $1"; shift; KS_CHANGED=("$@"); ks_stack_units_before; echo "containers"; ks_stack_units_start "${WHOLE:-0}" | grep -v "^say:" || true; }
+both "before: nothing changed"
+both "before: its script changed, and the gateway'"'"'s" "$KS_STACK_DIR/kiwi/way.sh" "$KS_STACK_DIR/kiwi/gw.sh"
+WHOLE=1; both "before: and the stack from nothing" "$KS_STACK_DIR/kiwi/way.sh"
+WHOLE=0; KS_UNITS_WERE_PENDING=0; rm -f "$(ks_pending_units)"
+# while something waits for the update window, the units wait too, but not these: they ran, and a later apply leaves them alone
+held() { echo "-- held: $1"; shift; KS_CHANGED=("$@"); KS_HELD=1; ks_stack_note_pending; ks_stack_units_before; ks_stack_units_after 0; }
+held "the gateway'"'"'s script changed" "$KS_STACK_DIR/kiwi/gw.sh"
+held "nothing changed"
+held "its own script changed" "$KS_STACK_DIR/kiwi/way.sh"
+held "nothing changed"
+echo "-- held: an apply that was cut off before its units ran"; KS_CHANGED=("$KS_STACK_DIR/kiwi/gw.sh"); ks_stack_note_pending
+held "the one after it"
+echo "-- and one that holds nothing"; KS_HELD=0; ks_stack_note_pending; ks_stack_units_before; ks_stack_units_after 0 | grep -v "^say:"
+echo "marker left: $([[ -e $(ks_pending_units) ]] && echo yes || echo no)"
+' _ "$tmp/un")
 if [[ -s $tmp/un/trapped ]]; then echo "the role's error trap fired while the units were judged: $(sort -u "$tmp/un/trapped" | tr '\n' ' ')"; exit 1; fi
 [[ $out == "-- nothing changed
 restart kn-broken.service
@@ -1151,7 +1171,33 @@ restart kn-broken.service
 5
 -- an earlier apply ended before its units ran
 5
-marker left: no" ]]
+marker left: no
+-- before: nothing changed
+containers
+-- before: its script changed, and the gateway's
+restart kn-way.service
+containers
+restart kn-gateway.service
+-- before: and the stack from nothing
+restart kn-way.service
+containers
+restart kn-gateway.service
+restart kn-way.service
+-- held: the gateway's script changed
+-- held: nothing changed
+-- held: its own script changed
+restart kn-way.service
+-- held: nothing changed
+-- held: an apply that was cut off before its units ran
+-- held: the one after it
+restart kn-way.service
+-- and one that holds nothing
+restart kn-gateway.service
+marker left: no" ]] || { echo "the stack's units:"; echo "$out"; exit 1; }
+for f in ks_stack_apply ks_stack_parts; do      # after systemd read them, and before anything of the stack is pulled or starts
+    [[ $(sed -n "/^$f() {/,/^}/p" lib.sh | grep -o "ks_reload all\|ks_stack_units_before\|ks_stack_pull\|kiwi-stack up\|ks_docker_up\|restart kiwi-stack.service" | uniq | head -n 2 | tr '\n' ,) \
+        == "ks_reload all,ks_stack_units_before," ]] || { echo "$f must start the units that come before the containers first"; exit 1; }
+done
 # An apply that changes nothing restarts, reloads and rewrites nothing (kiwi-server's backlog 269). systemd-resolved
 # restarts only for a setting it has not read; the kernel's settings and modules files are written whole and only when
 # they differ; the home network's rules are loaded only when they differ or are not loaded; the network's CA goes into
