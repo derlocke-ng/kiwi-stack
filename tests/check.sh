@@ -128,6 +128,20 @@ grep -qx "server 10.8.0.1 iburst prefer" "$T/chrony.conf"; grep -q "^pool 2.debi
 [[ $(grep -c " iburst nts$" "$T/chrony.conf") == 3 ]]; ! grep -q "10.8.0.1" "$T/chrony.conf"; grep -q "^pool 2.debian" "$T/chrony.conf"
 grep -qx "restart chrony.service" "$T/log"; : > "$T/log"; [[ -z $(ks_time_servers) ]]; ! grep -q restart "$T/log"
 '
+# the mesh app on Debian: `wg` and `nft` are installed where they are missing, and a machine without the Internet goes on
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+source ./lib.sh; T=$(mktemp -d "$KS_TMP/tools.XXXXXX"); os=debian; got=0
+ks_is_debian() { [[ $os == debian ]]; }; ks_warn() { echo "warn: $*"; }
+command() { if [[ $1 == -v ]]; then [[ " $has " == *" $2 "* ]]; else builtin command "$@"; fi; }
+ks_apt() { echo "apt $*" >> "$T/log"; return "$got"; }
+said() { : > "$T/log"; ks_app_tools; cat "$T/log"; }
+KS_STACK_MODULES=(mesh dns); has=""; [[ $(said) == "apt wireguard-tools"$'"'"'\n'"'"'"apt nftables" ]]
+has="wg nft"; [[ -z $(said) ]]
+has=nft; os=ostree; [[ -z $(said) ]]
+os=debian; KS_STACK_MODULES=(vpn-client dns); has=""; [[ -z $(said) ]]
+KS_STACK_MODULES=(mesh); has=nft; got=1; [[ $(said) == *"warn: wireguard-tools could not be installed"* ]]
+'
 # known noise in the log (the owner, 18 Dec 2026: "silence both, but make that visible"): silenced only while the program
 # itself still says it, listed with its message and since when; once it no longer says it, the silence and the line go.
 # What someone else silenced is left alone and not listed. Under the role's error trap, inherited by subshells
