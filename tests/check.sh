@@ -1774,6 +1774,13 @@ grep -qx "PrivateKey = old0000" "$dest"; grep -qx "Endpoint = 192.0.2.9:51820" "
 # keys no config names any more go; the ones of a trial, of a config and the ones given stay
 "$KS_WG_SCRIPT" tidy "$pub"; [[ $(ls "$d/keys"/*.key | wc -l) == 2 ]]
 "$KS_WG_SCRIPT" watch >/dev/null; "$KS_WG_SCRIPT" tidy; [[ -z $(ls "$d/keys"/*.key 2>/dev/null) ]]
+# a trial whose files are not all there (a power cut while it was taken away): the config in place stays as it is
+cp "$dest" "$d/c"; echo nobody > "$d/known"
+for gone in "one two" one; do
+    mkdir -p "$trial"; cp "$dest" "$trial/two"; echo x > "$trial/one"; for f in $gone; do rm "$trial/$f"; done
+    echo 0 > "$trial/wait"; : > "$trial/used"; echo "$dest" > "$trial/dest"
+    "$KS_WG_SCRIPT" watch; "$KS_WG_SCRIPT" watch; cmp "$dest" "$d/c"; [[ ! -e $trial ]]
+done
 # neither key was made here (another server, a new peer): no trial
 conf "" aaaa p0 > "$dest"; conf "" bbbb p1 > "$d/bundle/kn-vpn-client/wg0.conf"; ks_wg_preflight; ks_wg_put kn-vpn-client/wg0.conf 0600; [[ ! -e $trial ]]
 KS_FILES[stack/kn-vpn-client/wg0.conf]=$(conf "$pub" "" p1 | base64 -w0)       # (embedded in a role script; its key went above)
