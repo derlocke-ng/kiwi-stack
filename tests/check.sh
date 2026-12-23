@@ -1132,6 +1132,17 @@ both() { echo "-- $1"; shift; KS_CHANGED=("$@"); ks_stack_units_before; echo "co
 both "before: nothing changed"
 both "before: its script changed, and the gateway'"'"'s" "$KS_STACK_DIR/kiwi/way.sh" "$KS_STACK_DIR/kiwi/gw.sh"
 WHOLE=1; both "before: and the stack from nothing" "$KS_STACK_DIR/kiwi/way.sh"
+WHOLE=0; KS_UNITS_WERE_PENDING=0; rm -f "$(ks_pending_units)"
+# while something waits for the update window, the units wait too, but not these: they ran, and a later apply leaves them alone
+held() { echo "-- held: $1"; shift; KS_CHANGED=("$@"); KS_HELD=1; ks_stack_note_pending; ks_stack_units_before; ks_stack_units_after 0; }
+held "the gateway'"'"'s script changed" "$KS_STACK_DIR/kiwi/gw.sh"
+held "nothing changed"
+held "its own script changed" "$KS_STACK_DIR/kiwi/way.sh"
+held "nothing changed"
+echo "-- held: an apply that was cut off before its units ran"; KS_CHANGED=("$KS_STACK_DIR/kiwi/gw.sh"); ks_stack_note_pending
+held "the one after it"
+echo "-- and one that holds nothing"; KS_HELD=0; ks_stack_note_pending; ks_stack_units_before; ks_stack_units_after 0 | grep -v "^say:"
+echo "marker left: $([[ -e $(ks_pending_units) ]] && echo yes || echo no)"
 ' _ "$tmp/un")
 if [[ -s $tmp/un/trapped ]]; then echo "the role's error trap fired while the units were judged: $(sort -u "$tmp/un/trapped" | tr '\n' ' ')"; exit 1; fi
 [[ $out == "-- nothing changed
@@ -1171,7 +1182,18 @@ restart kn-gateway.service
 restart kn-way.service
 containers
 restart kn-gateway.service
-restart kn-way.service" ]] || { echo "the stack's units:"; echo "$out"; exit 1; }
+restart kn-way.service
+-- held: the gateway's script changed
+-- held: nothing changed
+-- held: its own script changed
+restart kn-way.service
+-- held: nothing changed
+-- held: an apply that was cut off before its units ran
+-- held: the one after it
+restart kn-way.service
+-- and one that holds nothing
+restart kn-gateway.service
+marker left: no" ]] || { echo "the stack's units:"; echo "$out"; exit 1; }
 for f in ks_stack_apply ks_stack_parts; do      # after systemd read them, and before anything of the stack is pulled or starts
     [[ $(sed -n "/^$f() {/,/^}/p" lib.sh | grep -o "ks_reload all\|ks_stack_units_before\|ks_stack_pull\|kiwi-stack up\|ks_docker_up\|restart kiwi-stack.service" | uniq | head -n 2 | tr '\n' ,) \
         == "ks_reload all,ks_stack_units_before," ]] || { echo "$f must start the units that come before the containers first"; exit 1; }

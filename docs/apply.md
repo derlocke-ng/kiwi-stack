@@ -87,7 +87,9 @@ by a permission may run only when one of them changed.
 With `KS_HOLD_RESTARTS=1` in its environment, an apply on a stack that runs writes every file and
 starts what is new, but restarts nothing: the services that would restart are listed in
 `/etc/kiwi-server/restart-pending` and keep running as they were, and the parts' own scripts on
-the machine wait with them. `kiwi-stack held` restarts them later. kiwi-server uses this for a
+the machine wait with them, except those that start before the stack
+(`Before=kiwi-stack.service`): these start at once when they changed. `kiwi-stack held` restarts
+what waits later. kiwi-server uses this for a
 change that reached the machine as an effect of something elsewhere: its agent runs
 `kiwi-stack held` in the machine's update window. A first apply, and an apply without the
 variable, restart at once as before.

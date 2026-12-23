@@ -1428,7 +1428,7 @@ ks_units_look() { # 1: all of them. What changed on the machine's side, for ks_u
     local unit f claimed
     KS_UNITS_ALL=${1:-0}
     mapfile -t KS_UNITS_CHANGES < <(ks_host_changes)
-    if (( ${KS_UNITS_WERE_PENDING:-0} )); then KS_UNITS_ALL=1; fi
+    if (( ${KS_UNITS_WERE_PENDING:-0} == 1 )); then KS_UNITS_ALL=1; fi
     for f in "${KS_UNITS_CHANGES[@]}"; do
         claimed=0
         for unit in "${KS_STACK_UNITS[@]}"; do
@@ -1437,9 +1437,12 @@ ks_units_look() { # 1: all of them. What changed on the machine's side, for ks_u
         if (( ! claimed )); then KS_UNITS_ALL=1; fi
     done
 }
+ks_unit_before() { grep -Eq '^Before=(.* )?kiwi-stack\.service( |$)' "${KS_SYSTEMD_DIR:-/etc/systemd/system}/$1" 2>/dev/null; }     # UNIT
 ks_unit_due() { # UNIT: it has to start now
     local f
     (( ! KS_UNITS_ALL )) || return 0
+    # (held for the update window by an earlier apply, which did start those that come before the containers)
+    if (( ${KS_UNITS_WERE_PENDING:-0} == 2 )) && ! ks_unit_before "$1"; then return 0; fi
     for f in "${KS_UNITS_CHANGES[@]}"; do
         if ks_unit_claims "$1" "$f"; then return 0; fi
     done
@@ -1451,16 +1454,25 @@ ks_unit_due() { # UNIT: it has to start now
 # One that does not start is said here, and the apply goes on: a container that must not run without it asks for it itself
 KS_UNITS_STARTED=()
 ks_stack_units_before() {
-    local unit dir=${KS_SYSTEMD_DIR:-/etc/systemd/system}
+    local unit
     KS_UNITS_STARTED=()
     ks_units_look 0
     for unit in "${KS_STACK_UNITS[@]}"; do
-        grep -Eq '^Before=(.* )?kiwi-stack\.service( |$)' "$dir/$unit" 2>/dev/null || continue
+        ks_unit_before "$unit" || continue
         ks_enable "$unit" 2>/dev/null || true
         ks_unit_due "$unit" || continue
         if systemctl restart "$unit"; then KS_UNITS_STARTED+=("$unit"); else ks_warn "$unit did not start — journalctl -u $unit"; fi
     done
     return 0
+}
+# After the containers. While restarts are held, a part's own script waits with its container (`kiwi-stack held` runs them
+# after it), and the note says that they wait: the next apply must not take this one for one that was cut off. It did, and
+# restarted the machine's WireGuard at every apply until the window, also when nothing had changed
+ks_stack_units_after() { # 1: the stack was started from nothing
+    if (( ! ${KS_HELD:-0} )); then ks_stack_units_start "$1"; return 0; fi
+    local note; note=$(ks_pending_units)
+    [[ -e $note ]] || return 0
+    echo held > "$note.tmp" && ks_replace "$note.tmp" "$note"
 }
 ks_stack_units_start() { # 1: the stack was started from nothing
     local unit left=0
@@ -1597,7 +1609,9 @@ ks_stack_note_pending() {
     # something of the stack changed: its units (a part's setup that runs on the machine) have to
     # run again, at this apply or, when it ends before, at the next
     KS_UNITS_WERE_PENDING=0
-    if [[ -e $(ks_pending_units) ]]; then KS_UNITS_WERE_PENDING=1; fi     # an earlier apply ended before its units ran
+    if [[ -e $(ks_pending_units) ]]; then      # an earlier apply ended before its units ran (1), or they wait for the window (2)
+        KS_UNITS_WERE_PENDING=1; [[ $(cat -- "$(ks_pending_units)") != held ]] || KS_UNITS_WERE_PENDING=2
+    fi
     if [[ -n $(ks_host_changes) ]]; then
         install -d -m 0755 "$(dirname "$(ks_pending_units)")"; : > "$(ks_pending_units)"
     fi
@@ -3485,7 +3499,7 @@ ks_stack_apply() {
     ks_stack_ready; ks_took ks_stack_ready
     ks_stack_leased "$restarted" "${touched[@]}"; ks_took ks_stack_leased
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
-    (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
+    ks_stack_units_after "$restarted"
     # what was just written, forced to the disk: after a power cut in the next minute the
     # stack's files would otherwise come back empty, and nothing would start
     sync -f "$KS_STACK_DIR" 2>/dev/null || sync
@@ -3615,7 +3629,7 @@ ks_stack_parts() {
     # runs again when something of the stack changed: until 0.9.37 this path left them, and a
     # setting that such a script applies waited for the next full apply
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
-    (( ${KS_HELD:-0} )) || ks_stack_units_start "$restarted"
+    ks_stack_units_after "$restarted"
     sync -f "$KS_STACK_DIR" 2>/dev/null || sync
     ks_stack_verified
     ks_stack_old_images
