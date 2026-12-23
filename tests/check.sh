@@ -1587,10 +1587,10 @@ DEAF=0; echo 7 > "$d/workers"; KS_PROXY_WAIT=1
 podman() {
     case "$*" in
         *worker*) echo "/proc/$(cat "$d/workers")/cmdline"; return 0 ;;
-        logs*) echo "x [notice] signal"; echo "x [emerg] limit_req uses another key"; echo "x [emerg] still could not bind()"; return 0 ;;
+        logs*) echo "x [notice] signal"; echo "x [emerg] ${EMERG:-limit_req uses another key}"; echo "x [emerg] still could not bind()"; return 0 ;;
     esac
     echo "podman $*" >> "$log"
-    if [[ $* == *"-s reload" && $REFUSE != 1 && $DEAF == 0 ]]; then echo $(( $(cat "$d/workers") + 1 )) > "$d/workers"; fi
+    if [[ $* == *"-s reload" && $REFUSE != 1 && ( $DEAF == 0 || $(cat "$d/kn-nginx/nginx.conf") != new ) ]]; then echo $(( $(cat "$d/workers") + 1 )) > "$d/workers"; fi
     [[ $REFUSE != 1 && ( $REFUSE != conf || $(cat "$d/kn-nginx/nginx.conf") != new ) ]] || { echo "nginx: [warn] w"; echo "nginx: [emerg] unknown directive"; return 1; }
 }
 docker() { if [[ $1 == inspect ]]; then echo true; else podman "$@"; fi; }
@@ -1629,7 +1629,17 @@ for rt in podman docker; do
     if grep -q "say:.* took" "$log"; then echo "a reload that nginx did not take is said to be taken"; exit 1; fi
     grep -qx "warn: kn-nginx did not reload its new configuration (x \[emerg\] limit_req uses another key): it restarts in the update window" "$log"
     [[ $rc == 1 && $(cat "$KS_PENDING") == kn-nginx && $(cat "$d/kn-nginx/nginx.conf") == new && -z $KS_PROXY_REFUSED ]]
-    conf; ks_stack_tls_reload; grep -q "restart kn-nginx" "$log"; DEAF=0
+    conf; ks_stack_tls_reload; grep -q "restart kn-nginx" "$log"
+    # a port something else has: a restart would leave no proxy, so the one it had is back, held or not. Its own port at another
+    # address gives the same words, and only a restart frees it
+    EMERG="bind() to 0.0.0.0:8099 failed (98: Address in use)"
+    for hold in 0 1; do
+        conf; echo "listen 443 ssl;" > "$d/nginx.conf-before"; KS_HOLD_RESTARTS=$hold ks_stack_tls_reload || true
+        ! grep -q "restart kn" "$log" && grep -q "warn: kn-nginx refused its new configuration and goes on with the one it had: x \[emerg\] bind() to 0.0.0.0:8099" "$log"
+        [[ $(cat "$d/kn-nginx/nginx.conf") == "listen 443 ssl;" && $KS_PROXY_REFUSED == kn-nginx && ! -e $KS_PENDING ]]
+    done
+    conf; echo "    listen 127.0.0.1:8099 ssl;" > "$d/nginx.conf-before"; ks_stack_tls_reload; grep -q "restart kn-nginx" "$log"
+    [[ $(cat "$d/kn-nginx/nginx.conf") == new && -z $KS_PROXY_REFUSED ]]; unset EMERG; DEAF=0
 done
 '
 # a power cut while one of the proxy's files is written in place: the start puts the whole one there, before any container
@@ -1663,7 +1673,7 @@ ks_put "$d/t" "$d/kn-nginx/nginx.conf" 0644 "$me"; proxy_whole; [[ $(cat "$d/kn-
 echo x > "$KS_CONF_BEFORE"; proxy_start; [[ ! -e $KS_CONF_BEFORE ]]                              # it does not run
 echo x > "$KS_CONF_BEFORE"; RUNS=true; proxy_start; [[ -e $KS_CONF_BEFORE ]]     # it runs, with that one
 '
-[[ $(grep -c '^        start)   proxy_start; ' kiwi-stack) == 2 && $(grep -c '^        up)      proxy_whole; ' kiwi-stack) == 2 ]] || { echo "start and up must look for a cut-off file of the proxy first"; exit 1; }
+[[ $(grep -c '^        start)   proxy_start; ' kiwi-stack) == 2 && $(grep -c '^        up)      proxy_whole || true; ' kiwi-stack) == 2 ]] || { echo "start and up must look for a cut-off file of the proxy first"; exit 1; }
 # the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -3406,15 +3416,18 @@ fi
 # docker keeps each container's ID and network; `up` makes anew what the case names. A master's names lead away before its
 # VPN server goes, and only then
 out=$(bash -c '. ./lib.sh; set +e; trap - ERR; d=$(mktemp -d); trap "rm -rf $d" EXIT
-KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_STACK_PREFIX=kn KS_PENDING=$d/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_FILES=(docker-compose.yml:0644 web/f:0644 vpn/f:0644)
-KS_STACK_SERVICES=(kn-vpn-server kn-pihole kn-web) KS_STACK_LIVE=() KS_PULL_MISSING=(); mkdir -p $d/web $d/vpn $d/id
+exec 9>&1; echo 7 > $d/workers; KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_STACK_PREFIX=kn KS_PENDING=$d/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_FILES=(docker-compose.yml:0644 web/f:0644 vpn/f:0644 kn-nginx/nginx.conf:0644)
+KS_STACK_SERVICES=(kn-vpn-server kn-pihole kn-web kn-nginx) KS_STACK_LIVE=() KS_PULL_MISSING=(); mkdir -p $d/web $d/vpn $d/id $d/kn-nginx $d/etc
 ks_say() { :; }; ks_warn() { echo "warn: $*"; }; ks_stack_leave() { echo "leave: $*"; }
 systemctl() { [[ $* == *is-active* && ! -e $d/off ]]; }
 docker() {
     local s=${!#}
     case "$1 $*" in
         *HostConfig.NetworkMode*) [[ $s != kn-pihole ]] && net=drill || net=container:$(cat $d/id/kn-vpn-server); echo "$(cat $d/id/$s) $net true" ;;
-        *Mounts*) case $s in kn-web) echo $d/web/f ;; kn-vpn-server) echo $d/vpn ;; esac ;;
+        *Mounts*) case $s in kn-web) echo $d/web/f ;; kn-vpn-server) echo $d/vpn ;; kn-nginx) echo $d/kn-nginx/nginx.conf ;; esac ;;
+        *State.Running*) echo true ;;
+        "exec "*worker*) cat $d/workers ;;       # (new ones after a reload)
+        "exec "*) echo "$*" >&9; [[ $* != *reload || -e $d/deaf ]] || echo 8 > $d/workers ;;
         *config-hash*) echo "h1 i1 app:1" ;;
         "inspect "*Config.Image*) echo "i1 $s:1" ;;
         "compose "*) echo "$s ${HASH:-h1}" ;;
@@ -3425,11 +3438,15 @@ docker() {
 printf "#!/bin/bash\n[[ ! -e $d/refuse ]] || exit 1\necho \"up\${KS_LEFT:+, left}\"\nfor s in \$(cat $d/anew 2>/dev/null); do echo \"\$(cat $d/id/\$s)+\" > $d/id/\$s; done\n" > $d/cli; chmod +x $d/cli
 eval "$(declare -f ks_docker_up | sed "s|/usr/local/bin/kiwi-stack|$d/cli|")"
 for s in "${KS_STACK_SERVICES[@]}"; do echo $s-1 > $d/id/$s; done
-net="networks:\n  a: 1\n"; PI=1; compose() { printf "services:\n  x: $1\n  kn-pihole:\n    network_mode: \"service:kn-vpn-server\"\n    e: $PI\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f
+net="networks:\n  a: 1\n"; PI=1; compose() { printf "services:\n  x: $1\n  kn-pihole:\n    network_mode: \"service:kn-vpn-server\"\n    e: $PI\n$net" > $d/docker-compose.yml; }; compose 1; echo 1 > $d/web/f; echo 1 > $d/vpn/f; echo 1 > $d/kn-nginx/nginx.conf
 apply() { echo "== $1"; ks_stack_remember; "${@:2}"; ks_stack_compare; ks_stack_note_pending; if ks_docker_runs && ks_docker_up; then echo "touched: ${KS_TOUCHED[*]:-none}"; else echo "the whole stack"; fi; }
 web() { echo 2 > $d/web/f; }; vpn() { echo 2 > $d/vpn/f; }
 apply "nothing" true
 apply "a file of the web part" web
+conf() { echo 2 > $d/t; ks_put $d/t $d/kn-nginx/nginx.conf 0644 "$(id -u):$(id -g)"; }
+apply "the configuration of the proxy" conf
+conf3() { echo 3 > $d/t; ks_put $d/t $d/kn-nginx/nginx.conf 0644 "$(id -u):$(id -g)"; }
+touch $d/deaf; KS_PROXY_WAIT=1 apply "a configuration the running proxy does not take" conf3; rm $d/deaf
 apply "a file of the VPN server" vpn
 echo kn-vpn-server kn-pihole > $d/anew; HASH=h2 apply "a setting of the VPN server" compose 2
 echo kn-pihole > $d/anew; PI=2; apply "a setting of the Pi-hole alone, which lives in the VPN server'"'"'s network" compose 2
@@ -3446,6 +3463,18 @@ touched: none
 up
 restart: kn-web
 touched: kn-web
+== the configuration of the proxy
+up
+exec kn-nginx nginx -t
+exec kn-nginx nginx -s reload
+touched: none
+== a configuration the running proxy does not take
+up
+exec kn-nginx nginx -t
+exec kn-nginx nginx -s reload
+warn: kn-nginx did not reload its new configuration: restarting it
+restart: kn-nginx
+touched: kn-nginx
 == a file of the VPN server
 leave: kn-vpn-server
 up, left

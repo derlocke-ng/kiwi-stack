@@ -50,7 +50,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    their image name stands for now.
    With docker it does the same: `docker compose up` replaces the containers
    whose settings or image changed, and a container that mounts a changed file
-   restarts. The whole stack stops and starts when one of its networks changed,
+   restarts. The reverse proxy reloads for a new configuration or certificate.
+   The whole stack stops and starts when one of its networks changed,
    and when `docker compose up` fails. Then it starts the other
    host units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
