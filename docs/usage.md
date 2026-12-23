@@ -210,13 +210,16 @@ Known gaps:
 
 An image stays on the machine under every name it was pulled by. A container
 whose image is named by its version leaves one image behind with each new
-version. On a master that runs in RAM, the images are kept in memory.
+version. A version that was built again under the same name leaves one behind
+that has no name any more. On a master that runs in RAM, the images are kept in
+memory.
 
 After an update that ended well, and at the end of an apply that ended well,
 kiwi-stack removes the old images of the stack. `kiwi-stack old-images` does
 the same when you run it. An image goes when all of this is true:
 
-- Every name of the image belongs to a repository the stack uses. A
+- Every name of the image belongs to a repository the stack uses. For an image
+  without a name, every name it had counts. A
   *repository* is the image name without its tag, for example
   `docker.io/library/nginx`. The stack uses the repositories of the image names
   it has now, for its containers and for the scripts of its modules, and the
@@ -226,7 +229,7 @@ the same when you run it. An image goes when all of this is true:
 - No image name of the stack points at it now.
 - It is not the image that a container of the stack ran before the one it runs
   now. That image stays on the machine, in case the new one turns out wrong
-  later.
+  later, until the disk is 90 % full.
 - No note of an update names it
   ([When a new image does not work](#when-a-new-image-does-not-work)).
 
@@ -234,10 +237,33 @@ Images are only removed while every container of the stack is running and
 healthy. Otherwise kiwi-stack says `old images stay for now` and looks again
 the next time.
 
-kiwi-stack removes an image name by name and never by force, so podman or
-docker refuses an image that something uses after all. It never touches an
-image that has a name from another repository, a name by its digest only, or
-no name at all. It says what it removed, for example
+When the disk under the images is nearly full, or a new image does not fit on
+it, kiwi-stack removes more, and says so:
+
+- From 75 % full on, the old images go also while a container is not running or
+  not healthy.
+- From 90 % full on, if every container is well and removing the old images did
+  not bring the disk below that, the images that the containers ran before go
+  too. The output and the machine's log then name the containers. The image that
+  `kiwi-stack update --go-back` uses always stays: a note of the update names
+  it.
+- When the pull of a new image fails because the disk has no room, the images
+  that the containers ran before go at any level, each if its own container is
+  well. The old images go too. Then the pull is tried once more. What a
+  container ran before a running update stays until that update has checked it.
+
+kiwi-stack removes an image name by name, one without a name by its ID, and
+never by force, so podman or docker refuses an image that something uses after
+all. It never touches an image that has or had a name from another repository,
+or one that was made on the machine and never had a name. An image that was
+pulled by its digest goes like one that lost its name: when its repository is
+the stack's and nothing uses it.
+
+Nothing else in kiwi-stack removes images. An image of a repository the stack
+does not use stays until you remove it yourself, for example with
+`sudo podman image prune`.
+
+It says what it removed, for example
 `old images removed: registry.example/app 2.1.0 2.2.0`, and then
 `2 old image(s) removed: 1.4 GB more room for images`.
 
