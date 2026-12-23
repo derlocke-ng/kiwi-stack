@@ -154,6 +154,29 @@ up_all() { # docker: every service of the stack, but those
     compose up --detach --remove-orphans "${kept[@]}"
 }
 units() { local s; for s in $STACK_SERVICES; do printf '%s.service\n' "$s"; done; }
+# The proxy's files are written in place (the container mounts these very files), and the whole one lies beside as FILE.whole
+# meanwhile (lib.sh, ks_in_place). One a power cut left is put there again, before the proxy starts: nginx does not start
+# with half a file.
+proxy_whole() {
+    local f
+    for f in "$STACK_DIR/$STACK_PREFIX-nginx"/*.whole; do
+        [[ -f $f ]] || continue
+        cat -- "$f" > "${f%.whole}" && sync -- "${f%.whole}" && rm -f -- "$f"
+    done
+}
+# A start: that, and what an apply kept as the nginx.conf the proxy runs with goes, unless it runs
+proxy_start() {
+    local rt=docker
+    [[ $STACK_RUNTIME == podman ]] && rt=podman
+    proxy_whole
+    [[ $("$rt" inspect -f '{{.State.Running}}' "$STACK_PREFIX-nginx" 2>/dev/null) == true ]] || rm -f "${KS_CONF_BEFORE:-/etc/kiwi-server/nginx.conf-before}"
+}
+proxy_write() {   # FROM: into nginx.conf, the same way
+    local conf=$STACK_DIR/$STACK_PREFIX-nginx/nginx.conf
+    cp -p -- "$conf" "$conf.tmp" && cat -- "$1" > "$conf.tmp" && sync -- "$conf.tmp" && mv -f -- "$conf.tmp" "$conf.whole" || return 1      # (its mode and owner)
+    sync -- "${conf%/*}"
+    proxy_whole
+}
 # The proxy as it is once the parts kept ready run here (kiwi-modules writes it as nginx-ready.conf):
 # put in place and reloaded, so their names answer here at once. The apply that follows writes the
 # proxy's own config again; a config nginx refuses is put back as it was.
@@ -162,11 +185,11 @@ proxy_now() {
     [[ -f $d/nginx-ready.conf && -f $d/nginx.conf ]] || return 0
     [[ $STACK_RUNTIME == podman ]] && rt=podman
     keep=$(mktemp) && cp "$d/nginx.conf" "$keep" || return 0
-    cat "$d/nginx-ready.conf" > "$d/nginx.conf"       # in place: the container mounts this very file
+    proxy_write "$d/nginx-ready.conf" || { rm -f "$keep"; return 0; }
     if "$rt" exec "${STACK_PREFIX}-nginx" nginx -t >/dev/null 2>&1 && "$rt" exec "${STACK_PREFIX}-nginx" nginx -s reload >/dev/null 2>&1; then
         echo "the proxy answers for them now"
     else
-        cat "$keep" > "$d/nginx.conf"
+        proxy_write "$keep" || true
         echo "the proxy did not take their sites: they answer after the apply" >&2
     fi
     rm -f "$keep"
@@ -1635,8 +1658,8 @@ update_verb() {   # [--go-back NAME | --forget NAME]
 }
 if [[ $STACK_RUNTIME == podman ]]; then
     case "${1:-}" in
-        start)   "$0" stay || true; vpn_endpoint || true; systemctl daemon-reload; units_before; systemctl start kiwi-stack.target; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
-        up)      "$0" stay || true; vpn_endpoint || true
+        start)   proxy_start; "$0" stay || true; vpn_endpoint || true; systemctl daemon-reload; units_before; systemctl start kiwi-stack.target; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
+        up)      proxy_whole; "$0" stay || true; vpn_endpoint || true
                  [[ -n ${KS_RELOADED:-} ]] || systemctl daemon-reload      # (an apply has done that itself, when it was due)
                  units_before; systemctl start kiwi-stack.target; mesh_route; own_dns on ;;
         stop)    "$0" leave || true; own_dns off; host_units_stop; systemctl stop kiwi-stack.target; mapfile -t u < <(units); systemctl stop "${u[@]}" ;;
@@ -1654,8 +1677,8 @@ if [[ $STACK_RUNTIME == podman ]]; then
     esac
 else
     case "${1:-}" in
-        start)   "$0" stay || true; vpn_endpoint || true; units_before; up_all; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
-        up)      [[ -n ${KS_LEFT:-} ]] || "$0" stay || true      # (an apply has sent the names to the other master: ks_docker_up)
+        start)   proxy_start; "$0" stay || true; vpn_endpoint || true; units_before; up_all; mesh_route; own_dns on; timers_from_now; host_units restart --no-block ;;
+        up)      proxy_whole; [[ -n ${KS_LEFT:-} ]] || "$0" stay || true      # (an apply has sent the names to the other master: ks_docker_up)
                  vpn_endpoint || true; units_before; up_all || exit 1; mesh_route; own_dns on ;;
         stop)    "$0" leave || true; own_dns off; host_units_stop; compose down ;;
         restart) "$0" stop; "$0" start ;;
