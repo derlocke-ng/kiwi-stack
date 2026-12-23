@@ -3641,7 +3641,10 @@ ks_stack_apply() {
 # and what lives in the network of one that restarts comes after that one (it has no network otherwise). Until 0.9.87 every
 # apply on docker took the whole stack down and up again.
 ks_docker_look() { # SERVICE: "ID NETWORK RUNNING"
-    docker inspect -f '{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}}' "$1" 2>/dev/null || echo "- - false"
+    local was
+    # (for a container that is not there inspect prints an empty line, and that one would be read)
+    was=$(docker inspect -f '{{.Id}} {{.HostConfig.NetworkMode}} {{.State.Running}}' "$1" 2>/dev/null) || was=''
+    echo "${was:-- - false}"
 }
 ks_docker_made_anew() { # SERVICE: will `compose up` make this container anew? (one in another's network: ask for that one)
     local has want
