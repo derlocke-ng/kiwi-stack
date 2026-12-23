@@ -3360,7 +3360,7 @@ fi
 # docker keeps each container's ID and network; `up` makes anew what the case names. A master's names lead away before its
 # VPN server goes, and only then
 out=$(bash -c '. ./lib.sh; set +e; trap - ERR; d=$(mktemp -d); trap "rm -rf $d" EXIT
-exec 9>&1; KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_STACK_PREFIX=kn KS_PENDING=$d/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_FILES=(docker-compose.yml:0644 web/f:0644 vpn/f:0644 kn-nginx/nginx.conf:0644)
+exec 9>&1; echo 7 > $d/workers; KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_STACK_PREFIX=kn KS_PENDING=$d/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_FILES=(docker-compose.yml:0644 web/f:0644 vpn/f:0644 kn-nginx/nginx.conf:0644)
 KS_STACK_SERVICES=(kn-vpn-server kn-pihole kn-web kn-nginx) KS_STACK_LIVE=() KS_PULL_MISSING=(); mkdir -p $d/web $d/vpn $d/id $d/kn-nginx $d/etc
 ks_say() { :; }; ks_warn() { echo "warn: $*"; }; ks_stack_leave() { echo "leave: $*"; }
 systemctl() { [[ $* == *is-active* && ! -e $d/off ]]; }
@@ -3370,7 +3370,8 @@ docker() {
         *HostConfig.NetworkMode*) [[ $s != kn-pihole ]] && net=drill || net=container:$(cat $d/id/kn-vpn-server); echo "$(cat $d/id/$s) $net true" ;;
         *Mounts*) case $s in kn-web) echo $d/web/f ;; kn-vpn-server) echo $d/vpn ;; kn-nginx) echo $d/kn-nginx/nginx.conf ;; esac ;;
         *State.Running*) echo true ;;
-        "exec "*) echo "$*" >&9 ;;
+        "exec "*worker*) cat $d/workers ;;       # (new ones after a reload)
+        "exec "*) echo "$*" >&9; [[ $* != *reload ]] || echo 8 > $d/workers ;;
         *config-hash*) echo "h1 i1 app:1" ;;
         "inspect "*Config.Image*) echo "i1 $s:1" ;;
         "compose "*) echo "$s ${HASH:-h1}" ;;
