@@ -2612,7 +2612,7 @@ cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
 F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead" "$F/quadlets"
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_key() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
@@ -3258,17 +3258,17 @@ grep -qxF '    (( UPDATE_RC )) || old_images quiet || true' kiwi-stack || { echo
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_key() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }
-docker() { case $* in *" config --services") printf '%s\n' kn-paperless-db kn-web kn-paperless ;; compose*) echo "docker $*" ;; inspect*) [[ ${!#} == kn-web ]] && echo running || echo exited ;; esac; }
+docker() { case $* in *" config --services") printf '%s\n' kn-paperless-db kn-web kn-paperless kn-paperless-web kn-paperless-more ;; compose*) echo "docker $*" ;; inspect*) [[ ${!#} == kn-web ]] && echo running || echo exited ;; esac; }
 up_all
 mkdir -p "$1/kiwi/backup/not-back"; printf 'kn-paperless\nkn-paperless-db\n' > "$1/kiwi/backup/not-back/paperless"
 echo kn-gone > "$1/kiwi/backup/not-back/gone"          # (an app that left meanwhile: compose does not know it)
 up_all
 verify now 2>&1 || echo "exit $?"
-# one that asks for something on the machine first (x-kiwi-check), and what lives in its network; one in a profile is not asked
+# one that asks for something on the machine first (x-kiwi-check), what lives in its network and what needs that; one in a profile is not asked
 rm -r "$1/kiwi/backup/not-back"
 cat > "$1/docker-compose.yml" <<'YML'
 services:
@@ -3280,6 +3280,12 @@ services:
     x-kiwi-check: /usr/bin/bash -c 'exit 1'
   kn-paperless-db:
     network_mode: service:kn-paperless
+  kn-paperless-web:
+    depends_on:
+    - kn-paperless-db
+    image: x
+  kn-paperless-more:
+    depends_on: [kn-web, "kn-paperless-web"]
   kn-ready:
     x-kiwi-check: 'false'
     profiles:
@@ -3293,14 +3299,14 @@ EOF
 out=$(bash "$tmp/kept.sh" "$tmp/kept" 2>&1) || { echo "kept down ended early:"; echo "$out"; exit 1; }
 want="docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans
 docker compose --file $tmp/kept/docker-compose.yml rm --stop --force kn-paperless kn-paperless-db
-docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans --scale=kn-paperless=0 --scale=kn-paperless-db=0 kn-web
+docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans kn-web kn-paperless-web kn-paperless-more
 kept down: kn-paperless, kn-paperless-db: the restore of paperless broke off (kiwi-stack restore paperless)
 not running: kn-paperless (exited)
 not running: kn-paperless-db (exited)
 exit 1
 kiwi-stack: kn-paperless does not start: what it needs on this machine is not there (/usr/bin/bash -c 'exit 1')
-docker compose --file $tmp/kept/docker-compose.yml rm --stop --force kn-paperless kn-paperless-db
-docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans --scale=kn-paperless=0 kn-web"
+docker compose --file $tmp/kept/docker-compose.yml rm --stop --force kn-paperless kn-paperless-db kn-paperless-web kn-paperless-more
+docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans kn-web"
 [[ $out == "$want" ]] || { echo "kept down:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 
 # the stack's folders: a data folder that root holds becomes the stack user's; one that is a link is left as it is (chown

@@ -68,6 +68,6 @@ services:
 ```
 
 kiwi-stack asks it before each `docker compose up`. When the command fails, this container and those
-in its network do not start, or are removed when they run; the rest of the stack starts, and
-`kiwi-stack verify` names what is missing. With podman, kiwi-modules writes the command into the
+that need it (`depends_on`, or its network) do not start, or are removed when they run. The rest of
+the stack starts, and `kiwi-stack verify` names what is missing. With podman, kiwi-modules writes the command into the
 container's unit as `ExecStartPre`.

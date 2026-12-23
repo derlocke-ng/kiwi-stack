@@ -146,46 +146,56 @@ compose() { docker compose --file "$STACK_DIR/docker-compose.yml" "$@"; }
 # An app whose restore broke off has half of its data and stays down until it came back whole or a person starts it (kiwi-modules'
 # backup.sh, keep_down): its services, by the files it leaves. podman: their units are masked; docker: a compose up names
 # the others.
-up_all() { # docker: every service of the stack, but those, and those whose own check says no
-    local s no away=() rest=() none=() beside
+up_all() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
+    local s need no away=" " more=1 rest=()
     no=" $(checked_no | tr '\n' ' ') "
     for s in $STACK_SERVICES; do        # (only what is in the stack now: compose refuses a name it does not know, and starts nothing)
-        if [[ $no == *" $s "* ]] || grep -qxF -- "$s" "$STACK_DIR"/kiwi/backup/not-back/* 2>/dev/null; then away+=("$s"); fi
+        if [[ $no == *" $s "* ]] || grep -qxF -- "$s" "$STACK_DIR"/kiwi/backup/not-back/* 2>/dev/null; then away+="$s "; fi
     done
-    if (( ! ${#away[@]} )); then compose up --detach --remove-orphans; return; fi
-    # these go first, then the others by their names: an `up` of all with one at 0 starts nothing when another is in its network
-    compose rm --stop --force "${away[@]}" || return 1
-    while read -r s; do [[ -z $s || " ${away[*]} " == *" $s "* ]] || rest+=("$s"); done < <(compose config --services)
-    # (none of them for one that names it in depends_on either; compose refuses a 0 for one in the network of another)
-    beside=" $(compose_key network_mode | cut -f1 | tr '\n' ' ') "
-    for s in "${away[@]}"; do [[ $beside == *" $s "* ]] || none+=("--scale=$s=0"); done
-    (( ! ${#rest[@]} )) || compose up --detach --remove-orphans "${none[@]}" "${rest[@]}"
+    if [[ $away == " " ]]; then compose up --detach --remove-orphans; return; fi
+    while (( more )); do
+        more=0
+        while IFS=$'\t' read -r s need; do
+            if [[ $away == *" $need "* && $away != *" $s "* ]]; then away+="$s "; more=1; fi
+        done < <(compose_needs)
+    done
+    # these go first, then the others by their names: with --scale NAME=0 compose starts nothing at all when another container
+    # is in that one's network, or when nothing needs it
+    # shellcheck disable=SC2086   # names, one word each
+    compose rm --stop --force $away || return 1
+    while read -r s; do [[ -z $s || $away == *" $s "* ]] || rest+=("$s"); done < <(compose config --services)
+    (( ! ${#rest[@]} )) || compose up --detach --remove-orphans "${rest[@]}"
 }
 # docker: the services that may not start now. One may name a command that has to say yes first (x-kiwi-check in the compose
 # file: an app that goes out through the VPN only, and its rule on the machine); podman runs it as the unit's ExecStartPre.
-# One in the network of such a container stays out with it. (One in a profile is not started by an `up`: not asked)
+# (One in a profile is not started by an `up`: not asked)
 checked_no() {
-    local s cmd net out=" "
+    local s cmd
     while IFS=$'\t' read -r s cmd; do
         bash -c "$cmd" >/dev/null 2>&1 </dev/null && continue
-        out+="$s "; echo "$s"
-        echo "kiwi-stack: $s does not start: what it needs on this machine is not there ($cmd)" >&2
-    done < <(compose_key x-kiwi-check)
-    [[ $out != " " ]] || return 0
-    while IFS=$'\t' read -r s net; do
-        [[ $net == service:* && $out == *" ${net#service:} "* && $out != *" $s "* ]] || continue
         echo "$s"
-    done < <(compose_key network_mode)
+        echo "kiwi-stack: $s does not start: what it needs on this machine is not there ($cmd)" >&2
+    done < <(compose_look x-kiwi-check)
 }
-compose_key() { # KEY: "SERVICE<tab>VALUE" for each service of the compose file that has it and is in no profile
-    awk -v key="    $1: " '
-        function out() { if (value != "" && !profile) print name "\t" value; value = ""; profile = 0 }
-        /^[^ #]/ { out(); on = /^services:/; next }
+compose_needs() { compose_look needs; }      # "SERVICE<tab>NEEDED" for each depends_on and each network_mode: service:NEEDED
+compose_look() { # x-kiwi-check|needs: "SERVICE<tab>VALUE" from the compose file, as kiwi-modules writes it; none of a service in a profile
+    awk -v what="$1" '
+        function plain(v) { return v ~ /^".*"$/ || v ~ /^\047.*\047$/ ? substr(v, 2, length(v) - 2) : v }
+        function add(v) { if (v != "") out[++n] = name "\t" v }
+        function flush(  i) { if (!profile) for (i = 1; i <= n; i++) print out[i]; n = profile = list = 0 }
+        /^[^ #]/ { flush(); on = /^services:/; next }
         !on { next }
-        /^  [^ #]/ { out(); name = $1; sub(/:$/, "", name); gsub(/["\047]/, "", name); next }
+        /^  [^ #]/ { flush(); name = $1; sub(/:$/, "", name); name = plain(name); next }
+        /^    [^ #-]/ { list = 0 }
         /^    profiles:/ { profile = 1 }
-        index($0, key) == 1 { value = substr($0, length(key) + 1); if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value = substr(value, 2, length(value) - 2) }
-        END { out() }' "$STACK_DIR/docker-compose.yml" 2>/dev/null || true
+        what == "x-kiwi-check" && /^    x-kiwi-check: / { add(plain(substr($0, 19))) }
+        what != "needs" { next }
+        /^    network_mode: / { v = plain($2); if (sub(/^service:/, "", v)) add(v) }
+        /^    depends_on: *\[/ { v = $0; gsub(/^[^[]*\[|\].*$|[ "\047]/, "", v); m = split(v, all, ","); for (i = 1; i <= m; i++) add(all[i]); next }
+        /^    depends_on:/ { list = 1; next }
+        list && /^ +- / { add(plain($2)); next }
+        list && /^      [^ #]/ { v = $1; sub(/:$/, "", v); add(plain(v)) }
+        END { flush() }' "$STACK_DIR/docker-compose.yml" 2>/dev/null || true
 }
 units() { local s; for s in $STACK_SERVICES; do printf '%s.service\n' "$s"; done; }
 # The proxy as it is once the parts kept ready run here (kiwi-modules writes it as nginx-ready.conf):
