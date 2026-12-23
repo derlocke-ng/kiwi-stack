@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.89 — One address for every name, a needed service that fails is an error
 
 - **Names, one address for every name:** a site's gateway and each master answer a name with the machine's one VPN address; a second master in use also with its place in its range for phones. Needs kiwi-server's part and kiwi-modules' vpn-server 1.8.0 and dns 1.5.0.
 - **Debian machines with the mesh app get `wireguard-tools`:** direct connections between machines at one site and the move to a standby master need `wg`.
