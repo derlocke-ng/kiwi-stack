@@ -1525,6 +1525,13 @@ KS_HOLD_RESTARTS=1
 if ks_stack_hold; then echo "held nothing"; exit 1; fi
 ks_stack_hold kn-b kn-a kn-b
 [[ $(tr "\n" " " < "$KS_PENDING") == "kn-a kn-b " && ${KS_HELD:-0} == 1 ]]
+# through_vpn switched on for kn-b, which has another address until its restart: said; kn-a has the rule already, kn-c is none of them
+KS_QUADLET_DIR=$KS_TMP/hold; printf "#!/bin/bash\n[[ \$1 \$2 == \"has 10.0.0.7\" ]]\n" > "$KS_TMP/hold/through-vpn.sh"
+for s in kn-a kn-b; do echo "ExecStartPre=/usr/bin/bash $KS_TMP/hold/through-vpn.sh has 10.0.0.7" > "$KS_TMP/hold/$s.container"; done; echo "Image=x" > "$KS_TMP/hold/kn-c.container"
+podman() { case ${*: -1} in kn-a) echo "10.0.0.7 " ;; *) echo "10.0.0.99 " ;; esac; }
+ks_warn() { echo "$*"; }
+said=$(ks_stack_hold kn-a kn-b kn-c)
+[[ $said == "kn-b: not through the VPN before the restart in the update window (kiwi-stack held: now)" ]] || { echo "past the VPN: $said"; exit 1; }
 '
 # the reverse proxy's certificates and keys: written in place (the container mounts each file by itself), they
 # restart nothing; the proxy that mounts them is due a reload, also at the next run when this one ends before
@@ -2693,7 +2700,7 @@ cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
 F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead" "$F/quadlets"
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
@@ -3339,7 +3346,7 @@ grep -qxF '    (( UPDATE_RC )) || old_images quiet || true' kiwi-stack || { echo
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }
@@ -3389,6 +3396,46 @@ kiwi-stack: kn-paperless does not start: what it needs on this machine is not th
 docker compose --file $tmp/kept/docker-compose.yml rm --stop --force kn-paperless kn-paperless-db kn-paperless-web kn-paperless-more
 docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans kn-web"
 [[ $out == "$want" ]] || { echo "kept down:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
+# docker, one app must not take the others down with it: its check hangs, or its container cannot be removed. And what restarts with
+# the VPN client leaves out an app whose restore broke off (docker restart starts one that is stopped), and one with no container;
+# the ready ones and the leased ones refuse it, as podman's masked unit does
+cat > "$tmp/apart.sh" <<'EOF'
+set -euo pipefail
+eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^vpn_restart() {/,/^}/p; /^ready() {/,/^}/p; /^lease() {/,/^}/p" kiwi-stack)"
+STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-loader" KS_CHECK_LIMIT=1; mkdir -p "$1/kiwi/backup/not-back"
+proxy_now() { :; }
+docker() {
+    case $* in
+        *" rm "*) echo "docker rm ${*: -1}"; [[ -z ${STUCK:-} ]] ;;
+        *" config --services") printf '%s\n' kn-web kn-loader ;;
+        *" up "*) echo "docker up ${*: -1}" ;;
+        "inspect "*) case ${!#} in kn-gone) return 1 ;; *) echo true ;; esac ;;
+        *) echo "docker $*" ;;
+    esac
+}
+printf 'services:\n  kn-web:\n    image: x\n  kn-loader:\n    x-kiwi-check: sleep 20\n' > "$1/docker-compose.yml"
+up_all 2>&1 && echo "hangs: 0"
+STUCK=1; up_all 2>/dev/null || echo "stuck: $?"; STUCK=''
+echo kn-loader > "$1/kiwi/backup/not-back/loader"
+STACK_VPN_CONTAINER=kn-vpn STACK_VPN_DEPENDENTS="kn-loader kn-gone kn-other" STACK_LEASED="kn-loader" STACK_READY="kn-loader"
+vpn_restart
+(ready start 2>&1) || echo "ready: $?"
+(lease start 2>&1) || echo "lease: $?"
+EOF
+out=$(timeout 15 bash "$tmp/apart.sh" "$tmp/apart" 2>&1) || { echo "one app apart from the others ended early:"; echo "$out"; exit 1; }
+want="kiwi-stack: kn-loader does not start: what it needs on this machine is not there (sleep 20)
+docker rm kn-loader
+docker up kn-web
+hangs: 0
+docker rm kn-loader
+docker up kn-web
+stuck: 1
+docker restart kn-vpn kn-other
+kn-loader stays down: its restore broke off (kiwi-stack restore)
+ready: 1
+kn-loader stays down: its restore broke off (kiwi-stack restore)
+lease: 1"
+[[ $out == "$want" ]] || { echo "one app apart from the others:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
 
 # the stack's folders: a data folder that root holds becomes the stack user's; one that is a link is left as it is (chown
 # followed it, and a container that is root can put a link that is root's into a folder it may write)
