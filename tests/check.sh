@@ -2237,13 +2237,35 @@ known "aaaa11112222" aaaa11112222; known "aaaa11112222 bbbb11112222" aaaa1111222
 for none in "|aaaa11112222" "aaaa11112222|" "aaaa11112222|aaaa1111" "aaaa11112222 bbbb11112222|cccc11112222" "aaaa bbbb|aaaa bbbb x"; do
     if known "${none%|*}" "${none#*|}"; then echo "a seed the fleet never named was taken: $none"; exit 1; fi
 done
-grep -q "ks_seed_before \"\$old_seed\"; then" lib.sh
-# one it never named ends the apply before anything changes, and the message names both ways out
+# one it never named ends the apply before its first step (a role, its --stack-only, a bundle without a role): the data disks
+# keys are written long before the stack. The message names both ways out, the lost file first
 t=$(mktemp -d); trap "rm -rf \"$t\"" EXIT
-echo STACK_SEED_ID=cccc11112222 > "$t/stack.env"
-said=$( ( set +eu; KS_STACK_ENV=$t/stack.env KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+printf "%s\n" KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_VERSION=1 KS_ROLE=node KS_HOSTNAME=x KS_TARGET=debian KS_STACK=1 "KS_STACK_MODULES=(web)" > "$t/stack.sh"
+role() ( # SEED ks_main|ks_stack_standalone ARGUMENT...: what it does, in its order
+    set +eu
+    . "$t/stack.sh"
+    KS_STACK_ENV=$t/stack.env KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+    echo "STACK_SEED_ID=$1" > "$KS_STACK_ENV"; shift
+    for f in ks_silence ks_wait_dns ks_base ks_trust_ca ks_stack_apply ks_stack_parts ks_post_script ks_stack_waits; do eval "$f() { echo \"did $f\"; }"; done
+    ks_role_apply() { echo "did the data disks"; ks_stack_apply; }
+    ks_detect_os() { echo debian; }; ks_log_open() { :; }; ks_bundle_known() { :; }
+    "$@" )
+for how in "ks_main --force" "ks_main --force --stack-only" "ks_stack_standalone $t"; do
+    # shellcheck disable=SC2086
+    said=$(role cccc11112222 $how 2>&1) && { echo "$how: a seed the fleet never named was taken"; exit 1; }
+    [[ $said != *"did "* && $said == *"Nothing changed here"*"restore that file from the network backup"*"rotate NETWORK seed"* ]] \
+        || { echo "$how: another seed must end it before its first step, and name the ways out: $said"; exit 1; }
+    for seed in aaaa11112222 bbbb11112222 ""; do
+        # shellcheck disable=SC2086
+        said=$(role "$seed" $how 2>&1) || { echo "$how: the seed ${seed:-of nobody} was refused: $said"; exit 1; }
+        [[ $said == *"did ks_silence"* && $said != *"another seed"* ]] || { echo "$how with the seed ${seed:-of nobody}: $said"; exit 1; }
+    done
+done
+# the files of the stack ask again: what changed until then is not said there
+said=$( ( set +eu; echo STACK_SEED_ID=cccc11112222 > "$t/stack.env"
+    KS_STACK_ENV=$t/stack.env KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
     ks_stack_preflight() { exit 0; }; ks_retire_docker() { :; }; ks_stack_unpack ) 2>&1 ) && { echo "a seed the fleet never named was taken"; exit 1; }
-[[ $said == *"rotate NETWORK seed"* && $said == *"restore that file from the network backup"* && ! -e $t/stack ]] || { echo "the refusal of another seed must name the ways out: $said"; exit 1; }
+[[ $said == *"rotate NETWORK seed"* && $said != *"Nothing changed"* && ! -e $t/stack ]] || { echo "the refusal before the files: $said"; exit 1; }
 '
 # its setting reaches the command's stack.env, as it was; one that is more than words is left out
 bash -c '

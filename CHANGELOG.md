@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **An apply that refuses another seed names the ways out:** a network that was restored from an older backup rotates its service secrets, which brings every machine onto one set again; one whose `secrets/seed` was lost restores that file.
+- **An apply with the secrets of another seed is refused before its first step.** It was refused before the stack's files, after the data disks' keys had been written: the machine kept a key that did not open its disk at the next start.
+- **The refusal names the ways out:** a network whose `secrets/seed` was lost restores that file; one that was restored from an older backup rotates its service secrets, which brings every machine onto one set again.
 
 ## 0.9.91 — The journal of the unit that failed
 
