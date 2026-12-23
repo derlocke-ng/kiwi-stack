@@ -56,7 +56,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    host units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
    A host unit with `Needed=yes` in an `[X-Kiwi]` section (systemd passes over it) has to start: when it did not, the
-   apply does the rest and ends with an error and the exit code 76.
+   apply does the rest and ends with an error and the exit code 76. While restarts are held for the update window, this
+   counts only for the units that start before the containers: the others wait for the window too.
    Commands in that section, `Gone=…`, run when the unit leaves the machine for good, with its app: what stays at
    every stop goes then.
 9. **The check.** It runs `kiwi-stack verify`. Every container must be
