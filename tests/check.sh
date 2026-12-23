@@ -1526,7 +1526,7 @@ if ks_stack_hold; then echo "held nothing"; exit 1; fi
 ks_stack_hold kn-b kn-a kn-b
 [[ $(tr "\n" " " < "$KS_PENDING") == "kn-a kn-b " && ${KS_HELD:-0} == 1 ]]
 # through_vpn switched on for kn-b, which has another address until its restart: said; kn-a has the rule already, kn-c is none of them
-KS_QUADLET_DIR=$KS_TMP/hold; printf "#!/bin/bash\n[[ \$1 \$2 == \"has 10.0.0.7\" ]]\n" > "$KS_TMP/hold/through-vpn.sh"
+KS_QUADLET_DIR=$KS_TMP/hold; printf "#!/bin/bash\n[[ \$* == \"has 10.0.0.7\" ]]\n" > "$KS_TMP/hold/through-vpn.sh"
 for s in kn-a kn-b; do echo "ExecStartPre=/usr/bin/bash $KS_TMP/hold/through-vpn.sh has 10.0.0.7" > "$KS_TMP/hold/$s.container"; done; echo "Image=x" > "$KS_TMP/hold/kn-c.container"
 podman() { case ${*: -1} in kn-a) echo "10.0.0.7 " ;; *) echo "10.0.0.99 " ;; esac; }
 ks_warn() { echo "$*"; }

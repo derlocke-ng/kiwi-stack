@@ -1666,7 +1666,7 @@ ks_stack_hold() { # SERVICE...
 ks_held_past_vpn() { # SERVICE...
     local svc ask ip past=()
     for svc; do
-        ask=$(sed -n 's/^ExecStartPre=\(.*through-vpn\.sh has\) [0-9.]*$/\1/p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1)
+        ask=$(sed -n 's/^ExecStartPre=\(.*through-vpn\.sh has\) [0-9.]*$/\1/p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
         [[ -n $ask ]] || continue
         for ip in $(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' "$svc" 2>/dev/null); do
             # shellcheck disable=SC2086   # a command line, as systemd splits it
