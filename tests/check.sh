@@ -214,6 +214,16 @@ stopped=0 ks_stack_drop_old "$d/stack"
 rm "$d/said"; mkdir -p "$d/stack/kiwi"; cp "$KS_TMP/stack/kiwi/gw.sh" "$d/stack/kiwi/"; cp "$KS_TMP/units/kn-gateway.service" "$d/units/"
 stopped=3 ks_stack_drop_old "$d/stack"
 [[ $(tr "\n" " " < "$d/said") == "disable --now kn-gateway.service gone " ]]
+# what a unit leaves on the machine at every stop goes with it, whether it ran or not, one line after the other; one that stays
+# keeps it, and a line that fails or reads its input ends nothing
+printf "[Service]\nExecStart=true\n[X-Kiwi]\nGone=cat; false\nGone=echo left >> %s\n" "$d/said" > "$d/units/kn-mesh.service"
+cp "$d/units/kn-mesh.service" "$d/units/kn-stays.service"
+printf "STACK_DIR=%s\nSTACK_UNITS=\"kn-mesh.service kn-stays.service\"\n" "$d/stack" > "$KS_STACK_ENV"
+for stopped in 0 3; do
+    : > "$d/said"; cp "$d/units/kn-stays.service" "$d/units/kn-mesh.service"
+    KS_STACK_UNITS=(kn-stays.service); ks_stack_drop_units
+    [[ $(tr "\n" " " < "$d/said") == "left " && ! -e $d/units/kn-mesh.service && -e $d/units/kn-stays.service ]]
+done
 '
 # a running stack restarts what changed: a quadlet, a mounted file, a file under a mounted dir, an env file
 KS_TMP=$tmp bash -c '

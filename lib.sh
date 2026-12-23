@@ -1203,6 +1203,9 @@ ks_stack_drop_units() {
             while read -r cmd; do bash -c "$cmd" >/dev/null 2>&1 || true; done \
                 < <(sed -n 's/^ExecStopPost=-\{0,1\}//p' "$KS_SYSTEMD_DIR/$unit" 2>/dev/null)
         fi
+        # what it leaves on the machine at every stop goes now, when it leaves for good (`Gone=` in its [X-Kiwi] section)
+        while read -r cmd; do bash -c "$cmd" </dev/null >/dev/null 2>&1 || true; done \
+            < <(sed -n 's/^Gone=//p' "$KS_SYSTEMD_DIR/$unit" 2>/dev/null)
         rm -f "${KS_SYSTEMD_DIR:?}/$unit"
         KS_RELOAD_DUE=1
     done

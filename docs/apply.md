@@ -57,6 +57,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    and a weekly update.
    A host unit with `Needed=yes` in an `[X-Kiwi]` section (systemd passes over it) has to start: when it did not, the
    apply does the rest and ends with an error and the exit code 76.
+   Commands in that section, `Gone=…`, run when the unit leaves the machine for good, with its app: what stays at
+   every stop goes then.
 9. **The check.** It runs `kiwi-stack verify`. Every container must be
    running, and the containers this apply made, started or restarted must be
    healthy where they have a health check of their own. verify waits for
