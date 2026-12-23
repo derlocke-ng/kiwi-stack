@@ -1794,6 +1794,12 @@ ks_proxy_take() { # SERVICE: nginx checks its files and reloads. Not: KS_PROXY_S
     if [[ $KS_PROXY_SAID == *"[emerg]"* ]]; then KS_PROXY_SAID=$(grep -F '[emerg]' <<<"$KS_PROXY_SAID" | tail -n 1); fi      # (without its warnings)
     return 1
 }
+# Its words name a port, and the configuration it runs with does not listen there: something else has it, and a restart would
+# leave no proxy. (Its own port at another address gives the same words, and there only a restart frees it.)
+ks_port_taken() { # PATH: that configuration
+    local port; port=$(sed -n 's/.*bind() to [^ ]*:\([0-9]*\) failed.*/\1/p' <<<"$KS_PROXY_SAID")
+    [[ -n $port ]] && ! grep -Eq "^[^#]*listen +([^;]*:)?${port}[ ;]" "$1"
+}
 ks_proxy_restart() { if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then docker restart "$1" >/dev/null; else systemctl restart "$1.service"; fi; }
 
 # The proxies of ks_stack_reload_due take their new certificates and their new configuration: nginx checks them and
@@ -1802,7 +1808,8 @@ ks_proxy_restart() { if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then docker resta
 # A configuration it refuses: the one it runs with goes back in its place (a restart with the new one would leave no proxy
 # at all), nginx's words are said, and the apply ends as not up. Unless the proxy waits for a restart anyway, held for the
 # window: that one brings what the new configuration may need (a new mount), so both wait for it, as before.
-# A certificate it refuses, or files its check takes and the running nginx does not: it restarts instead, or, while restarts are held (KS_HOLD_RESTARTS), waits for the window. False
+# The same for a new port that something else has. A certificate it refuses, or other files its check takes and the running
+# nginx does not: it restarts instead, or, while restarts are held (KS_HOLD_RESTARTS), waits for the window. False
 # when something is left for later: the caller keeps $KS_PENDING then.
 KS_PROXY_REFUSED=''
 ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
@@ -1823,7 +1830,7 @@ ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
         if (( ! rc )); then
             ks_say "$svc took $what with a reload, without a restart"; continue
         fi
-        if [[ -e $before && $rc == 1 && " $* " != *" $svc "* ]]; then
+        if [[ -e $before && " $* " != *" $svc "* ]] && { (( rc == 1 )) || ks_port_taken "$before"; }; then
             ks_warn "$svc refused its new configuration and goes on with the one it had: ${KS_PROXY_SAID:-nginx did not say why}"
             KS_PROXY_REFUSED=$svc
             cp -- "$before" "$conf.tmp"
@@ -1843,6 +1850,8 @@ ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
             KS_HELD=1; left=1
         else
             ks_warn "$svc did not reload $what$why: restarting it"
+            # (docker restarts the container it has: not named here, one that does not come up counts as "from before this apply")
+            [[ ${KS_STACK_RUNTIME:-} != docker || " ${KS_TOUCHED[*]:-} " == *" $svc "* ]] || KS_TOUCHED+=("$svc")
             ks_proxy_restart "$svc" || { ks_warn "$svc did not restart — kiwi-stack logs $svc"; left=1; keep=1; }
         fi
     done
