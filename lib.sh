@@ -3037,7 +3037,21 @@ ks_stack_verify() { # RESTARTED...   — the containers this apply restarted; "a
     KS_VERIFY_FAILED=1
     return 0
 }
+# The host units a part cannot do without (`Needed=yes` in their [X-Kiwi] section, which systemd passes over) and that did
+# not start: what they do is missing, or as it was before this apply
+ks_units_missing() {
+    local unit dir=$KS_SYSTEMD_DIR
+    for unit in "${KS_STACK_UNITS[@]}"; do
+        if grep -qsx 'Needed=yes' "$dir/$unit" && ! ks_unit_fine "$unit"; then printf '%s ' "$unit"; fi
+    done
+    return 0
+}
 ks_stack_verified() {
+    local units; units=$(ks_units_missing)
+    if [[ -n $units ]]; then
+        (( ! KS_VERIFY_FAILED )) || ks_warn "the stack is not up either: the containers named above are not running, or not healthy (kiwi-stack logs <name>)"
+        ks_not_up "did not start: ${units% }. The rest of this apply is done. Why: journalctl -u ${units%% *}"
+    fi
     (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)${KS_WAITS[0]:+. And $(ks_waits_said)}"
     [[ -z ${KS_PROXY_REFUSED:-} ]] || ks_not_up "$KS_PROXY_REFUSED refused its new configuration (its own words above): it goes on with the one it had, and new or changed names do not answer yet"
 }

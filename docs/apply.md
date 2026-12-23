@@ -55,6 +55,8 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
    and when `docker compose up` fails. Then it starts the other
    host units and the timers the bundle asks for: a daily restart of the VPN client
    and a weekly update.
+   A host unit with `Needed=yes` in an `[X-Kiwi]` section (systemd passes over it) has to start: when it did not, the
+   apply does the rest and ends with an error and the exit code 76.
 9. **The check.** It runs `kiwi-stack verify`. Every container must be
    running, and the containers this apply made, started or restarted must be
    healthy where they have a health check of their own. verify waits for

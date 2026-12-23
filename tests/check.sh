@@ -1144,6 +1144,22 @@ held "the one after it"
 echo "-- and one that holds nothing"; KS_HELD=0; ks_stack_note_pending; ks_stack_units_before; ks_stack_units_after 0 | grep -v "^say:"
 echo "marker left: $([[ -e $(ks_pending_units) ]] && echo yes || echo no)"
 ' _ "$tmp/un")
+# a unit a part cannot do without, and that did not start: the apply says so at its end, with an exit of its own
+needed=$(bash -c '
+set -eEuo pipefail
+. ./lib.sh; KS_SYSTEMD_DIR=$1
+systemctl() { case $1 in is-active) [[ $3 != kn-broken.service && $3 != kn-ports.service ]] || (( ${UP:-0} )) ;; show) echo "Result=exit-code"; echo "ExecMainStatus=1"; echo "ExecMainExitTimestampMonotonic=5" ;; esac; }
+printf "[Service]\nExecStart=true\n[X-Kiwi]\nNeeded=yes\n" > "$1/kn-ports.service"; printf "[Service]\nExecStart=true\n" > "$1/kn-broken.service"
+trap "echo trapped" ERR
+KS_STACK_UNITS=(kn-broken.service kn-ports.service kn-gone.service); KS_VERIFY_FAILED=0
+( ks_stack_verified ) 2>&1 && rc=0 || rc=$?; echo "exit $rc"
+UP=1; ks_stack_verified; echo "up: fine"
+UP=0; KS_STACK_UNITS=(kn-broken.service); ks_stack_verified; echo "one it can do without: fine"
+' _ "$tmp/un")
+[[ $needed == "error: did not start: kn-ports.service. The rest of this apply is done. Why: journalctl -u kn-ports.service
+exit 76
+up: fine
+one it can do without: fine" ]] || { echo "a needed unit that did not start: $needed"; exit 1; }
 if [[ -s $tmp/un/trapped ]]; then echo "the role's error trap fired while the units were judged: $(sort -u "$tmp/un/trapped" | tr '\n' ' ')"; exit 1; fi
 [[ $out == "-- nothing changed
 restart kn-broken.service
