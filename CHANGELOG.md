@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Names, one address for every name:** a site's gateway and each master answer a name with the machine's one VPN address; a second master in use also with its place in its range for phones. Needs kiwi-server's part and kiwi-modules' vpn-server 1.8.0 and dns 1.5.0.
+- **Debian machines with the mesh app get `wireguard-tools`:** direct connections between machines at one site and the move to a standby master need `wg`.
+- **An apply says when a needed service of the machine did not start:** it ends with an error that names the service. Until now that was one warning among the other lines. What an app's service leaves on the machine goes with the app.
+- **A container can have a condition (docker):** one with `x-kiwi-check` starts only when that command succeeds. An app that may go out through the VPN only does not start without its rule.
+- **An app whose restore broke off no longer keeps the rest down (docker):** docker compose could refuse to start anything of the stack.
+- **An app that is new (docker):** an apply that went well no longer leaves a failed mark on the machine.
+- **`kiwi-stack wg-key`:** a trial whose files are not all there leaves the tunnel's config as it is.
+
 ## 0.9.88 — The proxy reloads, docker replaces only what changed
 
 - **The reverse proxy takes a new configuration without a restart:** a new or changed name answers at once, also while restarts wait for the update window, and open connections stay. Until now the proxy's restart was held, and until the window nobody reached the new name. If nginx refuses the new configuration, the proxy goes on with the one it had, and the apply says why and fails at its end. On docker it reloads too, instead of restarting.
