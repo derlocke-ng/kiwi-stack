@@ -1536,7 +1536,17 @@ ks_say() { echo "say: $*" >> "$KS_TMP/rl/log"; }; ks_warn() { echo "warn: $*" >>
 d=$KS_TMP/rl; mkdir -p "$d"; log=$d/log
 KS_PENDING=$d/restart-pending KS_STACK_SERVICES=(kn-nginx kn-paste) KS_STACK_PREFIX=kn KS_STACK_DIR=$d; mkdir -p "$d/kn-nginx"
 REFUSE=0
-podman() { echo "podman $*" >> "$log"; [[ $REFUSE != 1 && ( $REFUSE != conf || $(cat "$d/kn-nginx/nginx.conf") != new ) ]] || { echo "nginx: [warn] w"; echo "nginx: [emerg] unknown directive"; return 1; }; }
+# (its workers, by their PIDs: a reload it takes brings new ones)
+DEAF=0; echo 7 > "$d/workers"; KS_PROXY_WAIT=1
+podman() {
+    case "$*" in
+        *worker*) echo "/proc/$(cat "$d/workers")/cmdline"; return 0 ;;
+        logs*) echo "x [notice] signal"; echo "x [emerg] limit_req uses another key"; echo "x [emerg] still could not bind()"; return 0 ;;
+    esac
+    echo "podman $*" >> "$log"
+    if [[ $* == *"-s reload" && $REFUSE != 1 && $DEAF == 0 ]]; then echo $(( $(cat "$d/workers") + 1 )) > "$d/workers"; fi
+    [[ $REFUSE != 1 && ( $REFUSE != conf || $(cat "$d/kn-nginx/nginx.conf") != new ) ]] || { echo "nginx: [warn] w"; echo "nginx: [emerg] unknown directive"; return 1; }
+}
 docker() { if [[ $1 == inspect ]]; then echo true; else podman "$@"; fi; }
 systemctl() { echo "systemctl $*" >> "$log"; return 0; }
 ks_stack_reload_due() { echo kn-nginx; }
@@ -1568,8 +1578,46 @@ for rt in podman docker; do
     if (KS_VERIFY_FAILED=0; ks_stack_verified) 2>/dev/null; then echo "a refused configuration must fail the apply at its end"; exit 1; fi
     conf; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload kn-nginx || rc=$?      # it waits for a restart anyway: both wait
     [[ $rc == 1 && $(cat "$d/kn-nginx/nginx.conf") == new && $(cat "$KS_PENDING") == kn-nginx && -z $KS_PROXY_REFUSED ]]
+    # nginx -t and the signal end well, and the running nginx goes on with what it has: seen by its workers, a restart takes it
+    REFUSE=0 DEAF=1; conf; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload || rc=$?
+    if grep -q "say:.* took" "$log"; then echo "a reload that nginx did not take is said to be taken"; exit 1; fi
+    grep -qx "warn: kn-nginx did not reload its new configuration (x \[emerg\] limit_req uses another key): it restarts in the update window" "$log"
+    [[ $rc == 1 && $(cat "$KS_PENDING") == kn-nginx && $(cat "$d/kn-nginx/nginx.conf") == new && -z $KS_PROXY_REFUSED ]]
+    conf; ks_stack_tls_reload; grep -q "restart kn-nginx" "$log"; DEAF=0
 done
 '
+# a power cut while one of the proxy's files is written in place: the start puts the whole one there, before any container
+# runs. And what an apply kept as "nginx runs with this" goes at a start of the proxy
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+eval "$(sed -n "/^proxy_[a-z]*() {/,/^}/p" kiwi-stack)"
+d=$KS_TMP/cut; mkdir -p "$d/kn-nginx" "$d/etc"; me="$(id -un):$(id -gn)"
+KS_STACK_DIR=$d STACK_DIR=$d KS_STACK_PREFIX=kn STACK_PREFIX=kn STACK_RUNTIME=podman KS_PENDING=$d/etc/restart-pending KS_CONF_BEFORE=$d/etc/nginx.conf-before
+RUNS=""; podman() { [[ -n $RUNS ]] && echo "$RUNS"; }
+for f in nginx.conf privkey.pem; do
+    for at in 0 3; do       # (bytes written when the power goes)
+        printf "old file\n" > "$d/kn-nginx/$f"; printf "the new file\n" > "$d/t"; rm -f "$d/etc/"*
+        { ( cat() { head -c "$at" -- "${@: -1}"; kill -9 $BASHPID; }; ks_put "$d/t" "$d/kn-nginx/$f" 0600 "$me" ) || true; } 2>/dev/null
+        [[ $(wc -c < "$d/kn-nginx/$f") == "$at" ]]
+        if [[ -e $d/kn-nginx/$f.whole ]]; then [[ $(stat -c %a "$d/kn-nginx/$f.whole") == 600 ]]; fi
+        inode=$(stat -c %i "$d/kn-nginx/$f"); proxy_start
+        [[ $(cat "$d/kn-nginx/$f") == "the new file" && $(stat -c %i "$d/kn-nginx/$f") == "$inode" && ! -e $d/kn-nginx/$f.whole ]] \
+            || { echo "a cut after $at bytes of $f leaves: $(cat "$d/kn-nginx/$f")"; exit 1; }
+    done
+done
+# kiwi-stack puts the file of the parts kept ready in place the same way
+echo ready > "$d/ready"; inode=$(stat -c %i "$d/kn-nginx/nginx.conf")
+{ ( cat() { if [[ ${@: -1} == *.whole ]]; then kill -9 $BASHPID; fi; command cat "$@"; }; proxy_write "$d/ready" ) || true; } 2>/dev/null
+[[ ! -s $d/kn-nginx/nginx.conf ]]; proxy_start
+[[ $(cat "$d/kn-nginx/nginx.conf") == ready && $(stat -c %i "$d/kn-nginx/nginx.conf") == "$inode" && $(ls "$d/kn-nginx" | tr "\n" " ") == "nginx.conf privkey.pem " ]]
+# (the next apply brings what is there already: a whole one of the apply before is not put over it)
+echo later > "$d/kn-nginx/nginx.conf.whole"; echo "the new file" > "$d/kn-nginx/nginx.conf"; echo "the new file" > "$d/t"; chmod 644 "$d/kn-nginx/nginx.conf"
+ks_put "$d/t" "$d/kn-nginx/nginx.conf" 0644 "$me"; proxy_whole; [[ $(cat "$d/kn-nginx/nginx.conf") == "the new file" ]]
+echo x > "$KS_CONF_BEFORE"; proxy_start; [[ ! -e $KS_CONF_BEFORE ]]                              # it does not run
+echo x > "$KS_CONF_BEFORE"; RUNS=true; proxy_start; [[ -e $KS_CONF_BEFORE ]]     # it runs, with that one
+'
+[[ $(grep -c '^        start)   proxy_start; ' kiwi-stack) == 2 && $(grep -c '^        up)      proxy_whole; ' kiwi-stack) == 2 ]] || { echo "start and up must look for a cut-off file of the proxy first"; exit 1; }
 # the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
 KS_TMP=$tmp bash -c '
 set -euo pipefail
@@ -2131,7 +2179,7 @@ upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; 
 # (one whose unit names its image otherwise than its container: podman asks by the container'"'"'s name. Said when it restarts)
 : > "$d/log"; rm -f "$d/run/leaving"; upd km-vpn-server; [[ ! -s $d/log ]]
 '
-grep -q '^        start)   "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
+grep -q '^        start)   proxy_start; "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
 [[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
 # a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
 bash -c '
