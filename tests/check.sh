@@ -1189,6 +1189,9 @@ systemctl() { [[ $1 == show ]] && { echo "Result=success"; echo "ExecMainStatus=
 KS_HELD=1; KS_STACK_UNITS=(kn-new.service); ks_stack_verified; echo "held, not started yet: fine"
 KS_STACK_UNITS=(kn-new.service kn-first.service); ( ks_stack_verified ) 2>&1 && rc=0 || rc=$?; echo "exit $rc"
 KS_HELD=0; ( ks_stack_verified ) 2>&1 && rc=0 || rc=$?; echo "exit $rc"
+# one that only waited for another: the journal to look at is the one of the unit that failed
+systemctl() { case $1 in show) echo "Result=success"; echo "ExecMainStatus=0"; echo "ExecMainExitTimestampMonotonic=0" ;; is-failed) [[ $3 == kn-first.service ]] ;; *) return 1 ;; esac; }
+( ks_stack_verified ) 2>&1 || true
 ' _ "$tmp/un")
 [[ $needed == "error: did not start: kn-ports.service. The rest of this apply is done. Why: journalctl -u kn-ports.service
 exit 76
@@ -1198,7 +1201,8 @@ held, not started yet: fine
 error: did not start: kn-first.service. The rest of this apply is done. Why: journalctl -u kn-first.service
 exit 76
 error: did not start: kn-new.service kn-first.service. The rest of this apply is done. Why: journalctl -u kn-new.service
-exit 76" ]] || { echo "a needed unit that did not start: $needed"; exit 1; }
+exit 76
+error: did not start: kn-new.service kn-first.service. The rest of this apply is done. Why: journalctl -u kn-first.service" ]] || { echo "a needed unit that did not start: $needed"; exit 1; }
 if [[ -s $tmp/un/trapped ]]; then echo "the role's error trap fired while the units were judged: $(sort -u "$tmp/un/trapped" | tr '\n' ' ')"; exit 1; fi
 [[ $out == "-- nothing changed
 restart kn-broken.service
