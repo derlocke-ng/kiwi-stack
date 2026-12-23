@@ -20,6 +20,14 @@ Where it can make a network namespace (as root, in a user namespace, or with
 into this kernel and tries a machine's ports from a device beside it, over
 IPv4 and IPv6 (`tests/lan-netns.sh`). Elsewhere it says that it left this out.
 
+`tests/docker-only-changed.sh` tries with docker itself which containers an
+apply replaces, restarts or leaves running. It runs by hand, as root, on a
+throwaway VM.
+
+`tests/old-images-podman.sh` tries which old images go with podman itself, in a
+store of images of its own that it makes and removes. It needs podman, takes
+about ten seconds and is not part of `tests/check.sh`.
+
 Whether an apply works on a real system is tested with kiwi-server on real
 machines. There is no test here that installs a stack.
 
