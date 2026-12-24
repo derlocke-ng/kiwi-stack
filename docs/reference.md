@@ -71,3 +71,23 @@ kiwi-stack asks it before each `docker compose up`. When the command fails, this
 that need it (`depends_on`, or its network) do not start, or are removed when they run. The rest of
 the stack starts, and `kiwi-stack verify` names what is missing. With podman, kiwi-modules writes the command into the
 container's unit as `ExecStartPre`.
+
+Several commands are joined with ` && `. Podman's unit gets a line for each.
+
+A container whose data lies outside the stack's directory asks for its disk this way:
+
+```yaml
+    x-kiwi-check: /usr/local/bin/kiwi-stack mounted /mnt/data/photos
+```
+
+`kiwi-stack mounted` fails when `/etc/fstab` names a disk for one of the folders, or for a folder below it, and that disk is not
+mounted. An entry with `noauto` does not count. The answer comes from the kernel's list of mounts, so an NFS server that does not
+answer keeps no container down. On docker, a disk mounted inside the stack's own folder counts without such a line. Podman's units
+have `RequiresMountsFor=` for that.
+
+- `kiwi-stack verify` names the disk and exits with 1. An apply names it too and goes on: a missing disk does not fail it.
+- Once the disk is mounted, the container starts by itself. The unit `kiwi-stack-disks` waits for it while one is missing, and
+  mounts a disk that comes later than systemd waits at a boot. A disk that was mounted since the start and is not now (you
+  unmounted it, or it broke off) stays as it is until you mount it. `kiwi-stack stop` ends the wait.
+- After a power cut docker starts its containers before `kiwi-stack start` runs. One that began on the empty folder is stopped then,
+  and starts again with the disk.
