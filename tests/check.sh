@@ -3682,7 +3682,7 @@ the whole stack" ]] || { echo "an apply on docker:"; echo "$out"; exit 1; }
 
 # `kiwi-stack stop` on podman names what needs others first: systemctl queues the units one by one, and a database that is
 # stopping already waits for nobody (backlog 225)
-D=$T/units-down; mkdir -p "$D/bin"
+D=$tmp/units-down; mkdir -p "$D/bin"
 cat > "$D/bin/systemctl" <<'EOF'
 #!/bin/bash
 # (as systemd answers: a block for each unit, its lines in an order of their own)
