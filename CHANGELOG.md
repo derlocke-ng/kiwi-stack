@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.92 — A role run by hand asks for the seed before it touches a disk
 
 - **An apply with the secrets of another seed is refused before its first step.** It was refused before the stack's files, after the data disks' keys had been written: the machine kept a key that did not open its disk at the next start.
 - **The refusal names the ways out:** a network whose `secrets/seed` was lost restores that file; one that was restored from an older backup rotates its service secrets, which brings every machine onto one set again.
