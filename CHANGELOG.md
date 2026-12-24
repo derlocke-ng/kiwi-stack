@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.93 — An app waits for its data disk
+
+- **An app whose data disk is missing stays down.** When `/etc/fstab` names a disk for an app's folder and it is not mounted, the app does not start on the empty folder. The disk is named, and the app starts by itself once it is mounted.
+- **A disk that comes late** is mounted when it is there (the unit `kiwi-stack-disks` waits for it). One that was mounted since the start and that somebody unmounted stays as it is.
+- **A missing disk fails no apply:** the app is named, everything else arrives. An NFS server that does not answer takes no running app down. `kiwi-stack verify` still exits with 1.
+- **docker:** an app that began on the empty folder starts again with the disk, and an apply no longer starts an app while its data is put back.
+- **podman:** `kiwi-stack stop` ends what needs others first, so that Nextcloud finishes the upload it is writing.
+- Known: after a power cut docker itself starts such an app on the empty folder, until `kiwi-stack start` looks (13 to 20 seconds in a VM).
+
 ## 0.9.92 — A role run by hand asks for the seed before it touches a disk
 
 - **An apply with the secrets of another seed is refused before its first step.** It was refused before the stack's files, after the data disks' keys had been written: the machine kept a key that did not open its disk at the next start.
