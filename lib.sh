@@ -2247,6 +2247,7 @@ ks_stack_preflight() {
 # KIWI_NO_BACKUP_FOR="APP...": these without a backup, this once (a person said so); KIWI_UPDATE_NO_BACKUP=1: none at all.
 # What the backup holds is asked of the script on the machine: SERVICES[app]="its containers".
 KS_WAITS=()             # "APP|WHY": the apps that wait for a backup of theirs that works
+KS_WAITS_DISK=" "       # those of them whose data's disk is not mounted: they are down, and that fails no apply
 KS_KEPT=()              # their containers
 KS_KEPT_DUE=()          # those of them an earlier apply left to restart: due again once the app goes on
 KS_ASKED=()             # images whose newer copy was asked for before the files (ks_stack_pull leaves them)
@@ -2340,6 +2341,9 @@ ks_stack_backup_first() { # [RUNTIME DIR]: what the stack moves away from (nothi
                    "the container runtime, the stack's folder or its network change with it, or an earlier apply broke off half way." \
                    "The stack was not touched: every service runs as before. Repair the backup and apply again, or without one, this once: KIWI_NO_BACKUP_FOR=$app"
         fi
+        if grep -q '^backup: .*: the disk of .* is not mounted' "$out"; then
+            KS_WAITS_DISK+="$app " why=$(sed -n 's/^backup: [^:]*: \(the disk of .* is not mounted\).*/\1/p' "$out" | head -n 1 | tr -d '|')
+        fi
         KS_WAITS+=("$app|${why:-it gave no reason}")
         # (its restart is due since an earlier apply: `kiwi-stack held` still makes a backup before it)
         for svc in ${of[$app]}; do if [[ " ${KS_KEPT_DUE[*]} " == *" $svc "* ]]; then echo "$app ${of[$app]}" >> "$note"; break; fi; done
@@ -2356,13 +2360,14 @@ ks_waits_noted() { # KS_WAITING: since when an app waits stays as it was
         echo "${w%%|*} ${since:-$(date -u +%FT%TZ)} ${w#*|}"
     done > "$KS_WAITING.tmp" && ks_replace "$KS_WAITING.tmp" "$KS_WAITING"
 }
-ks_waits_said() {
+ks_waits_said() { # [WORDS BEFORE]
     local w said=''
-    for w in "${KS_WAITS[@]}"; do said+="${said:+; }${w%%|*} waits for its backup and stays on the version it runs (${w#*|})"; done
-    [[ -z $said ]] || echo "$said. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP"
+    for w in "${KS_WAITS[@]}"; do [[ $KS_WAITS_DISK == *" ${w%%|*} "* ]] || said+="${said:+; }${w%%|*} waits for its backup and stays on the version it runs (${w#*|})"; done
+    [[ -z $said ]] || echo "${1:-}$said. Without a backup, this once: KIWI_NO_BACKUP_FOR=APP"
 }
 ks_stack_waits() { # the end of an apply that left an app on its version (one that found more wrong names it with that)
-    (( ! ${#KS_WAITS[@]} )) || ks_not_up "$(ks_waits_said)"
+    local said; said=$(ks_waits_said)
+    [[ -z $said ]] || ks_not_up "$said"
 }
 
 # KS_STACK_APPS says what of the bundle is each app's: "APP|its containers|its files|its host units"; stack.env keeps the last
@@ -3079,7 +3084,7 @@ ks_stack_verified() {
         for u in $units; do if systemctl is-failed -q "$u" 2>/dev/null; then why=$u; break; fi; done      # (another one may only have waited for it)
         ks_not_up "did not start: ${units% }. The rest of this apply is done. Why: journalctl -u $why"
     fi
-    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)${KS_WAITS[0]:+. And $(ks_waits_said)}"
+    (( ! KS_VERIFY_FAILED )) || ks_not_up "the stack is not up: the containers named above are not running, or not healthy after what this apply did (kiwi-stack logs <name>)$(ks_waits_said ". And ")"
     [[ -z ${KS_PROXY_REFUSED:-} ]] || ks_not_up "$KS_PROXY_REFUSED refused its new configuration (its own words above): it goes on with the one it had, and new or changed names do not answer yet"
 }
 
@@ -3642,7 +3647,7 @@ ks_stack_apply() {
     # (for an update that made its backup while this ran: kiwi-stack update)
     mkdir -p "${KS_APPLIED%/*}" && touch "$KS_APPLIED"
     if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then
-        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?${KS_WAITS[0]:+ And $(ks_waits_said)}"
+        ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?$(ks_waits_said " And ")"
     fi
     ks_stack_verified
     ks_stack_old_images; ks_took ks_stack_old_images
