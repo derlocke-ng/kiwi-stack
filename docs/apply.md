@@ -8,19 +8,26 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 
 ## The steps
 
-1. **The network's CA.** When the bundle carries the certificate of the
+1. **The seed.** The *seed* is the secret from which the generated passwords
+   of the stack and the keys of the data disks are derived. The bundle
+   carries a short name of its seed. When the machine already runs a stack
+   from another seed, the apply stops before it changes anything: the
+   databases know the old passwords, and the disks the old keys. The one
+   exception is a bundle that names the running seed as one that it replaced.
+   kiwi-server makes such bundles when it replaces a fleet's seed.
+
+   When the network's `secrets/seed` was lost, restore that file from the
+   network backup. When the whole network was restored from an older backup,
+   it may not know the running seed: rotating its service secrets
+   (`kiwi-server rotate NETWORK seed`) brings every machine onto one set
+   again.
+2. **The network's CA.** When the bundle carries the certificate of the
    network's own certificate authority (`kiwi/ca/kiwiCA.crt`), the machine
    trusts it from now on.
-2. **The base.** It creates the service user, installs or enables podman or
+3. **The base.** It creates the service user, installs or enables podman or
    docker, loads the kernel modules and applies the kernel settings the
    bundle names. When the stack runs its own DNS resolver, it turns off the
    local listener of systemd-resolved and points resolved at that resolver.
-3. **The seed.** The *seed* is the secret from which the generated passwords
-   of the stack are derived. The bundle carries a short name of its seed.
-   When the machine already runs a stack from another seed, the apply stops:
-   the running databases know the old passwords. The one exception is a
-   bundle that names the running seed as the one it replaced. kiwi-server
-   makes such bundles when it replaces a fleet's seed.
 4. **A backup before a new version.** When the bundle brings another image
    for an app whose data the backup app keeps, that app is backed up first. A
    new version may change the data at its first start, and an older version

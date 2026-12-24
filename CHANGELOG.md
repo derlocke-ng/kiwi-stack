@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **An apply with the secrets of another seed is refused before its first step.** It was refused before the stack's files, after the data disks' keys had been written: the machine kept a key that did not open its disk at the next start.
+- **The refusal names the ways out:** a network whose `secrets/seed` was lost restores that file; one that was restored from an older backup rotates its service secrets, which brings every machine onto one set again.
+
 ## 0.9.91 — The journal of the unit that failed
 
 - An apply that ends because units did not start names the journal of the one that failed, not of one that only waited for it.
