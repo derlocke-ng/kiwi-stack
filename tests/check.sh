@@ -315,7 +315,7 @@ ks_stack_remember; echo "10.9.0.8 new.home" > "$d/stack/kn-pihole/names/kiwi.hos
 bash -c '
 set -euo pipefail
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
-eval "$(sed -n "/^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^disk_of() {/,/^}/p; /^disk_gone() {/,/^}/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^misrouted() {/,/^}/p" kiwi-stack)"
 podman() { if [[ $1 == container && ${5:-} == kn-up ]]; then echo "running|||a|1|"; else return 125; fi; }   # one asleep does not exist
 ip() { :; }
@@ -2711,9 +2711,9 @@ EOF
 cat > "$tmp/health.sh" <<'EOF'
 set -euo pipefail
 F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F/net" "$F/label" "$F/dead" "$F/quadlets"
-export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
-eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^verify() {/,/^}/p" kiwi-stack)"
+export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets KS_STARTS_LOCK=$F/starts.lock
+eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
+eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^disk_of() {/,/^}/p; /^disk_gone() {/,/^}/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
@@ -3358,8 +3358,8 @@ grep -qxF '    (( UPDATE_RC )) || old_images quiet || true' kiwi-stack || { echo
 # an app whose restore broke off is kept down (kiwi-modules' backup.sh writes not-back/APP): said, and left out of a compose up
 cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
-STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^disk_of() {/,/^}/p; /^disk_gone() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+KS_STARTS_LOCK=$1/run/starts.lock STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }
 docker() { case $* in *" config --services") printf '%s\n' kn-paperless-db kn-web kn-paperless kn-paperless-web kn-paperless-more ;; compose*) echo "docker $*" ;; inspect*) [[ ${!#} == kn-web ]] && echo running || echo exited ;; esac; }
@@ -3413,8 +3413,8 @@ docker compose --file $tmp/kept/docker-compose.yml up --detach --remove-orphans 
 # the ready ones and the leased ones refuse it, as podman's masked unit does
 cat > "$tmp/apart.sh" <<'EOF'
 set -euo pipefail
-eval "$(sed -n "/^compose() {/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^vpn_restart() {/,/^}/p; /^ready() {/,/^}/p; /^lease() {/,/^}/p" kiwi-stack)"
-STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-loader" KS_CHECK_LIMIT=1; mkdir -p "$1/kiwi/backup/not-back"
+eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^profile_up() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^vpn_restart() {/,/^}/p; /^vpn_restart_docker() {/,/^}/p; /^ready() {/,/^}/p; /^lease() {/,/^}/p" kiwi-stack)"
+KS_STARTS_LOCK=$1/run/starts.lock STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-loader" KS_CHECK_LIMIT=1; mkdir -p "$1/kiwi/backup/not-back"
 proxy_now() { :; }
 docker() {
     case $* in
@@ -3433,6 +3433,21 @@ STACK_VPN_CONTAINER=kn-vpn STACK_VPN_DEPENDENTS="kn-loader kn-gone kn-other" STA
 vpn_restart
 (ready start 2>&1) || echo "ready: $?"
 (lease start 2>&1) || echo "lease: $?"
+# the same with an app whose check says no: in a profile, too
+rm -r "$1/kiwi/backup/not-back"
+printf 'services:\n  kn-loader:\n    x-kiwi-check: echo "kiwi-stack: no disk"; false\n    profiles:\n    - kiwi-leased\n' > "$1/docker-compose.yml"
+vpn_restart 2>&1
+(ready start 2>&1) || echo "ready: $?"
+(lease start 2>&1) || echo "lease: $?"
+sed -i 's/false$/true/' "$1/docker-compose.yml"
+(lease start 2>&1)
+# a restore that takes an app down holds the lock: a start waits for it, and gives up in the end
+(
+    flock 7; sleep 1.5
+    mkdir -p "$1/kiwi/backup/not-back"; echo kn-loader > "$1/kiwi/backup/not-back/loader"
+) 7>"$KS_STARTS_LOCK" & sleep 0.5
+KS_STARTS_WAIT=0 lease start 2>&1 || echo "lease in the middle: $?"
+lease start 2>&1 || echo "lease after it: $?"
 EOF
 out=$(timeout 15 bash "$tmp/apart.sh" "$tmp/apart" 2>&1) || { echo "one app apart from the others ended early:"; echo "$out"; exit 1; }
 want="kiwi-stack: kn-loader does not start: what it needs on this machine is not there (sleep 20)
@@ -3442,12 +3457,78 @@ hangs: 0
 docker rm kn-loader
 docker up kn-web
 stuck: 1
+kiwi-stack: kn-loader does not start: what it needs on this machine is not there (sleep 20)
 docker restart kn-vpn kn-other
 kn-loader stays down: its restore broke off (kiwi-stack restore)
 ready: 1
 kn-loader stays down: its restore broke off (kiwi-stack restore)
-lease: 1"
+lease: 1
+kiwi-stack: kn-loader does not start: no disk
+docker restart kn-vpn kn-other
+kiwi-stack: kn-loader does not start: no disk
+ready: 1
+kiwi-stack: kn-loader does not start: no disk
+lease: 1
+docker up kn-loader
+kiwi-stack: a restore has been stopping an app for 15 minutes: nothing was started
+lease in the middle: 1
+kn-loader stays down: its restore broke off (kiwi-stack restore)
+lease after it: 1"
 [[ $out == "$want" ]] || { echo "one app apart from the others:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
+# an app whose disk is not mounted (nofail, and /etc/fstab names it): its containers ask before they start, and it is said which one.
+# On, above and below its folder, through a link too (/mnt on CoreOS); not one that nobody mounts at the start, nor another app's
+D=$tmp/disks; mkdir -p "$D/bin" "$D/real/data/app" "$D/etc/quadlets" "$D/stack"; ln -s real "$D/link"
+printf '#!/bin/bash\n[[ " $(cat "%s/mounted" 2>/dev/null) " == *" $2 "* ]]\n' "$D" > "$D/bin/mountpoint"; chmod +x "$D/bin/mountpoint"
+printf '%s\n' '# a comment' "UUID=1 / ext4 defaults 0 1" "LABEL=data $D/real/data auto nofail 0 2" "/dev/sdz1 $D/usb\\040stick auto noauto 0 0" '/swap none swap sw 0 0' > "$D/fstab"
+asks() { PATH=$D/bin:$PATH KS_FSTAB=$D/fstab ./kiwi-stack mounted "$@" 2>&1; }
+for f in real/data/app real/data link/data/app real; do
+    out=$(asks /etc "$D/$f") && { echo "$f: its disk is away, and nobody said so"; exit 1; }
+    [[ $out == "kiwi-stack: the disk of $D/real/data (LABEL=data) is not mounted" ]] || { echo "$f: $out"; exit 1; }
+done
+asks "$D/real/database" "$D/usb stick" || { echo "a disk that no folder of the app needs keeps it down"; exit 1; }
+echo "$D/real/data" > "$D/mounted"
+asks "$D/link/data/app" "$D/real" || { echo "the disk is there, and the app stays down"; exit 1; }
+rm "$D/mounted"
+cat > "$D/run.sh" <<'EOF'
+set -euo pipefail
+eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^disk_of() {/,/^}/p; /^disk_gone() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+D=$1; export KS_FSTAB=$D/fstab PATH=$D/bin:$PATH
+KS_STARTS_LOCK=$D/starts.lock STACK_DIR=$D/stack STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-app" KS_VERIFY_TRIES=0 KS_SLEEPING=$D/none KS_QUADLET_DIR=$D/etc/quadlets
+from_before() { return 1; }; wait_well() { :; }; misrouted() { :; }; systemctl() { [[ $2 == kn-web.service ]] && echo active || echo activating; }
+docker() { case $* in *" config --services") printf '%s\n' kn-web kn-app ;; compose*) echo "docker ${*:4}" ;; inspect*) [[ ${!#} == kn-web ]] && echo running || echo missing ;; esac; }
+printf 'services:\n  kn-web:\n    image: x\n  kn-app:\n    x-kiwi-check: true && %s/kiwi-stack mounted /etc '"'%s/real/data/app'"'\n' "$PWD" "$D" > "$STACK_DIR/docker-compose.yml"
+up_all 2>&1
+verify now 2>&1 || echo "exit $?"
+STACK_RUNTIME=podman
+printf '[Service]\nExecStartPre=/x/kiwi/through-vpn.sh has 1.2.3.4\nExecStartPre=/usr/local/bin/kiwi-stack mounted /etc %s/link/data/app\n' "$D" > "$KS_QUADLET_DIR/kn-app.container"
+verify now 2>&1 || echo "exit $?"
+echo "$D/real/data" > "$D/mounted"
+verify now 2>&1 || echo "exit $?"
+EOF
+out=$(bash "$D/run.sh" "$D" 2>&1) || { echo "a missing disk ended early:"; echo "$out"; exit 1; }
+want="kiwi-stack: kn-app does not start: the disk of $D/real/data (LABEL=data) is not mounted
+docker rm --stop --force kn-app
+docker up --detach --remove-orphans kn-web
+kept down: kn-app: the disk of $D/real/data (LABEL=data) is not mounted
+not running: kn-app (missing)
+exit 1
+kept down: kn-app: the disk of $D/real/data (LABEL=data) is not mounted
+not running: kn-app (activating)
+exit 1
+not running: kn-app (activating)
+exit 1"
+[[ $out == "$want" ]] || { echo "a missing disk:"; diff <(echo "$want") <(echo "$out") || true; exit 1; }
+# the stack's own folder on such a disk: docker has started what ran when the power went, on folders it made. Stopped, nothing starts
+out=$(sed -n '/^if gone=$(disk_gone "$STACK_DIR" above); then$/,/^fi$/p' kiwi-stack)
+[[ -n $out ]] || { echo "the stack's own folder is not looked at"; exit 1; }
+for at in "$D/real/data/stack:1" "$D/real:0"; do
+    out2=$(PATH=$D/bin:$PATH KS_FSTAB=$D/fstab STACK_DIR=${at%:*} bash -c 'docker() { echo "docker $*" >&2; }; STACK_RUNTIME=docker STACK_SERVICES="kn-a kn-b"
+        eval "$(sed -n "/^disk_gone() {/,/^}/p" kiwi-stack)"; rm -f '"$D"'/mounted; set -- start; eval "$0"; echo "goes on"' "${out/>\/dev\/null 2>&1/}" 2>&1) || true
+    want="goes on"
+    [[ $at != *:1 ]] || want="docker stop kn-a kn-b
+kiwi-stack: the disk of $D/real/data (LABEL=data) is not mounted, and the stack lies on it: nothing starts"
+    [[ $out2 == "$want" ]] || { echo "the stack's folder ${at%:*}:"; echo "$out2"; exit 1; }
+done
 
 # the stack's folders: a data folder that root holds becomes the stack user's; one that is a link is left as it is (chown
 # followed it, and a container that is root can put a link that is root's into a folder it may write)

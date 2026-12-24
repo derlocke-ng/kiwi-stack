@@ -71,3 +71,15 @@ kiwi-stack asks it before each `docker compose up`. When the command fails, this
 that need it (`depends_on`, or its network) do not start, or are removed when they run. The rest of
 the stack starts, and `kiwi-stack verify` names what is missing. With podman, kiwi-modules writes the command into the
 container's unit as `ExecStartPre`.
+
+Several commands are joined with ` && `. Podman's unit gets a line for each.
+
+A container whose data lies outside the stack's directory asks for its disk this way:
+
+```yaml
+    x-kiwi-check: /usr/local/bin/kiwi-stack mounted /mnt/data/photos
+```
+
+`kiwi-stack mounted` fails when `/etc/fstab` names a disk for one of the folders, or for a folder below it, and that disk is not
+mounted. An entry with `noauto` does not count. `kiwi-stack verify` then names the disk. Once it is mounted, `kiwi-stack start`
+starts the container.

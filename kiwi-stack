@@ -11,6 +11,7 @@
 #   kiwi-stack backup|snapshots|restore MODULE...   this machine's data (the backup module)
 #   kiwi-stack apply DIR          a rendered stack bundle, without a role script
 #   kiwi-stack address [ADDRESS/PREFIX GATEWAY [DNS...]]   this machine's fixed address at home
+#   kiwi-stack mounted FOLDER...   is every disk these folders need mounted? A container asks before it starts (x-kiwi-check)
 # runtime podman: the containers are systemd units (quadlets in /etc/containers/systemd)
 # runtime docker: docker compose with the rendered docker-compose.yml
 set -euo pipefail
@@ -117,9 +118,38 @@ if [[ ${1:-} == address ]]; then
     echo "kiwi-stack: $want did not work on $ifc (the router $gw was not there): what it had before is back" >&2
     exit 4
 fi
+# The disk a folder lies on, or one below it, when /etc/fstab names it and it is not mounted (nofail lets the machine start without
+# it). What lies there then is not the app's data, also when something has written into the bare folder since. The backup and the
+# restore look the same way (kiwi-modules' backup.sh, unmounted)
+disk_gone() { # FOLDER [above]: "MOUNT POINT (DEVICE)"; above: only one it lies on. 1: none is missing
+    local dev at opts path real
+    path=$(readlink -m -- "$1")
+    while read -r dev at _ opts _; do
+        [[ $at == /?* && ,$opts, != *,noauto,* ]] || continue
+        printf -v at '%b' "${at//\\0/\\00}"                   # (a space is \040 there)
+        real=$(readlink -m -- "$at")
+        [[ $path/ == "$real"/* ]] || [[ -z ${2:-} && $real/ == "$path"/* ]] || continue
+        mountpoint -q "$at" || { printf '%s (%s)' "$at" "$dev"; return 0; }
+    done < <(grep -v '^[[:space:]]*#' "${KS_FSTAB:-/etc/fstab}" 2>/dev/null)
+    return 1
+}
+if [[ ${1:-} == mounted ]]; then
+    (( $# > 1 )) || { echo "usage: kiwi-stack mounted FOLDER..." >&2; exit 2; }
+    for path in "${@:2}"; do
+        if gone=$(disk_gone "$path"); then echo "kiwi-stack: the disk of $gone is not mounted" >&2; exit 1; fi
+    done
+    exit 0
+fi
 [[ -f /etc/kiwi-server/stack.env ]] || { echo "kiwi-stack: no stack on this machine yet (/etc/kiwi-server/stack.env) — kiwi-stack apply DIR" >&2; exit 1; }
 # shellcheck disable=SC1091
 . /etc/kiwi-server/stack.env
+if gone=$(disk_gone "$STACK_DIR" above); then
+    # docker starts what ran when the power went, and makes the folders its containers mount anew, on the system disk
+    # shellcheck disable=SC2086   # names, one word each
+    case "$STACK_RUNTIME ${1:-}" in "docker start"|"docker up"|"docker stop") docker stop $STACK_SERVICES >/dev/null 2>&1 || true ;; esac
+    echo "kiwi-stack: the disk of $gone is not mounted, and the stack lies on it: nothing starts" >&2
+    exit 1
+fi
 cd "$STACK_DIR"
 if [[ ${1:-} == wg-key ]]; then
     # this machine's own WireGuard keys: kiwi-server rotate NETWORK machine-key asks for them (lib.sh, ks_wg_script)
@@ -146,7 +176,19 @@ compose() { docker compose --file "$STACK_DIR/docker-compose.yml" "$@"; }
 # An app whose restore broke off has half of its data and stays down until it came back whole or a person starts it (kiwi-modules'
 # backup.sh, keep_down): its services, by the files it leaves. podman: their units are masked; docker: a compose up names
 # the others.
-up_all() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
+#
+# docker: one start at a time with a restore that takes an app down (backup.sh, take_down). A start that had looked before the
+# restore marked the app ran it while its data was put back (tried on a machine, 24 Dec 2026). podman's masked unit refuses that
+in_turn() { # COMMAND...
+    local f=${KS_STARTS_LOCK:-/run/kiwi-stack/starts.lock}
+    if ! command -v flock >/dev/null 2>&1 || ! mkdir -p "${f%/*}" 2>/dev/null; then "$@"; return; fi
+    {
+        flock -w "${KS_STARTS_WAIT:-900}" 7 || { echo "kiwi-stack: a restore has been stopping an app for 15 minutes: nothing was started" >&2; return 1; }
+        "$@" 7>&-
+    } 7>"$f"
+}
+up_all() { in_turn up_all_now; }
+up_all_now() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
     local s need no away=" " more=1 rest=() rc=0
     no=" $(checked_no | tr '\n' ' ') "
     for s in $STACK_SERVICES; do        # (only what is in the stack now: compose refuses a name it does not know, and starts nothing)
@@ -173,22 +215,33 @@ kept_down() { # CONTAINER...: is one of them of an app whose restore broke off?
     return 1
 }
 # docker: the services that may not start now. One may name a command that has to say yes first (x-kiwi-check in the compose
-# file: an app that goes out through the VPN only, and its rule on the machine); podman runs it as the unit's ExecStartPre.
-# (One in a profile is not started by an `up`: not asked)
-checked_no() {
-    local s cmd
+# file: an app that goes out through the VPN only, and its rule on the machine; an app and the disk of its data); podman runs it
+# as the unit's ExecStartPre.
+checked_no() { # [SERVICE...]: which of these; without: of all but those in a profile (an `up` does not start them)
+    local s cmd said
     while IFS=$'\t' read -r s cmd; do
-        timeout -k 5 "${KS_CHECK_LIMIT:-20}" bash -c "$cmd" >/dev/null 2>&1 </dev/null && continue
+        [[ $# == 0 || " $* " == *" $s "* ]] || continue
+        said=$(timeout -k 5 "${KS_CHECK_LIMIT:-20}" bash -c "$cmd" 2>&1 </dev/null) && continue
         echo "$s"
-        echo "kiwi-stack: $s does not start: what it needs on this machine is not there ($cmd)" >&2
-    done < <(compose_look x-kiwi-check)
+        said=${said##*$'\n'} said=${said#kiwi-stack: }
+        echo "kiwi-stack: $s does not start: ${said:-what it needs on this machine is not there ($cmd)}" >&2
+    done < <(compose_look x-kiwi-check ${1:+all})
+}
+disk_of() { # SERVICE: the disk its data needs and that is not there, as the check of its container asks (kiwi-stack mounted). 1: none
+    local ask p gone
+    if [[ $STACK_RUNTIME == podman ]]; then ask=$(grep '^ExecStartPre=' "${KS_QUADLET_DIR:-/etc/containers/systemd}/$1.container" 2>/dev/null) || return 1
+    else ask=$(compose_look x-kiwi-check all | grep "^$1"$'\t') || return 1; fi
+    while read -r p; do
+        if gone=$(disk_gone "$p"); then echo "$gone"; return 0; fi
+    done < <(sed -n 's/.*kiwi-stack mounted //p' <<<"$ask" | xargs -rn 1 printf '%s\n')       # (one with a space is quoted)
+    return 1
 }
 compose_needs() { compose_look needs; }      # "SERVICE<tab>NEEDED" for each depends_on and each network_mode: service:NEEDED
-compose_look() { # x-kiwi-check|needs: "SERVICE<tab>VALUE" from the compose file, as kiwi-modules writes it; none of a service in a profile
-    awk -v what="$1" '
+compose_look() { # x-kiwi-check|needs [all]: "SERVICE<tab>VALUE" from the compose file, as kiwi-modules writes it; all: a service in a profile too
+    awk -v what="$1" -v all="${2:-}" '
         function plain(v) { return v ~ /^".*"$/ || v ~ /^\047.*\047$/ ? substr(v, 2, length(v) - 2) : v }
         function add(v) { if (v != "") out[++n] = name "\t" v }
-        function flush(  i) { if (!profile) for (i = 1; i <= n; i++) print out[i]; n = profile = list = 0 }
+        function flush(  i) { if (all || !profile) for (i = 1; i <= n; i++) print out[i]; n = profile = list = 0 }
         /^[^ #]/ { flush(); on = /^services:/; next }
         !on { next }
         /^  [^ #]/ { flush(); name = $1; sub(/:$/, "", name); name = plain(name); next }
@@ -197,11 +250,14 @@ compose_look() { # x-kiwi-check|needs: "SERVICE<tab>VALUE" from the compose file
         what == "x-kiwi-check" && /^    x-kiwi-check: / { add(plain(substr($0, 19))) }
         what != "needs" { next }
         /^    network_mode: / { v = plain($2); if (sub(/^service:/, "", v)) add(v) }
-        /^    depends_on: *\[/ { v = $0; gsub(/^[^[]*\[|\].*$|[ "\047]/, "", v); m = split(v, all, ","); for (i = 1; i <= m; i++) add(all[i]); next }
+        /^    depends_on: *\[/ { v = $0; gsub(/^[^[]*\[|\].*$|[ "\047]/, "", v); m = split(v, on_all, ","); for (i = 1; i <= m; i++) add(on_all[i]); next }
         /^    depends_on:/ { list = 1; next }
         list && /^ +- / { add(plain($2)); next }
         list && /^      [^ #]/ { v = $1; sub(/:$/, "", v); add(plain(v)) }
         END { flush() }' "$STACK_DIR/docker-compose.yml" 2>/dev/null || true
+}
+profile_up() { # PROFILE CONTAINER...: docker, started when none of them is kept down and none's check says no
+    ! kept_down "${@:2}" && [[ -z $(checked_no "${@:2}") ]] && compose --profile "$1" up --detach "${@:2}"
 }
 units() { local s; for s in $STACK_SERVICES; do printf '%s.service\n' "$s"; done; }
 # The proxy's files are written in place (the container mounts these very files), and the whole one lies beside as FILE.whole
@@ -266,8 +322,7 @@ ready() {     # VERB [CONTAINER...]: those of the ready ones, or all of them
                    systemctl daemon-reload
                    for s in "$@"; do systemctl start "$s.service" || return 1; done
                else
-                   ! kept_down "$@" || return 1
-                   compose --profile kiwi-ready up --detach "$@" || return 1
+                   in_turn profile_up kiwi-ready "$@" || return 1
                fi
                echo "started: $*"
                proxy_now ;;
@@ -304,8 +359,7 @@ lease() {     # VERB [CONTAINER...]: those of the leased ones, or all of them
         start) if [[ $STACK_RUNTIME == podman ]]; then
                    for s in "$@"; do systemctl start "$s.service" || return 1; done
                else
-                   ! kept_down "$@" || return 1
-                   compose --profile kiwi-leased up --detach "$@" || return 1
+                   in_turn profile_up kiwi-leased "$@" || return 1
                fi ;;
         stop)  if [[ $STACK_RUNTIME == podman ]]; then
                    for s in "$@"; do systemctl stop "$s.service" || true; done
@@ -1284,6 +1338,11 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
         name=''; [[ ! -s $state ]] || read -r name < "$state"
         [[ " $STACK_SERVICES " != *" ${name:-/} "* ]] || echo "kept down: $(tr '\n' ' ' < "$state" | sed 's/ $//; s/ /, /g'): the restore of ${state##*/} broke off (kiwi-stack restore ${state##*/})" >&2
     done
+    # (and one whose data's disk is not there)
+    for state in "${down[@]}" "${was[@]}"; do
+        name=${state%% *}
+        if state=$(disk_of "$name"); then echo "kept down: $name: the disk of $state is not mounted" >&2; fi
+    done
     # one that was between two of its restarts, or failed, when the apply began: named, and the apply goes on
     if (( ${#was[@]} )); then printf 'not running, from before this apply: %s\n' "${was[@]}" >&2; fi
     if (( ${#down[@]} )); then
@@ -1418,21 +1477,27 @@ vpn_restart() {
     # shellcheck disable=SC2086
     # One of a part with a standby is restarted only when it runs: a restart would start one that has
     # no permission (kiwi-lease).
-    local s running=()
+    local s
     if [[ $STACK_RUNTIME == podman ]]; then
         for s in $STACK_VPN_CONTAINER ${STACK_VPN_DEPENDENTS:-}; do
             if [[ " ${STACK_LEASED:-} " == *" $s "* ]]; then systemctl try-restart "$s.service"
             else systemctl restart "$s.service"; fi
         done
     else
-        for s in ${STACK_VPN_DEPENDENTS:-}; do
-            # (docker restart starts one that is stopped; one that is held back has no container)
-            docker inspect -f '{{.Id}}' "$s" >/dev/null 2>&1 || continue
-            ! kept_down "$s" 2>/dev/null || continue
-            [[ " ${STACK_LEASED:-} " == *" $s "* && $(docker inspect -f '{{.State.Running}}' "$s" 2>/dev/null) != true ]] || running+=("$s")
-        done
-        docker restart "$STACK_VPN_CONTAINER" "${running[@]}"
+        in_turn vpn_restart_docker
     fi
+}
+vpn_restart_docker() {
+    local s running=() no=" "
+    # shellcheck disable=SC2086
+    [[ -z ${STACK_VPN_DEPENDENTS:-} ]] || no=" $(checked_no $STACK_VPN_DEPENDENTS | tr '\n' ' ') "
+    for s in ${STACK_VPN_DEPENDENTS:-}; do
+        # (docker restart starts one that is stopped; one that is held back has no container)
+        docker inspect -f '{{.Id}}' "$s" >/dev/null 2>&1 || continue
+        [[ $no != *" $s "* ]] && ! kept_down "$s" 2>/dev/null || continue
+        [[ " ${STACK_LEASED:-} " == *" $s "* && $(docker inspect -f '{{.State.Running}}' "$s" 2>/dev/null) != true ]] || running+=("$s")
+    done
+    docker restart "$STACK_VPN_CONTAINER" "${running[@]}"
 }
 # a backup before an update (the owner, 22 Nov 2026: "we backup before updates"): an update that
 # breaks a part leaves data as it was a moment before. A failed backup: nothing is updated
@@ -1728,7 +1793,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|mounted|apply DIR" >&2; exit 1 ;;
     esac
 else
     case "${1:-}" in
@@ -1748,6 +1813,6 @@ else
         mesh-route) mesh_route ;;
         held) held ;;
         old-images) old_images "${@:2}" ;;
-        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|apply DIR" >&2; exit 1 ;;
+        *) echo "usage: kiwi-stack start|stop|restart|update [--go-back NAME|--forget NAME]|status|verify|logs [service]|vpn-restart|held|old-images|endpoint|mesh-route|names|ready|wg-key|backup|snapshots|restore|mounted|apply DIR" >&2; exit 1 ;;
     esac
 fi

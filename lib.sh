@@ -1828,7 +1828,7 @@ ks_port_taken() { # PATH: that configuration
     local port; port=$(sed -n 's/.*bind() to [^ ]*:\([0-9]*\) failed.*/\1/p' <<<"$KS_PROXY_SAID")
     [[ -n $port ]] && ! grep -Eq "^[^#]*listen +([^;]*:)?${port}[ ;]" "$1"
 }
-ks_proxy_restart() { if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then docker restart "$1" >/dev/null; else systemctl restart "$1.service"; fi; }
+ks_proxy_restart() { if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then ks_docker_restart "$1"; else systemctl restart "$1.service"; fi; }
 
 # The proxies of ks_stack_reload_due take their new certificates and their new configuration: nginx checks them and
 # reloads (its workers finish their connections; nothing restarts, whatever else of it waits for the update
@@ -3673,6 +3673,16 @@ ks_docker_newer_image() { # SERVICE: does the name of its image stand for anothe
     want=$(docker image inspect -f '{{.Id}}' "$want" 2>/dev/null) || return 1
     [[ $want != "$has" ]]
 }
+ks_docker_restart() { # SERVICE: docker's restart starts one that is stopped, too: not one whose app a restore has taken down (backup.sh,
+    # take_down) since it was looked at. One at a time with that (kiwi-stack, in_turn)
+    local f=${KS_STARTS_LOCK:-/run/kiwi-stack/starts.lock} rc=0
+    mkdir -p "${f%/*}"
+    {
+        flock -w "${KS_STARTS_WAIT:-900}" 7 || return 1
+        grep -qsxF -- "$1" "$KS_STACK_DIR"/kiwi/backup/not-back/* || docker restart "$1" >/dev/null 7>&- || rc=1
+    } 7>"$f"
+    return "$rc"
+}
 ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack has to start
     local s id net run due=() first=() then=() gone=" " failed=0 left=''
     declare -A was=()
@@ -3703,7 +3713,7 @@ ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack
         [[ $run == true && $net == container:* && $gone == *" ${net#container:} "* && " ${then[*]} " != *" $s "* ]] && then+=("$s")
     done
     for s in "${first[@]}" "${then[@]}"; do
-        docker restart "$s" >/dev/null || { ks_warn "$s did not restart — kiwi-stack logs $s"; failed=1; }
+        ks_docker_restart "$s" || { ks_warn "$s did not restart — kiwi-stack logs $s"; failed=1; }
         [[ " ${KS_TOUCHED[*]} " == *" $s "* ]] || KS_TOUCHED+=("$s")
     done
     # a part that runs by its permission is in a profile no `up` starts: named here, made anew by ks_stack_leased
