@@ -3679,4 +3679,24 @@ the whole stack
 == a stack that does not run
 the whole stack" ]] || { echo "an apply on docker:"; echo "$out"; exit 1; }
 
+# `kiwi-stack stop` on podman names what needs others first: systemctl queues the units one by one, and a database that is
+# stopping already waits for nobody (backlog 225)
+D=$T/units-down; mkdir -p "$D/bin"
+cat > "$D/bin/systemctl" <<'EOF'
+#!/bin/bash
+# (as systemd answers: a block for each unit, its lines in an order of their own)
+[[ $* == "show -p Id -p After "* ]] || exit 1
+[[ ! -e $0.dead ]] || exit 1
+printf 'Id=kn-nginx.service\nAfter=network.target basic.target\n\nId=web.service\nAfter=app.service kn-nginx.service -.mount\n\n'
+printf 'After=network.target\nId=db.service\n\nAfter=db.service network.target\nId=app.service\n'
+EOF
+chmod +x "$D/bin/systemctl"
+down() { env PATH="$D/bin:$PATH" STACK_SERVICES="kn-nginx web db app alone" bash -euo pipefail -c "$(sed -n '/^units() {/p; /^units_down() {/,/^}/p' kiwi-stack)"'; units_down' | tr '\n' ' '; }
+out=$(down)
+before() { local a=${out%%"$1.service"*} b=${out%%"$2.service"*}; (( ${#a} < ${#b} )); }
+before web app && before app db && before web kn-nginx && [[ $(wc -w <<< "$out") == 5 && $out == *"alone.service"* ]] || { echo "the order of a stop: $out"; exit 1; }
+touch "$D/bin/systemctl.dead"; out=$(down)
+[[ $(wc -w <<< "$out") == 5 ]] || { echo "a stop without systemd's answer: $out"; exit 1; }      # all of them all the same
+grep -q 'units_down); systemctl stop "${u\[@\]}"' kiwi-stack || { echo "kiwi-stack stop does not go by the order"; exit 1; }
+
 echo "kiwi-stack checks: ok"

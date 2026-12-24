@@ -260,6 +260,20 @@ profile_up() { # PROFILE CONTAINER...: docker, started when none of them is kept
     ! kept_down "${@:2}" && [[ -z $(checked_no "${@:2}") ]] && compose --profile "$1" up --detach "${@:2}"
 }
 units() { local s; for s in $STACK_SERVICES; do printf '%s.service\n' "$s"; done; }
+# In the order they stop: what needs another one before it. systemctl queues them one by one, and a unit that is stopping
+# already waits for none that is queued after it: Nextcloud's database and the proxy went away under an upload it was still
+# writing, which left the file damaged (backlog 225).
+units_down() {
+    local all
+    mapfile -t all < <(units)
+    systemctl show -p Id -p After "${all[@]}" 2>/dev/null | awk -v all="${all[*]}" '
+        BEGIN { n = split(all, x, " "); for (i = 1; i <= n; i++) { ours[x[i]] = 1; print x[i], x[i] } }
+        /^Id=/ { id = substr($0, 4) }
+        /^After=/ { after = substr($0, 7) }
+        function out(  i, n, x) { n = split(after, x, " "); for (i = 1; i <= n; i++) if (id in ours && x[i] in ours) print id, x[i]; id = after = "" }
+        /^$/ { out() }
+        END { out() }' | tsort 2>/dev/null || true      # (in a circle: all of them all the same)
+}
 # The proxy's files are written in place (the container mounts these very files), and the whole one lies beside as FILE.whole
 # meanwhile (lib.sh, ks_in_place). One a power cut left is put there again, before the proxy starts: nginx does not start
 # with half a file.
@@ -1782,7 +1796,7 @@ if [[ $STACK_RUNTIME == podman ]]; then
         up)      proxy_whole || true; "$0" stay || true; vpn_endpoint || true
                  [[ -n ${KS_RELOADED:-} ]] || systemctl daemon-reload      # (an apply has done that itself, when it was due)
                  units_before; systemctl start kiwi-stack.target; mesh_route; own_dns on ;;
-        stop)    "$0" leave || true; own_dns off; host_units_stop; systemctl stop kiwi-stack.target; mapfile -t u < <(units); systemctl stop "${u[@]}" ;;
+        stop)    "$0" leave || true; own_dns off; host_units_stop; systemctl stop kiwi-stack.target; mapfile -t u < <(units_down); systemctl stop "${u[@]}" ;;
         restart) "$0" stop; "$0" start ;;
         update)  update_verb "${@:2}"; mesh_route; "$0" stay || true; if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;
         status)  went_back_tidy; went_back_said; backup_waits_said; podman ps --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}'; unit_status | quiet_conmon; verify now || true ;;
