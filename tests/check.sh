@@ -13,8 +13,8 @@ trap 'rm -rf "$tmp"' EXIT
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
 export KS_DISKS_SH=$tmp/disks.sh KS_FSTAB=$tmp/fstab-none
-sed -n "$(printf '/^%s() {/p;' plain_path table_path no_links disks_away disk_gone compose_needs; printf '/^%s() {/,/^}/p;' disks_look real_folder disk_missing wait_for_disks \
-    mount_late with_what_needs off_disk mounted_in disk_of wait_for_stack_disks down_for_disk compose_look)" kiwi-stack > "$KS_DISKS_SH"
+sed -n "$(printf '/^%s() {/p;' plain_path table_path no_links disks_away disk_gone compose_needs same_folder; printf '/^%s() {/,/^}/p;' disks_look real_folder disk_missing wait_for_disks \
+    mount_late with_what_needs off_disk there_now mounted_in disk_of wait_for_stack_disks down_for_disk compose_look)" kiwi-stack > "$KS_DISKS_SH"
 
 # apply without a directory: usage, exit 1
 if KIWI_STACK_LIB=$PWD/lib.sh ./kiwi-stack apply 2>"$tmp/err"; then echo "apply without DIR must fail"; exit 1; fi
@@ -3576,7 +3576,7 @@ docker() {
         *" config --services") printf '%s\n' kn-web kn-app kn-net ;;
         compose*) echo "docker ${*:4}" ;;
         "inspect -f {{.State.Status}} "*) echo running ;;
-        inspect*) printf '/kn-web\t11\t%s\t/data\n/kn-app\t12\t%s\t/data\n/kn-net\t13\t%s\t/etc/x\n' "$D/real/data/web dir" "$D/link/data/app" "$D/stack/x" ;;
+        inspect*) printf '/kn-web\t11\t%s\t/data\n/kn-app\t12\t%s\t/data\n/kn-net\t13\t%s\t/etc/x\n' "$D/real/data/web dir" "${SRC:-$D/link/data/app}" "$D/stack/x" ;;
     esac
 }
 printf 'services:\n  kn-web:\n    image: x\n  kn-app:\n    x-kiwi-check: %s\n  kn-net:\n    network_mode: service:kn-app\n' "${CHECK:-true}" > "$STACK_DIR/docker-compose.yml"
@@ -3602,6 +3602,25 @@ docker rm --stop --force kn-app kn-net
 docker up --detach --remove-orphans kn-web kn-app kn-net"
 [[ $(starts) == "$want" ]] || { echo "an app on what lay under its disk:"; diff <(echo "$want") <(starts); exit 1; }
 printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" > "$D/proc/12/mountinfo"
+# its folder is a link on the disk, to another place there or on the system disk: the container has what is behind it, and runs on.
+# Behind the link lies what lay under the disk: it starts again. A link that gives no answer: it runs on
+mkdir -p "$D/real/data/store/app" "$D/local"; ln -s store/app "$D/real/data/moved"; ln -s "$D/local" "$D/real/data/out"
+printf '%s\n' "9 1 254:16 /store/app /data rw - xfs /dev/vdb rw" > "$D/proc/12/mountinfo"
+[[ $(starts SRC="$D/real/data/moved") == "$same" ]] || { echo "a link on the disk:"; starts SRC="$D/real/data/moved"; exit 1; }
+printf '%s\n' "9 1 254:1 $D/local /data rw - ext4 /dev/vda1 rw" > "$D/proc/12/mountinfo"
+[[ $(starts SRC="$D/real/data/out") == "$same" ]] || { echo "a link off the disk:"; starts SRC="$D/real/data/out"; exit 1; }
+printf '%s\n' "9 1 254:1 $D/real/data/store/app /data rw - ext4 /dev/vda1 rw" > "$D/proc/12/mountinfo"
+[[ $(starts SRC="$D/real/data/moved") == "$want" ]] || { echo "a link to what lay under the disk:"; starts SRC="$D/real/data/moved"; exit 1; }
+printf '#!/bin/bash\n[[ "${!#}" != "%s"/real/data* ]] || exit 124\nexec /usr/bin/readlink "$@"\n' "$D" > "$D/bin/readlink"; chmod +x "$D/bin/readlink"
+[[ $(starts SRC="$D/real/data/moved") == "$same" ]] || { echo "a link that gives no answer:"; starts SRC="$D/real/data/moved"; exit 1; }
+rm "$D/bin/readlink"
+# a disk that is mounted when somebody looks, and is not now: the container has it, and runs on
+printf '%s\n' "$root" "36 1 0:50 / $D/real/data rw - autofs systemd-1 rw" > "$D/table"
+printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" > "$D/proc/12/mountinfo"
+[[ $(starts) == "$same" ]] || { echo "a disk that is mounted when somebody looks:"; starts; exit 1; }
+printf '%s\n' "$root" "36 1 0:50 / $D/real/data rw - autofs systemd-1 rw" "$disk" > "$D/table"
+[[ $(starts) == "$same" ]] || { echo "...and somebody has:"; starts; exit 1; }
+printf '%s\n' "$root" "$disk" > "$D/table"
 # the check of its disk gives no answer in time: it runs on; one that asks for the way through the VPN is not left running so
 want="waits for: 
 kiwi-stack: kn-app is left as it runs: no answer whether its disk is mounted
@@ -3619,7 +3638,8 @@ docker up --detach --remove-orphans kn-web kn-app"
 [[ $(starts INSIDE=1) == "$want" ]] || { echo "a disk inside the stack's folder:"; diff <(echo "$want") <(starts INSIDE=1); exit 1; }
 sed -i '$d' "$D/fstab"
 # the wait for a disk: once one is there what waited starts, with the stack's own service where that is down
-printf '#!/bin/bash\necho "systemctl $*" >> "%s/calls"; [[ $1 != is-active ]] || cat "%s/state"\n' "$D" "$D" > "$D/bin/systemctl"
+printf '#!/bin/bash\necho "systemctl $*" >> "%s/calls"; case $1 in is-active) cat "%s/state" ;; show) echo "ActiveEnterTimestampMonotonic=$(cat "%s/since")" ;; esac\n' "$D" "$D" "$D" > "$D/bin/systemctl"
+echo 0 > "$D/since"
 printf '#!/bin/bash\n[[ $1 == LABEL=data ]]\n' > "$D/bin/findfs"; printf '#!/bin/bash\necho a-disk.mount\n' > "$D/bin/systemd-escape"
 chmod +x "$D/bin/systemctl" "$D/bin/findfs" "$D/bin/systemd-escape"
 sed "s|/usr/local/bin/kiwi-stack up|echo up >> $D/calls|" kiwi-stack > "$D/waits"
@@ -3632,6 +3652,13 @@ for state in active failed; do
     case $state in active) want=up ;; failed) want="systemctl start kiwi-stack.service" ;; esac
     grep -qx "$want" "$D/calls" || { echo "the disk is there, the stack is $state, and nothing starts:"; cat "$D/calls"; exit 1; }
 done
+# one that was mounted since the start is not mounted by itself: somebody unmounted it. Mounted again, what waits for it starts
+echo 62828315 > "$D/since"; echo active > "$D/state"; rm -f "$D/calls"; echo "$root" > "$D/table"
+( sleep 1.5; cat "$D/table-with" > "$D/table" ) &
+PATH=$D/bin:$PATH KS_FSTAB=$D/fstab KS_MOUNTINFO=$D/table KS_DISK_POLL=0.5 timeout 20 bash "$D/waits" when-mounted "$D/real/data" >/dev/null 2>&1 || { echo "the wait for a disk does not end"; exit 1; }
+wait
+if grep -q "^systemctl start" "$D/calls"; then echo "a disk that somebody unmounted is mounted again:"; cat "$D/calls"; exit 1; fi
+grep -qx up "$D/calls" || { echo "the disk is mounted again, and nothing starts"; exit 1; }
 # the stack's own folder on such a disk: docker has started what ran when the power went, on folders it made. Stopped, nothing starts
 out=$(sed -n '/^if gone=$(disk_gone "$STACK_DIR" above); then$/,/^fi$/p' kiwi-stack)
 [[ -n $out ]] || { echo "the stack's own folder is not looked at"; exit 1; }

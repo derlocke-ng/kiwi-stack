@@ -87,6 +87,7 @@ have `RequiresMountsFor=` for that.
 
 - `kiwi-stack verify` names the disk and exits with 1. An apply names it too and goes on: a missing disk does not fail it.
 - Once the disk is mounted, the container starts by itself. The unit `kiwi-stack-disks` waits for it while one is missing, and
-  mounts a disk that comes later than systemd waits at a boot. `kiwi-stack stop` ends the wait.
+  mounts a disk that comes later than systemd waits at a boot. A disk that was mounted since the start and is not now (you
+  unmounted it, or it broke off) stays as it is until you mount it. `kiwi-stack stop` ends the wait.
 - After a power cut docker starts its containers before `kiwi-stack start` runs. One that began on the empty folder is stopped then,
   and starts again with the disk.
