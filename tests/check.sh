@@ -10,6 +10,7 @@ shellcheck -S warning tests/ra-netns.sh
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 
 # apply without a directory: usage, exit 1
 if KIWI_STACK_LIB=$PWD/lib.sh ./kiwi-stack apply 2>"$tmp/err"; then echo "apply without DIR must fail"; exit 1; fi
