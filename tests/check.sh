@@ -396,7 +396,8 @@ KS_UPDATE_WAITS="0 0" POSTPONED='"$tmp"'/postponed; c='"$tmp"'/count; again='"$t
 sleep() { :; }
 systemd-run() { echo "$*" >> "$again"; }
 stopped='"$tmp"'/stopped
-systemctl() { case $1 in list-units) echo "kiwi-stack-update-again-1700000000.timer loaded active waiting x" ;; stop) echo "$2" >> "$stopped" ;; esac; }
+unit=""
+systemctl() { case $1 in list-units) echo "kiwi-stack-update-again-1700000000.timer loaded active waiting x" ;; stop) echo "$2" >> "$stopped" ;; cat) [[ -n $unit ]] ;; esac; }
 away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
 out=$(tries away)
 [[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
@@ -404,6 +405,10 @@ out=$(tries away)
 grep -qE -- "--on-active=6h --unit=kiwi-stack-update-again-[0-9]+ /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
 # a name of its own each time, and the one that waited gives way (a retry that runs holds its own name: the review)
 [[ $(cat "$stopped") == kiwi-stack-update-again-1700000000.timer ]] || { echo "the waiting retry was not stopped"; exit 1; }
+# where the weekly update has its service, the retry starts that one: what it waits for (a drop-in) holds for the retry too
+rm -f "$again"; unit=yes; again_later; unit=""
+grep -qE -- "--on-active=6h --unit=kiwi-stack-update-again-[0-9]+ systemctl start --no-block kiwi-stack-update.service$" "$again" || { echo "the retry goes past its service: $(cat "$again" 2>/dev/null)"; exit 1; }
+rm -f "$stopped"
 # an update that went through clears a full disk'"'"'s mark too; a postponed one keeps it
 NOT_UPDATED='"$tmp"'/nu; echo x > "$NOT_UPDATED"; update_done; [[ -e $NOT_UPDATED ]] || { echo "postponed: the mark went"; exit 1; }
 rm -f "$POSTPONED"; update_done; [[ ! -e $NOT_UPDATED ]] || { echo "done: the full disk mark stayed"; exit 1; }
