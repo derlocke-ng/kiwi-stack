@@ -3456,6 +3456,13 @@ vpn_restart 2>&1
 (lease start 2>&1) || echo "lease: $?"
 sed -i 's/false$/true/' "$1/docker-compose.yml"
 (lease start 2>&1)
+# what it needs starts with it: that one's check counts too, unless it runs
+printf '    depends_on:\n    - kn-db\n  kn-db:\n    x-kiwi-check: echo "kiwi-stack: no disk for it"; false\n    profiles:\n    - kiwi-leased\n' >> "$1/docker-compose.yml"
+docker_state() { echo missing; }; (lease start 2>&1) || echo "lease, its database: $?"
+docker_state() { echo running; }; (lease start 2>&1) || echo "lease, its database runs: $?"
+# ...and what a running one needs, too: compose starts that as well
+sed -i 's/^    - kn-db$/    - kn-api/' "$1/docker-compose.yml"; printf '  kn-api:\n    depends_on:\n    - kn-db\n    profiles:\n    - kiwi-leased\n' >> "$1/docker-compose.yml"
+docker_state() { if [[ $1 == kn-api ]]; then echo running; else echo missing; fi; }; (lease start 2>&1) || echo "lease, the database of what runs: $?"
 # a restore that takes an app down holds the lock: a start waits for it, and gives up in the end
 (
     flock 7; sleep 1.5
@@ -3485,6 +3492,11 @@ ready: 1
 kiwi-stack: kn-loader does not start: no disk
 lease: 1
 docker up kn-loader
+kiwi-stack: kn-db does not start: no disk for it
+lease, its database: 1
+docker up kn-loader
+kiwi-stack: kn-db does not start: no disk for it
+lease, the database of what runs: 1
 kiwi-stack: a restore has been stopping an app for 15 minutes: nothing was started
 lease in the middle: 1
 kn-loader stays down: its restore broke off (kiwi-stack restore)
@@ -3507,10 +3519,24 @@ printf '%s\n' "$root" "$disk" '' > "$D/table"
 asks "$D/link/data/app" "$D/real" || { echo "the disk is there, and the app stays down"; exit 1; }
 # a server that does not answer: what lies on a mounted disk is not looked at, not even for its links
 printf '#!/bin/bash\n[[ "${!#}" != "%s"/real/data* ]] || sleep 60\nexec /usr/bin/readlink "$@"\n' "$D" > "$D/bin/readlink"; chmod +x "$D/bin/readlink"
+cp "$D/fstab" "$D/fstab-own"; sed -i "s|^LABEL=data|server:/data|" "$D/fstab"
 echo "LABEL=other $D/other auto nofail 0 2" >> "$D/fstab"             # (while another disk is missing)
 began=$SECONDS; asks "$D/real/data/app" || { echo "a server that does not answer is taken for a disk that is missing"; exit 1; }
 (( SECONDS - began < 4 )) || { echo "the look at the disks waits for a server that does not answer"; exit 1; }
-rm "$D/bin/readlink"; echo "$root" > "$D/table"; sed -i '$d' "$D/fstab"
+rm "$D/bin/readlink"; mv "$D/fstab-own" "$D/fstab"
+# a link on a mounted disk that leads to another one, which is away
+echo "LABEL=old $D/archive auto nofail 0 2" >> "$D/fstab"; mkdir -p "$D/archive"; ln -s "$D/archive/photos" "$D/real/data/photos"
+out=$(asks "$D/real/data/app" "$D/real/data/photos") && { echo "a link to a disk that is away, and nobody said so"; exit 1; }
+[[ $out == "kiwi-stack: the disk of $D/archive (LABEL=old) is not mounted" ]] || { echo "a link to another disk: $out"; exit 1; }
+# a link that lies in the bare folder itself, where the disk is not: it leads elsewhere, and the disk is away all the same
+ln -s "$D/other" "$D/archive/stack"
+out=$(asks --above "$D/archive/stack/kiwi") && { echo "a link in the bare folder hides that its disk is away"; exit 1; }
+rm "$D/archive/stack"
+# only the one a folder lies on, for the stack's own folder
+out=$(asks --above "$D/archive/stack") && { echo "the stack's folder on a disk that is away"; exit 1; }
+[[ $out == "kiwi-stack: the disk of $D/archive (LABEL=old) is not mounted" ]] || { echo "the stack's folder: $out"; exit 1; }
+asks --above "$D" || { echo "a disk below the stack's folder is not the one it lies on"; exit 1; }
+sed -i '$d' "$D/fstab"; rm "$D/real/data/photos"; echo "$root" > "$D/table"
 cat > "$D/run.sh" <<'EOF'
 set -euo pipefail
 . "$KS_DISKS_SH"
@@ -3538,8 +3564,8 @@ EOF
 printf '%s\n' "$root" "$disk" > "$D/table-with"
 out=$(bash "$D/run.sh" "$D" 2>&1) || { echo "a missing disk ended early:"; echo "$out"; exit 1; }
 gone="the disk of $D/real/data (LABEL=data) is not mounted"
-want="kiwi-stack: kn-app does not start: the disk of $D/real/data (LABEL=data) is not mounted
-waits for: $D/real/data
+want="waits for: $D/real/data
+kiwi-stack: kn-app does not start: the disk of $D/real/data (LABEL=data) is not mounted
 docker rm --stop --force kn-app
 docker up --detach --remove-orphans kn-web
 kept down: kn-app: the disk of $D/real/data (LABEL=data) is not mounted
@@ -3576,7 +3602,7 @@ docker() {
         *" config --services") printf '%s\n' kn-web kn-app kn-net ;;
         compose*) echo "docker ${*:4}" ;;
         "inspect -f {{.State.Status}} "*) echo running ;;
-        inspect*) printf '/kn-web\t11\t%s\t/data\n/kn-app\t12\t%s\t/data\n/kn-net\t13\t%s\t/etc/x\n' "$D/real/data/web dir" "${SRC:-$D/link/data/app}" "$D/stack/x" ;;
+        inspect*) printf '/kn-web\t11\t%s\t/data\t/data\n/kn-app\t12\t%s\t/data\t/data%b\n/kn-net\t13\t%s\t/etc/x\t/etc/x\n' "$D/real/data/web dir" "${SRC:-$D/link/data/app}" "${OWN:-}" "$D/stack/x" ;;
     esac
 }
 printf 'services:\n  kn-web:\n    image: x\n  kn-app:\n    x-kiwi-check: %s\n  kn-net:\n    network_mode: service:kn-app\n' "${CHECK:-true}" > "$STACK_DIR/docker-compose.yml"
@@ -3614,6 +3640,16 @@ printf '%s\n' "9 1 254:1 $D/real/data/store/app /data rw - ext4 /dev/vda1 rw" > 
 printf '#!/bin/bash\n[[ "${!#}" != "%s"/real/data* ]] || exit 124\nexec /usr/bin/readlink "$@"\n' "$D" > "$D/bin/readlink"; chmod +x "$D/bin/readlink"
 [[ $(starts SRC="$D/real/data/moved") == "$same" ]] || { echo "a link that gives no answer:"; starts SRC="$D/real/data/moved"; exit 1; }
 rm "$D/bin/readlink"
+# a disk is mounted inside its folder: the container has it, or began before it came. One with something of its own there, as its
+# compose file says, is not started again and again for it; a name that only begins alike is no such thing
+echo "LABEL=in $D/real/data/app/cache auto nofail 0 2" >> "$D/fstab"; echo "37 36 254:32 / $D/real/data/app/cache rw - xfs /dev/vdc rw" >> "$D/table"
+printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" "10 9 254:32 / /data/cache rw - xfs /dev/vdc rw" > "$D/proc/12/mountinfo"
+[[ $(starts) == "$same" ]] || { echo "a disk inside its folder:"; starts; exit 1; }
+printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" "10 9 254:1 /srv/mine /data/cache rw - ext4 /dev/vda1 rw" > "$D/proc/12/mountinfo"
+[[ $(starts OWN='\t/data/cache') == "$same" ]] || { echo "a folder of its own over a disk inside its folder:"; starts OWN='\t/data/cache'; exit 1; }
+sed -i '$d' "$D/proc/12/mountinfo"
+[[ $(starts OWN='\t/data/cac\t/other') == *"docker rm --stop --force kn-app kn-net"* ]] || { echo "it began before the disk inside its folder came:"; starts OWN='\t/data/cac\t/other'; exit 1; }
+sed -i '$d' "$D/fstab"; sed -i '$d' "$D/table"
 # a disk that is mounted when somebody looks, and is not now: the container has it, and runs on
 printf '%s\n' "$root" "36 1 0:50 / $D/real/data rw - autofs systemd-1 rw" > "$D/table"
 printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" > "$D/proc/12/mountinfo"
@@ -3631,12 +3667,24 @@ got=$(starts CHECK="sleep 30")
 [[ $got == *"docker rm --stop --force kn-app kn-net"* ]] || { echo "another check without an answer:"; echo "$got"; exit 1; }
 # a disk mounted inside the stack's folder
 printf '%s\n' "LABEL=in $D/stack/inside auto nofail 0 2" >> "$D/fstab"
-want="kiwi-stack: kn-net does not start: the disk of $D/stack/inside (LABEL=in) is not mounted
-waits for: $D/stack/inside
+want="waits for: $D/stack/inside
+kiwi-stack: kn-net does not start: the disk of $D/stack/inside (LABEL=in) is not mounted
 docker rm --stop --force kn-net
 docker up --detach --remove-orphans kn-web kn-app"
 [[ $(starts INSIDE=1) == "$want" ]] || { echo "a disk inside the stack's folder:"; diff <(echo "$want") <(starts INSIDE=1); exit 1; }
+# ...or behind a link in it
+sed -i "s|^LABEL=in $D/stack/inside|LABEL=in $D/faraway|" "$D/fstab"; mkdir -p "$D/faraway"; ln -s "$D/faraway" "$D/stack/inside"
+[[ $(starts INSIDE=1) == "${want//"$D/stack/inside"/"$D/faraway"}" ]] || { echo "a disk behind a link in the stack's folder:"; starts INSIDE=1; exit 1; }
+rm "$D/stack/inside"
 sed -i '$d' "$D/fstab"
+# an app that needs two disks waits for both: the first one alone starts nothing, and nobody waited for the second. The disks are
+# asked for before the look at what may start: one that comes between the two starts nothing either, but for the wait
+printf '%s\n' "LABEL=two $D/two auto nofail 0 2" "LABEL=below $D/real/data/app/below auto nofail 0 2" >> "$D/fstab"; echo "$root" > "$D/table"
+got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x $D/link/data/app")
+[[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "an app that needs more than one disk:"; echo "$got"; exit 1; }
+got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x && true && /usr/local/bin/kiwi-stack mounted $D/link/data/app")
+[[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "two looks at disks in one check:"; echo "$got"; exit 1; }
+sed -i '$d' "$D/fstab"; sed -i '$d' "$D/fstab"
 # the wait for a disk: once one is there what waited starts, with the stack's own service where that is down
 printf '#!/bin/bash\necho "systemctl $*" >> "%s/calls"; case $1 in is-active) cat "%s/state" ;; show) echo "ActiveEnterTimestampMonotonic=$(cat "%s/since")" ;; esac\n' "$D" "$D" "$D" > "$D/bin/systemctl"
 echo 0 > "$D/since"
@@ -3659,6 +3707,17 @@ PATH=$D/bin:$PATH KS_FSTAB=$D/fstab KS_MOUNTINFO=$D/table KS_DISK_POLL=0.5 timeo
 wait
 if grep -q "^systemctl start" "$D/calls"; then echo "a disk that somebody unmounted is mounted again:"; cat "$D/calls"; exit 1; fi
 grep -qx up "$D/calls" || { echo "the disk is mounted again, and nothing starts"; exit 1; }
+# what is there: a volume of LVM, by its own path; an encrypted one, by the disk under it; and a path says no more than it is there
+late() { # DEVICE CRYPTTAB: is a mount of it asked for?
+    rm -f "$D/calls"
+    # shellcheck disable=SC2016   # (for the shell it starts)
+    PATH=$D/bin:$PATH KS_CRYPTTAB=$2 bash -c 'set -euo pipefail; . "$KS_DISKS_SH"; DISK_AT=(/mnt/x) DISK_REAL=(/mnt/x) DISK_DEV=("$1") DISK_ON=(""); mount_late 1 /mnt/x; echo goes on' _ "$1" | grep -qx "goes on" || { echo "the wait ended"; return; }
+    if grep -q "^systemctl start" "$D/calls" 2>/dev/null; then echo yes; else echo no; fi
+}
+echo 0 > "$D/since"; : > "$D/disk"; printf '%s\n' "open $D/disk none luks" "shut $D/nodisk none luks" > "$D/crypttab"
+got="$(late "$D/disk" "$D/none") $(late "$D/nodisk" "$D/none") $(late LABEL=data "$D/none") $(late LABEL=no "$D/none") $(late /dev/mapper/open "$D/crypttab") $(late /dev/mapper/shut "$D/crypttab") $(late /dev/mapper/vg-data "$D/crypttab") $(late /dev/mapper/vg-data "$D/none")"
+[[ $got == "yes no yes no yes no no no" ]] || { echo "which disks are there: $got"; exit 1; }
+if [[ -e /dev/mapper/control ]]; then [[ $(late /dev/mapper/control "$D/crypttab") == yes ]] || { echo "a volume of LVM that is there is not mounted"; exit 1; }; fi
 # the stack's own folder on such a disk: docker has started what ran when the power went, on folders it made. Stopped, nothing starts
 out=$(sed -n '/^if gone=$(disk_gone "$STACK_DIR" above); then$/,/^fi$/p' kiwi-stack)
 [[ -n $out ]] || { echo "the stack's own folder is not looked at"; exit 1; }
@@ -3671,6 +3730,16 @@ for at in "$D/real/data/stack:1" "$D/real:0"; do
 waits for: $D/real/data
 kiwi-stack: the disk of $D/real/data (LABEL=data) is not mounted, and the stack lies on it: nothing starts"
     [[ $out2 == "$want" ]] || { echo "the stack's folder ${at%:*}:"; echo "$out2"; exit 1; }
+done
+
+# an apply with the stack's folder on such a disk ends before it writes a thing there; on a machine with its disk, or none, it goes on
+for at in "$D/real/data/stack:ends" "$D/real:goes on"; do
+    # shellcheck disable=SC2016
+    out=$(PATH=$D/bin:$PATH KS_FSTAB=$D/fstab KS_MOUNTINFO=$D/table DD=${at%:*} bash -c 'set -euo pipefail; . ./lib.sh
+        ks_content() { cat kiwi-stack; }; ks_die() { echo "$*"; echo ends; exit 0; }; ks_retire_docker() { echo "goes on"; exit 0; }
+        KS_STACK_DIR=$DD KS_STACK_USER=root KS_STACK_ENV=/none KS_STACK_RUNTIME=podman; ks_stack_unpack' 2>&1) || true
+    [[ ${out##*$'\n'} == "${at##*:}" ]] || { echo "an apply, the stack in ${at%:*}: $out"; exit 1; }
+    [[ $at != *:ends || $out == "the disk of $D/real/data (LABEL=data) is not mounted, and the stack lies on it"* ]] || { echo "an apply says: $out"; exit 1; }
 done
 
 # the stack's folders: a data folder that root holds becomes the stack user's; one that is a link is left as it is (chown

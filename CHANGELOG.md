@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **An app that needs two disks starts with the second one.** The wait ended with the first, and the app stayed down.
+- **A disk on LVM that comes late is mounted**, also on a machine without `/etc/crypttab`: the wait for all disks ended there. A disk named by its path (`/dev/sdb1`) is asked for once it is there.
+- **An apply with the stack's folder on a missing disk ends before it writes there.** The new files lay hidden under the disk once it was mounted.
+- **A link on one disk to a folder on another one:** the second disk counts too.
+- **docker:** a container with a folder of its own over a disk inside its data is not started again at every apply. A part kept ready does not start when what it needs may not.
+
 ## 0.9.93 — An app waits for its data disk
 
 - **An app whose data disk is missing stays down.** When `/etc/fstab` names a disk for an app's folder and it is not mounted, the app does not start on the empty folder. The disk is named, and the app starts by itself once it is mounted.
