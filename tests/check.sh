@@ -470,6 +470,10 @@ ks_local_cache
 grep -q "location = \"cache.a.home/docker.io\"" "$out" && grep -q "location = \"ghcr.io/o/mirror\"" "$out" || { cat "$out"; exit 1; }
 (( $(grep -n "cache.a.home/docker.io" "$out" | head -1 | cut -d: -f1) < $(grep -n "ghcr.io/o/mirror" "$out" | head -1 | cut -d: -f1) ))
 grep -q "^  ghcr.io:" "$out" && grep -q "^  cache.a.home:" "$out"
+(( $(grep -c "^ExecStartPre=-/usr/local/bin/kiwi-stack cache-near$" "$out") == 3 ))     # (before the system updates too)
+: > "$out"; KS_UNIT_DIR='"$tmp"'/units; mkdir -p "$KS_UNIT_DIR/apt-daily.service.d"; touch "$KS_UNIT_DIR/apt-daily.service.d/60-kiwi-cache.conf"
+KS_ROLE_REGISTRY_MIRRORS=([docker.io]="ghcr.io/o/mirror"); ks_local_cache
+! grep -q ExecStartPre "$out" && [[ ! -e $KS_UNIT_DIR/apt-daily.service.d/60-kiwi-cache.conf ]]
 '
 # install into a prefix
 KIWI_PREFIX=$tmp/p bash install.sh install >/dev/null
@@ -3952,5 +3956,89 @@ done
 grep -v cache. "$D/mirrors.conf" > "$D/none.conf"; watch gone "$D/none.conf"; watch gone "$D/not-there.conf"
 [[ ! -s $D/log ]] || { echo "no cache on the LAN, and something was asked"; exit 1; }
 [[ $(grep -c '( /usr/local/bin/kiwi-stack cache-watch $$ .*7>&- 8>&- & )' kiwi-stack lib.sh | paste -sd" ") == "kiwi-stack:1 lib.sh:1" ]] || { echo "an update or an apply does not start the watch"; exit 1; }
+
+# is the cache on this machine's LAN now? Its name then leads to its LAN address and it is podman's first mirror; else neither,
+# and every other mirror stays. Never over the VPN, never without the name's certificate (backlog 450)
+D=$tmp/cache-near; mkdir -p "$D/bin"
+cat > "$D/full.conf" <<'EOF'
+# kiwi-server: the cache on this LAN first, then a copy elsewhere, the registry itself when none answers
+# cache cache.yuzu.internal 192.168.9.7
+
+[[registry]]
+prefix = "docker.io"
+location = "docker.io"
+
+[[registry.mirror]]
+location = "cache.yuzu.internal/docker.io"
+
+[[registry.mirror]]
+location = "ghcr.io/someone/mirror"
+
+[[registry]]
+prefix = "ghcr.io"
+location = "ghcr.io"
+
+[[registry.mirror]]
+location = "cache.yuzu.internal/ghcr.io"
+EOF
+printf '127.0.0.1 localhost\n10.10.0.11 cache.yuzu.internal\n' > "$D/hosts.was"
+cat > "$D/bin/ip" <<'EOF'
+#!/bin/bash
+case "$*" in
+    "-4 route show default table main") echo "default via 192.168.9.1 dev eno1 proto dhcp" ;;
+    "-4 -o route get 192.168.9."*) echo "${!#} dev eno1 src 192.168.9.2 uid 0" ;;
+    "-4 -o route get 10.10.0.11") echo "10.10.0.11 dev kiwi-mesh-a src 10.10.0.8 uid 0" ;;
+    "-4 -o route get 10.79.0.4") echo "local 10.79.0.4 dev lo src 10.79.0.4 uid 0" ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$D/bin/curl" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$W/log"
+if [[ $* == *"https://cache.yuzu.internal/lan" ]]; then [[ -s $W/told ]] && cat "$W/told" || exit 7
+elif [[ $* == *"--resolve cache.yuzu.internal:443:$(cat "$W/there") "*"https://cache.yuzu.internal/v2/" ]]; then printf 200; else printf 000; exit 60; fi
+EOF
+chmod +x "$D/bin/"*
+near() { # TOLD THERE WANTED   (what it says of itself; where it really answers; the address wanted, or "")
+    printf '%s' "$1" > "$D/told"; echo "${2:-nowhere}" > "$D/there"; : > "$D/log"
+    W=$D PATH="$D/bin:$PATH" KS_MIRRORS_FULL=$D/full.conf KS_MIRRORS_CONF=$D/live.conf KS_HOSTS_FILE=$D/hosts KS_CACHE_NEAR=$D/state/near \
+        bash ./kiwi-stack cache-near > "$D/said" 2>&1 || { echo "cache-near ($*): exit $?"; cat "$D/said"; exit 1; }
+    local first; first=$(awk '$2 == "cache.yuzu.internal" { print $1; exit }' "$D/hosts")
+    [[ $first == "${3:-10.10.0.11}" && $(grep -c cache.yuzu.internal/ "$D/live.conf") == $([[ -n $3 ]] && echo 2 || echo 0) && $(grep -c 'ghcr.io/someone/mirror' "$D/live.conf") == 1 \
+        && $(grep -c '^\[\[registry\]\]$' "$D/live.conf") == 2 && $(grep -c '^\[\[registry.mirror\]\]$' "$D/live.conf") == $([[ -n $3 ]] && echo 3 || echo 1) ]] \
+        || { echo "cache-near ($*):"; cat "$D/hosts" "$D/live.conf" "$D/said"; exit 1; }
+    [[ $(tail -n 2 "$D/hosts") == "$(cat "$D/hosts.was")" ]] || { echo "cache-near ($*) changed other lines:"; cat "$D/hosts"; exit 1; }
+}
+cp "$D/hosts.was" "$D/hosts"
+near "" "" ""                                   # the first look of a machine, and no cache there (mango, 25 Dec 2026)
+[[ $(cat "$D/state/near") == "cache.yuzu.internal  away" && $(cat "$D/said") == "the cache on this LAN: cache.yuzu.internal is not there" ]] || { cat "$D/state/near" "$D/said"; exit 1; }
+near "" "" ""
+near "" 192.168.9.7 192.168.9.7                 # (before the VPN is there: where kiwi-server saw it last)
+near "192.168.9.20" 192.168.9.20 192.168.9.20   # it has another address by now, and says so
+near "" 192.168.9.20 192.168.9.20               # the VPN is away: where it answered last
+near "192.168.9.20" "" ""                       # it is off: its name and its mirrors go, the others stay
+[[ $(cat "$D/state/near") == "cache.yuzu.internal 192.168.9.20 away" && $(cat "$D/said") == "the cache on this LAN: cache.yuzu.internal is not there" ]] || { cat "$D/state/near" "$D/said"; exit 1; }
+near "10.10.0.11" 10.10.0.11 ""                 # that way is the VPN
+near "93.184.216.34" 93.184.216.34 ""; near "x;y" "" ""         # no address of a LAN, no address at all
+if grep -q -- "--resolve [^ ]*:443:\(10.10\|93\|x\)" "$D/log"; then echo "asked an address outside the LAN"; exit 1; fi
+near "10.79.0.4" 10.79.0.4 10.79.0.4            # the cache's own machine
+[[ $(cat "$D/said") == "the cache on this LAN: cache.yuzu.internal at 10.79.0.4" ]] || { cat "$D/said"; exit 1; }
+rm "$D/full.conf"; W=$D PATH="$D/bin:$PATH" KS_MIRRORS_FULL=$D/full.conf KS_MIRRORS_CONF=$D/none/live.conf KS_HOSTS_FILE=$D/hosts KS_CACHE_NEAR=$D/state/near bash ./kiwi-stack cache-near
+[[ $(cat "$D/hosts") == "$(cat "$D/hosts.was")" && ! -e $D/none && ! -s $D/state/near ]] || { echo "no cache in the settings any more: its name stays"; cat "$D/hosts"; exit 1; }
+
+# apt's proxy named by the cache's name: at the address the last look found, direct when it was away or does not answer
+D=$tmp/cache-apt; mkdir -p "$D"
+bash -euo pipefail -c '. ./lib.sh; ks_is_debian() { :; }; ks_say() { :; }
+    ks_write() { if [[ $1 == */kiwi-apt-proxy ]]; then cat > "'"$D"'/detect"; else cat > /dev/null; fi; }
+    KS_ROLE_APT_PROXY=http://cache.yuzu.internal:3142 ks_apt_proxy; mv "'"$D"'/detect" "'"$D"'/named"
+    KS_ROLE_APT_PROXY=http://192.168.9.7:3142 ks_apt_proxy'
+sed -i "s|/var/lib/kiwi-stack/cache-near|$D/near|" "$D/named"
+mkdir -p "$D/bin"; printf '#!/bin/bash\n[[ $* == *"/dev/tcp/$(cat %s)/3142"* ]]\n' "$D/there" > "$D/bin/timeout"; chmod +x "$D/bin/timeout"
+says() { PATH="$D/bin:$PATH" sh "$D/$1" "${2:-http://deb.debian.org/debian}"; }
+echo "cache.yuzu.internal 192.168.9.7 near" > "$D/near"; echo 192.168.9.7 > "$D/there"
+[[ $(says named) == "http://192.168.9.7:3142" && $(says detect) == "http://192.168.9.7:3142" && $(says named http://vendor.example/x) == DIRECT ]] || { echo "apt's proxy:"; cat "$D/named"; says named; exit 1; }
+echo 192.168.9.8 > "$D/there"; [[ $(says named) == DIRECT && $(says detect) == DIRECT ]]
+echo 192.168.9.7 > "$D/there"; echo "cache.yuzu.internal 192.168.9.7 away" > "$D/near"; [[ $(says named) == DIRECT ]]
+rm "$D/near"; [[ $(says named) == DIRECT ]]
 
 echo "kiwi-stack checks: ok"
