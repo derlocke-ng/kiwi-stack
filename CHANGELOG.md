@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A cache on the LAN that disappears in the middle of a pull no longer holds an update up.** podman waited about 16 minutes on the dead connection. The machine now notices after about half a minute and closes it, and the pull goes on from the next mirror or the registry. `kiwi-stack cache-watch` does it while an update or an apply fetches images.
+
 ## 0.9.95 — A retry waits for what the update waits for
 
 - **The retry of a postponed update goes through the weekly update's own service**, so what that one waits for holds for the retry too: of two masters in use, one updates while the other one is up.
