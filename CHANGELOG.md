@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.94 — Every disk an app needs
 
 - **An app that needs two disks starts with the second one.** The wait ended with the first, and the app stayed down.
 - **A disk on LVM that comes late is mounted**, also on a machine without `/etc/crypttab`: the wait for all disks ended there. A disk named by its path (`/dev/sdb1`) is asked for once it is there.
