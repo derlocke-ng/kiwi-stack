@@ -163,7 +163,8 @@ disk_missing() { # FOLDER [above|all], after disks_look: "MOUNT POINT (DEVICE)" 
     for i in "${!DISK_AT[@]}"; do
         [[ -z ${DISK_ON[i]} ]] || continue
         [[ -n $path ]] || path=$(real_folder "$1")
-        [[ $path/ == "${DISK_REAL[i]}"/* ]] || [[ ${2:-} != above && ${DISK_REAL[i]}/ == "$path"/* ]] || continue
+        # (by its name as well: what lies in the bare folder may be a link to somewhere else)
+        [[ $path/ == "${DISK_REAL[i]}"/* || $1/ == "${DISK_REAL[i]}"/* || $1/ == "${DISK_AT[i]}"/* ]] || [[ ${2:-} != above && ${DISK_REAL[i]}/ == "$path"/* ]] || continue
         printf '%s (%s)\n' "${DISK_AT[i]}" "${DISK_DEV[i]}"
         [[ ${2:-} == all ]] || return 0
         rc=0
@@ -379,9 +380,8 @@ checked_no() { # [SERVICE...]: which of these; without: of all but those in a pr
         said=${said##*$'\n'} said=${said#kiwi-stack: }
         echo "kiwi-stack: $s does not start: ${said:-what it needs on this machine is not there ($cmd)}" >&2
     done < <(compose_look x-kiwi-check ${1:+all})
-    # a disk mounted inside the stack's folder (Nextcloud's data there): what has a folder on it
-    disks_look
-    disk_missing "$STACK_DIR" >/dev/null || return 0
+    # a disk mounted inside the stack's folder (Nextcloud's data there), or behind a link in it: what has a folder on it
+    disks_away || return 0
     while IFS=$'\t' read -r s cmd; do
         [[ $# == 0 || " $* " == *" $s "* ]] && [[ $no != *" $s "* && $cmd == "$STACK_DIR"/* ]] && said=$(disk_missing "$cmd") || continue
         echo "$s"; no+="$s "
@@ -402,7 +402,7 @@ disk_of() { # SERVICE [all]: the disk its data needs and that is not there (the 
         disk_missing "$p" "${2:-}" || continue
         [[ ${2:-} == all ]] || return 0
         rc=0
-    done < <(sed -n 's/.*kiwi-stack mounted //p' <<<"$ask" | xargs -rn 1 printf '%s\n'; grep "^$STACK_DIR/" <<<"$vol")       # (one with a space is quoted)
+    done < <(sed 's/ && /\n/g' <<<"$ask" | sed -n 's/.*kiwi-stack mounted //p' | xargs -rn 1 printf '%s\n'; grep "^$STACK_DIR/" <<<"$vol")       # (one with a space is quoted)
     return "$rc"
 }
 wait_for_stack_disks() { # those the stack's services need and that are not there
@@ -445,12 +445,13 @@ compose_look() { # x-kiwi-check|needs|volumes [all]: "SERVICE<tab>VALUE" from th
         END { flush() }' "$STACK_DIR/docker-compose.yml" 2>/dev/null || true
 }
 profile_up() { # PROFILE CONTAINER...: docker, started when none of them is kept down and none's check says no
-    local s need more=1 list=" ${*:2} "
+    local s need more=1 list=" ${*:2} " runs=" "
     while (( more )); do                                      # (nor of those compose starts with them: what one of them needs and that does not run)
         more=0
         while IFS=$'\t' read -r s need; do
-            [[ $list == *" $s "* && $list != *" $need "* && $(docker_state "$need") != running ]] || continue
-            list+="$need "; more=1
+            [[ "$list$runs" == *" $s "* && "$list$runs" != *" $need "* ]] || continue
+            if [[ $(docker_state "$need") == running ]]; then runs+="$need "; else list+="$need "; fi
+            more=1
         done < <(compose_look needs all)
     done
     # shellcheck disable=SC2086   # names, one word each

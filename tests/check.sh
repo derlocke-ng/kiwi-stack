@@ -3460,6 +3460,9 @@ sed -i 's/false$/true/' "$1/docker-compose.yml"
 printf '    depends_on:\n    - kn-db\n  kn-db:\n    x-kiwi-check: echo "kiwi-stack: no disk for it"; false\n    profiles:\n    - kiwi-leased\n' >> "$1/docker-compose.yml"
 docker_state() { echo missing; }; (lease start 2>&1) || echo "lease, its database: $?"
 docker_state() { echo running; }; (lease start 2>&1) || echo "lease, its database runs: $?"
+# ...and what a running one needs, too: compose starts that as well
+sed -i 's/^    - kn-db$/    - kn-api/' "$1/docker-compose.yml"; printf '  kn-api:\n    depends_on:\n    - kn-db\n    profiles:\n    - kiwi-leased\n' >> "$1/docker-compose.yml"
+docker_state() { if [[ $1 == kn-api ]]; then echo running; else echo missing; fi; }; (lease start 2>&1) || echo "lease, the database of what runs: $?"
 # a restore that takes an app down holds the lock: a start waits for it, and gives up in the end
 (
     flock 7; sleep 1.5
@@ -3492,6 +3495,8 @@ docker up kn-loader
 kiwi-stack: kn-db does not start: no disk for it
 lease, its database: 1
 docker up kn-loader
+kiwi-stack: kn-db does not start: no disk for it
+lease, the database of what runs: 1
 kiwi-stack: a restore has been stopping an app for 15 minutes: nothing was started
 lease in the middle: 1
 kn-loader stays down: its restore broke off (kiwi-stack restore)
@@ -3523,6 +3528,10 @@ rm "$D/bin/readlink"; mv "$D/fstab-own" "$D/fstab"
 echo "LABEL=old $D/archive auto nofail 0 2" >> "$D/fstab"; mkdir -p "$D/archive"; ln -s "$D/archive/photos" "$D/real/data/photos"
 out=$(asks "$D/real/data/app" "$D/real/data/photos") && { echo "a link to a disk that is away, and nobody said so"; exit 1; }
 [[ $out == "kiwi-stack: the disk of $D/archive (LABEL=old) is not mounted" ]] || { echo "a link to another disk: $out"; exit 1; }
+# a link that lies in the bare folder itself, where the disk is not: it leads elsewhere, and the disk is away all the same
+ln -s "$D/other" "$D/archive/stack"
+out=$(asks --above "$D/archive/stack/kiwi") && { echo "a link in the bare folder hides that its disk is away"; exit 1; }
+rm "$D/archive/stack"
 # only the one a folder lies on, for the stack's own folder
 out=$(asks --above "$D/archive/stack") && { echo "the stack's folder on a disk that is away"; exit 1; }
 [[ $out == "kiwi-stack: the disk of $D/archive (LABEL=old) is not mounted" ]] || { echo "the stack's folder: $out"; exit 1; }
@@ -3663,12 +3672,18 @@ kiwi-stack: kn-net does not start: the disk of $D/stack/inside (LABEL=in) is not
 docker rm --stop --force kn-net
 docker up --detach --remove-orphans kn-web kn-app"
 [[ $(starts INSIDE=1) == "$want" ]] || { echo "a disk inside the stack's folder:"; diff <(echo "$want") <(starts INSIDE=1); exit 1; }
+# ...or behind a link in it
+sed -i "s|^LABEL=in $D/stack/inside|LABEL=in $D/faraway|" "$D/fstab"; mkdir -p "$D/faraway"; ln -s "$D/faraway" "$D/stack/inside"
+[[ $(starts INSIDE=1) == "${want//"$D/stack/inside"/"$D/faraway"}" ]] || { echo "a disk behind a link in the stack's folder:"; starts INSIDE=1; exit 1; }
+rm "$D/stack/inside"
 sed -i '$d' "$D/fstab"
 # an app that needs two disks waits for both: the first one alone starts nothing, and nobody waited for the second. The disks are
 # asked for before the look at what may start: one that comes between the two starts nothing either, but for the wait
 printf '%s\n' "LABEL=two $D/two auto nofail 0 2" "LABEL=below $D/real/data/app/below auto nofail 0 2" >> "$D/fstab"; echo "$root" > "$D/table"
 got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x $D/link/data/app")
 [[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "an app that needs more than one disk:"; echo "$got"; exit 1; }
+got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x && true && /usr/local/bin/kiwi-stack mounted $D/link/data/app")
+[[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "two looks at disks in one check:"; echo "$got"; exit 1; }
 sed -i '$d' "$D/fstab"; sed -i '$d' "$D/fstab"
 # the wait for a disk: once one is there what waited starts, with the stack's own service where that is down
 printf '#!/bin/bash\necho "systemctl $*" >> "%s/calls"; case $1 in is-active) cat "%s/state" ;; show) echo "ActiveEnterTimestampMonotonic=$(cat "%s/since")" ;; esac\n' "$D" "$D" "$D" > "$D/bin/systemctl"
