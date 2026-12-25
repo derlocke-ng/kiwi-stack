@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.95 — A retry waits for what the update waits for
+
+- **The retry of a postponed update goes through the weekly update's own service**, so what that one waits for holds for the retry too: of two masters in use, one updates while the other one is up.
+
 ## 0.9.94 — Every disk an app needs
 
 - **An app that needs two disks starts with the second one.** The wait ended with the first, and the app stayed down.
