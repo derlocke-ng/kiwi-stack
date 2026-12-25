@@ -3151,6 +3151,8 @@ ks_stack_pull() {
     else
         ks_say "pulling ${#want[@]} images (auto_update is off: the apply brings the newer ones)"
     fi
+    # (a cache on the LAN that goes in the middle holds no pull up: kiwi-stack cache-watch)
+    [[ ! -x /usr/local/bin/kiwi-stack ]] || ( /usr/local/bin/kiwi-stack cache-watch $$ </dev/null >/dev/null 2>&1 7>&- 8>&- & )
     for img in "${want[@]}"; do
         if ! ks_pull_image "$img"; then
             # a registry that is down must not stop an apply that has the image already

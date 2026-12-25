@@ -4,6 +4,7 @@
 #   kiwi-stack update --go-back NAME | --forget NAME   back to the image an update kept for NAME; or forget its note
 #   kiwi-stack held               restart now what a change left for the update window
 #   kiwi-stack old-images         remove the images of the stack's own repositories that nothing needs any more
+#   kiwi-stack cache-watch PID    while PID runs: a cache on the LAN that is gone holds no pull up (pulls start it themselves)
 #   kiwi-stack endpoint           a master that is named: where its name points now
 #   kiwi-stack mesh-route         the host's route of the mesh, set again (the unit of the container it goes through runs it)
 #   kiwi-stack names [ZONE]       a master's or a site gateway's view of the network's zone, for its Pi-hole (when its bundle says so)
@@ -28,6 +29,31 @@ if [[ ${1:-} == apply ]]; then
     # shellcheck disable=SC2034
     KS_STACK_LIB_SELF=$(readlink -f "$lib")
     ks_stack_standalone "$2"
+    exit 0
+fi
+if [[ ${1:-} == cache-watch ]]; then
+    # The LAN's cache is a machine that may go at any time, a laptop for one, and in the middle of a pull podman then waits
+    # about 16 minutes on the dead connection, as long as the kernel tries (measured, 25 Dec 2026). So while images are
+    # fetched the cache is asked every ten seconds whether it is there. After three misses the kernel closes what is still
+    # open to it: the pull goes on by itself, from the next mirror or the registry. No pull is killed here: podman
+    # auto-update restarts containers in the same run.
+    pid=${2:-0} conf=${KS_MIRRORS_CONF:-/etc/containers/registries.conf.d/50-kiwi-mirrors.conf}
+    mapfile -t hosts < <(sed -n 's|^location = "\(cache\.[^/"]*\)/.*|\1|p' "$conf" 2>/dev/null | sort -u)
+    [[ $pid =~ ^[1-9][0-9]*$ ]] && (( ${#hosts[@]} )) && command -v ss >/dev/null 2>&1 || exit 0
+    declare -A at=() missed=()
+    while kill -0 "$pid" 2>/dev/null; do
+        for host in "${hosts[@]}"; do       # (its address while the names still answer)
+            [[ -n ${at[$host]:-} ]] || at[$host]=$(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1; exit}') || true
+            [[ -n ${at[$host]} ]] || continue
+            if timeout 5 bash -c "</dev/tcp/${at[$host]}/443" 2>/dev/null; then missed[$host]=0; continue; fi
+            missed[$host]=$(( ${missed[$host]:-0} + 1 ))
+            (( missed[$host] >= 3 )) || continue
+            [[ -n $(ss -Htn state established dst "${at[$host]}" dport = :443 2>/dev/null) ]] || continue
+            ss -Ktn state established dst "${at[$host]}" dport = :443 >/dev/null 2>&1 || true
+            logger -t kiwi-stack "$host does not answer: its open connections are closed, images come from elsewhere" 2>/dev/null || true
+        done
+        sleep "${KS_CACHE_WATCH:-10}"
+    done
     exit 0
 fi
 if [[ ${1:-} == address ]]; then
@@ -1867,6 +1893,8 @@ update_podman() {
         echo "auto_update is off: images change with an apply"; rm -f "$POSTPONED" "$NOT_UPDATED"
         return 0
     fi
+    # (no child of this shell and none of its files: it must hold neither a `wait`, a lock nor an SSH session)
+    [[ ! -x /usr/local/bin/kiwi-stack ]] || ( /usr/local/bin/kiwi-stack cache-watch $$ </dev/null >/dev/null 2>&1 7>&- 8>&- & )
     remember_images
     went_back_tidy
     leave_first

@@ -3916,4 +3916,41 @@ touch "$D/bin/systemctl.dead"; out=$(down)
 [[ $(wc -w <<< "$out") == 5 ]] || { echo "a stop without systemd's answer: $out"; exit 1; }      # all of them all the same
 grep -q 'units_down); systemctl stop "${u\[@\]}"' kiwi-stack || { echo "kiwi-stack stop does not go by the order"; exit 1; }
 
+# the LAN's cache is gone in the middle of a pull: after three misses its open connections are closed, not before, never
+# while it answers, never another machine's; and the watch ends with the update that started it (backlog 450)
+D=$tmp/cache-watch; mkdir -p "$D/bin"
+printf '[[registry.mirror]]\nlocation = "%s"\n' cache.yuzu.internal/docker.io ghcr.io/someone/mirror cache.yuzu.internal/quay.io > "$D/mirrors.conf"
+cat > "$D/bin/getent" <<'EOF'
+#!/bin/bash
+echo "getent $2" >> "$W/log"; echo "192.168.9.9 STREAM $2"
+EOF
+cat > "$D/bin/timeout" <<'EOF'
+#!/bin/bash
+[[ $* == *"/dev/tcp/192.168.9.9/443"* ]] || exit 9
+echo ask >> "$W/log"; n=$(grep -c ask "$W/log")
+case $(cat "$W/how") in there) exit 0 ;; gone) exit 124 ;; now-and-then) (( n % 3 == 0 )) ;; esac
+EOF
+cat > "$D/bin/ss" <<'EOF'
+#!/bin/bash
+[[ $* == *"dst 192.168.9.9 dport = :443" ]] || exit 9
+if [[ $1 == -K* ]]; then echo "close after $(grep -c ask "$W/log")" >> "$W/log"; touch "$W/closed"; elif [[ ! -e $W/closed ]]; then echo "0 0 192.168.9.2:5000 192.168.9.9:443"; fi
+EOF
+printf '#!/bin/bash\necho "says $*" >> "$W/log"\n' > "$D/bin/logger"
+chmod +x "$D/bin/"*
+watch() { # HOW   (an update of one second beside it; the watch must end by itself after it)
+    rm -f "$D/log" "$D/closed"; echo "$1" > "$D/how"; sleep 1 & local up=$!
+    W=$D PATH="$D/bin:$PATH" KS_MIRRORS_CONF=${2:-$D/mirrors.conf} KS_CACHE_WATCH=0.05 /usr/bin/timeout 20 bash ./kiwi-stack cache-watch "$up" || { echo "cache-watch $1: exit $?"; exit 1; }
+    touch "$D/log"
+}
+watch gone
+[[ $(grep -c "^close" "$D/log") == 1 && $(grep "^close" "$D/log") == "close after 3" && $(grep -c "^getent" "$D/log") == 1 ]] || { echo "a cache that is gone:"; sort "$D/log" | uniq -c; exit 1; }
+grep -q "says -t kiwi-stack cache.yuzu.internal does not answer" "$D/log"
+for how in there now-and-then; do
+    watch "$how"
+    if grep -q "^close" "$D/log" || [[ $(grep -c ask "$D/log") -lt 4 ]]; then echo "a cache that answers ($how):"; sort "$D/log" | uniq -c; exit 1; fi
+done
+grep -v cache. "$D/mirrors.conf" > "$D/none.conf"; watch gone "$D/none.conf"; watch gone "$D/not-there.conf"
+[[ ! -s $D/log ]] || { echo "no cache on the LAN, and something was asked"; exit 1; }
+[[ $(grep -c '( /usr/local/bin/kiwi-stack cache-watch $$ .*7>&- 8>&- & )' kiwi-stack lib.sh | paste -sd" ") == "kiwi-stack:1 lib.sh:1" ]] || { echo "an update or an apply does not start the watch"; exit 1; }
+
 echo "kiwi-stack checks: ok"
