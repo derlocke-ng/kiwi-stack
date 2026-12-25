@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.96 — The LAN cache serves images and packages to the network
 
 - **The cache on a site's LAN is found by each machine itself (`kiwi-stack cache-near`)**, right before images are fetched, with a fixed address or one from DHCP. The cache says its LAN address (cache 1.1.0), and what answers there must hold its certificate. Then it is podman's first mirror and apt's proxy. When it is off, images come from elsewhere at once, without half a minute of waiting for each. Never over the VPN. The system's own updates (rpm-ostree, apt) look before they start, too.
 - **A cache on the LAN that disappears in the middle of a pull no longer holds an update up.** podman waited about 16 minutes on the dead connection. The machine now notices after about half a minute and closes it, and the pull goes on from the next mirror or the registry. `kiwi-stack cache-watch` does it while an update or an apply fetches images.
