@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.98 — 0.9.98: an install over the VPN keeps its tunnel's routing rule
+
+- **A machine installed over the VPN keeps its one-time tunnel's routing rule** when systemd-networkd starts for the first time in its first apply: the control node no longer loses it in the middle of the setup. A restart of systemd-networkd that fails is said and tried again by the next apply.
+
 ## 0.9.97 — A Pi-hole keeps the network's names; two applies at once
 
 - **A Pi-hole no longer loses the network's names** when an apply moves them between its names file and the zone's view: each write of one names file has dnsmasq read the others again.
