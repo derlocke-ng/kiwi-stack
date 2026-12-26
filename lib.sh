@@ -899,14 +899,19 @@ ks_stack_host_prep() {
     # make whenever it sets a card up anew: the stack's route to the mesh and the gateway's
     # rule for LAN clients went with a new address or a link that came back, and stayed
     # away until the stack was restarted. They are the stack's: networkd leaves them be.
-    if systemctl is-active -q systemd-networkd 2>/dev/null; then
-        install -d -m 0755 /etc/systemd/networkd.conf.d
-        if ! grep -qs 'ManageForeignRoutes=no' /etc/systemd/networkd.conf.d/50-kiwi-stack.conf; then
+    # A machine installed over the VPN (kiwi-server's install.over_vpn) is applied through its one-time tunnel, whose
+    # routing rule networkd's FIRST start took away (the mesh app starts it on Debian): so there the file is written
+    # before networkd ever runs, and read at that start (lab, 26 Dec 2026: the apply lost the machine)
+    local nd=${KS_NETWORKD_CONF:-/etc/systemd/networkd.conf.d/50-kiwi-stack.conf} up=0
+    if systemctl is-active -q systemd-networkd 2>/dev/null; then up=1; fi
+    if (( up )) || [[ -e ${KS_JOIN_CONF:-/etc/wireguard/kiwi-join.conf} ]]; then
+        install -d -m 0755 "${nd%/*}"
+        if ! grep -qs 'ManageForeignRoutes=no' "$nd"; then
             printf '%s\n' '# kiwi-server stack: the routes and rules of the stack are not networkd'"'"'s to remove' \
-                '[Network]' 'ManageForeignRoutingPolicyRules=no' 'ManageForeignRoutes=no' > /etc/systemd/networkd.conf.d/50-kiwi-stack.conf
+                '[Network]' 'ManageForeignRoutingPolicyRules=no' 'ManageForeignRoutes=no' > "$nd"
             # read at its start only (a reload reads the cards' files, not this one). A restart
             # keeps the addresses of running cards, so an apply from elsewhere survives it
-            systemctl restart systemd-networkd 2>/dev/null || true
+            if (( up )); then systemctl restart systemd-networkd 2>/dev/null || true; fi
             ks_say "systemd-networkd leaves the stack's routes and rules alone from now on"
         fi
     fi

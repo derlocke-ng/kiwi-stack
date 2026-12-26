@@ -1358,6 +1358,34 @@ cut off before the trust store had it: trust store;
 another CA, and the trust store fails: trust store;
 the next apply: trust store;
 again: " ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
+# systemd-networkd leaves the stack's routes and rules alone: where it runs, and on a machine installed over the VPN
+# before its first start too (kiwi-server's backlog 546: that start took the one-time tunnel's rule away, and the
+# control node lost the machine in the middle of its first apply). A machine with neither is not changed.
+out=$(KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+R=$KS_TMP/networkd; mkdir -p "$R"
+ks_say() { echo "say: $*"; }; ks_resolved_setup() { :; }; modprobe() { :; }; sysctl() { :; }; ks_write() { cat > /dev/null; }
+KS_STACK_RUNTIME=docker KS_STACK_KMODS=() KS_STACK_SYSCTL=() KS_NETWORKD_CONF=$R/conf.d/50-kiwi-stack.conf KS_JOIN_CONF=$R/kiwi-join.conf
+systemctl() { case $1 in is-active) [ -e "$R/up" ] ;; *) echo "systemctl $*" ;; esac; }
+look() { echo "-- $1"; ks_stack_host_prep; [ -f "$KS_NETWORKD_CONF" ] && grep -c "^Manage" "$KS_NETWORKD_CONF" || echo "no file"; rm -rf "$R/conf.d"; }
+look "neither"
+: > "$R/kiwi-join.conf"; look "a one-time tunnel, networkd not started yet"
+: > "$R/up"; look "both"
+rm "$R/kiwi-join.conf"; look "networkd runs"' 2>&1) || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
+[[ $out == "-- neither
+no file
+-- a one-time tunnel, networkd not started yet
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+2
+-- both
+systemctl restart systemd-networkd
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+2
+-- networkd runs
+systemctl restart systemd-networkd
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+2" ]] || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
 # The role's log is root's alone, and a trace (bash -x) is switched off before anything goes into
 # it: the script carries the stack's files in its variables
 touch "$tmp/role.log"; chmod 0644 "$tmp/role.log"
