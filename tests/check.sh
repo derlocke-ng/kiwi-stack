@@ -2148,6 +2148,24 @@ grep -q "no names folder of a dns part" "$d/said"
 # switched off again: the view goes (dnsmasq never has both an address from the zone and another)
 [[ $(ks_names_write "" "$dir" "$z") == *"no longer answers from the zone" && ! -e $out ]]
 [[ -z $(ks_names_write "" "$dir" "$z") ]]
+# a names file beside it (the records an apply writes): put in its place again whenever the view is written or goes, and the
+# view whenever an apply writes that file, so that dnsmasq reads it anew. It keeps a name two of its files give once, as the
+# file read first, and a change of that file dropped it: the simulated network, 25 Dec 2026 (ks_names_reread)
+printf "%s\n" "10.8.0.1 gate.kiwi" > "$dir/kiwi.hosts"; inode=$(stat -c %i "$dir/kiwi.hosts")
+ks_names_write "one" "$dir" "$z" >/dev/null
+[[ $(stat -c %i "$dir/kiwi.hosts") != "$inode" && $(cat "$dir/kiwi.hosts") == "10.8.0.1 gate.kiwi" ]] || { echo "the view must have dnsmasq read the names file again"; exit 1; }
+inode=$(stat -c %i "$out"); printf "%s\n" "# none" > "$d/kiwi.new"; ks_put "$d/kiwi.new" "$dir/kiwi.hosts" 0644 "$(id -un):$(id -gn)"
+[[ $(stat -c %i "$out") != "$inode" && $(tail -n +2 "$out") == "$one" ]] || { echo "the names file must have dnsmasq read the view again"; exit 1; }
+inode=$(stat -c %i "$dir/kiwi.hosts"); ks_names_write "" "$dir" "$z" >/dev/null
+[[ $(stat -c %i "$dir/kiwi.hosts") != "$inode" && ! -e $out && $(ls -A "$dir") == kiwi.hosts ]] || { echo "the view gone must have dnsmasq read the names file again"; exit 1; }
+rm -f "$dir/kiwi.hosts"
+# the role script removes itself at its end, and only itself: another apply that waits for the lock put its own there
+# meanwhile, which then ended with 127 (ks_drop_script; three applies at once, the simulated network, 25 Dec 2026)
+mkdir -p "$d/state"; lib=$PWD/lib.sh
+printf ". %s; KS_STATE_DIR=%s; %s\nks_drop_script\n" "$lib" "$d/state" "printf true > $d/state/.next; mv $d/state/.next $d/state/role.sh" > "$d/state/role.sh"
+bash "$d/state/role.sh"; [[ $(cat "$d/state/role.sh") == true ]] || { echo "the role script must leave the next one in its place"; exit 1; }
+printf ". %s; KS_STATE_DIR=%s\nks_drop_script\n" "$lib" "$d/state" > "$d/state/role.sh"; bash "$d/state/role.sh"
+[[ ! -e $d/state/role.sh ]] || { echo "the role script must remove itself"; exit 1; }
 if declare -F ks_names_now >/dev/null; then echo "a name has one address: no master is picked for an answer any more"; exit 1; fi
 
 # an apply (ks_stack_unpack): the view before its files where it answers from the zone, a view it no longer answers
