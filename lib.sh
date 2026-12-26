@@ -902,17 +902,30 @@ ks_stack_host_prep() {
     # A machine installed over the VPN (kiwi-server's install.over_vpn) is applied through its one-time tunnel, whose
     # routing rule networkd's FIRST start took away (the mesh app starts it on Debian): so there the file is written
     # before networkd ever runs, and read at that start (lab, 26 Dec 2026: the apply lost the machine)
-    local nd=${KS_NETWORKD_CONF:-/etc/systemd/networkd.conf.d/50-kiwi-stack.conf} up=0
+    # The file is whole or written anew (one setting of the two is not enough); a restart that failed is tried again by the
+    # next apply (a mark in /run: after a reboot networkd starts with the file anyway)
+    local nd=${KS_NETWORKD_CONF:-/etc/systemd/networkd.conf.d/50-kiwi-stack.conf} up=0 new=0 want
+    local again=${KS_NETWORKD_AGAIN:-/run/kiwi-stack/networkd-restart}
     if systemctl is-active -q systemd-networkd 2>/dev/null; then up=1; fi
     if (( up )) || [[ -e ${KS_JOIN_CONF:-/etc/wireguard/kiwi-join.conf} ]]; then
-        install -d -m 0755 "${nd%/*}"
-        if ! grep -qs 'ManageForeignRoutes=no' "$nd"; then
-            printf '%s\n' '# kiwi-server stack: the routes and rules of the stack are not networkd'"'"'s to remove' \
-                '[Network]' 'ManageForeignRoutingPolicyRules=no' 'ManageForeignRoutes=no' > "$nd"
-            # read at its start only (a reload reads the cards' files, not this one). A restart
-            # keeps the addresses of running cards, so an apply from elsewhere survives it
-            if (( up )); then systemctl restart systemd-networkd 2>/dev/null || true; fi
-            ks_say "systemd-networkd leaves the stack's routes and rules alone from now on"
+        want=$(printf '%s\n' '# kiwi-server stack: the routes and rules of the stack are not networkd'"'"'s to remove' \
+            '[Network]' 'ManageForeignRoutingPolicyRules=no' 'ManageForeignRoutes=no')
+        if [[ "$(cat "$nd" 2>/dev/null)" != "$want" ]]; then
+            printf '%s\n' "$want" | ks_write "$nd" 0644
+            new=1
+        fi
+        # read at its start only (a reload reads the cards' files, not this one). A restart
+        # keeps the addresses of running cards, so an apply from elsewhere survives it
+        if (( up )) && { (( new )) || [[ -e $again ]]; }; then
+            if systemctl restart systemd-networkd 2>/dev/null; then
+                rm -f "$again"
+                ks_say "systemd-networkd leaves the stack's routes and rules alone from now on"
+            else
+                install -d -m 0755 "${again%/*}" && : > "$again"
+                ks_warn "systemd-networkd did not restart, so it may still remove the stack's routes and rules: the next apply tries again"
+            fi
+        elif (( new )); then
+            ks_say "systemd-networkd leaves the stack's routes and rules alone from its first start on"
         fi
     fi
     ks_resolved_setup

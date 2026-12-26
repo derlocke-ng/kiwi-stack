@@ -1365,27 +1365,63 @@ out=$(KS_TMP=$tmp bash -c '
 set -euo pipefail
 . ./lib.sh
 R=$KS_TMP/networkd; mkdir -p "$R"
-ks_say() { echo "say: $*"; }; ks_resolved_setup() { :; }; modprobe() { :; }; sysctl() { :; }; ks_write() { cat > /dev/null; }
+ks_say() { echo "say: $*"; }; ks_warn() { echo "warning: $*"; }; ks_resolved_setup() { :; }; modprobe() { :; }; sysctl() { :; }
+ks_write() { case $1 in "$R"/*) mkdir -p "${1%/*}"; cat > "$1" ;; *) cat > /dev/null ;; esac; }
 KS_STACK_RUNTIME=docker KS_STACK_KMODS=() KS_STACK_SYSCTL=() KS_NETWORKD_CONF=$R/conf.d/50-kiwi-stack.conf KS_JOIN_CONF=$R/kiwi-join.conf
-systemctl() { case $1 in is-active) [ -e "$R/up" ] ;; *) echo "systemctl $*" ;; esac; }
-look() { echo "-- $1"; ks_stack_host_prep; [ -f "$KS_NETWORKD_CONF" ] && grep -c "^Manage" "$KS_NETWORKD_CONF" || echo "no file"; rm -rf "$R/conf.d"; }
+KS_NETWORKD_AGAIN=$R/run/again
+systemctl() { case $1 in is-active) [ -e "$R/up" ] ;; restart) echo "systemctl $*"; [ ! -e "$R/fails" ] ;; *) echo "systemctl $*" ;; esac; }
+look() { echo "-- $1"; ks_stack_host_prep; [ -f "$KS_NETWORKD_CONF" ] && sed -n "s/^\(Manage[A-Za-z]*=no\)$/\1/p" "$KS_NETWORKD_CONF" | tr "\n" " " || echo -n "no file"; [ -e "$R/run/again" ] && echo "(again)" || echo; }
 look "neither"
 : > "$R/kiwi-join.conf"; look "a one-time tunnel, networkd not started yet"
-: > "$R/up"; look "both"
-rm "$R/kiwi-join.conf"; look "networkd runs"' 2>&1) || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
+look "the next apply"
+: > "$R/up"; look "both, the file there"
+rm -rf "$R/conf.d"; look "both"
+rm "$R/kiwi-join.conf"; rm -rf "$R/conf.d"; look "networkd runs"
+printf "%s\n" "[Network]" "ManageForeignRoutes=no" > "$KS_NETWORKD_CONF"; look "one setting of the two"
+printf "%s\n" "[Network]" "#ManageForeignRoutingPolicyRules=no" "ManageForeignRoutes=no" > "$KS_NETWORKD_CONF"; look "the other one only in a comment"
+rm -rf "$R/conf.d"; : > "$R/fails"; look "its restart fails"
+look "the next apply, it fails again"
+rm "$R/fails"; look "the next apply"
+look "and the one after"' 2>&1) || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
 [[ $out == "-- neither
 no file
 -- a one-time tunnel, networkd not started yet
-say: systemd-networkd leaves the stack's routes and rules alone from now on
-2
+say: systemd-networkd leaves the stack's routes and rules alone from its first start on
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- the next apply
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- both, the file there
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
 -- both
 systemctl restart systemd-networkd
 say: systemd-networkd leaves the stack's routes and rules alone from now on
-2
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
 -- networkd runs
 systemctl restart systemd-networkd
 say: systemd-networkd leaves the stack's routes and rules alone from now on
-2" ]] || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- one setting of the two
+systemctl restart systemd-networkd
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- the other one only in a comment
+systemctl restart systemd-networkd
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- its restart fails
+systemctl restart systemd-networkd
+warning: systemd-networkd did not restart, so it may still remove the stack's routes and rules: the next apply tries again
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no (again)
+-- the next apply, it fails again
+systemctl restart systemd-networkd
+warning: systemd-networkd did not restart, so it may still remove the stack's routes and rules: the next apply tries again
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no (again)
+-- the next apply
+systemctl restart systemd-networkd
+say: systemd-networkd leaves the stack's routes and rules alone from now on
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no 
+-- and the one after
+ManageForeignRoutingPolicyRules=no ManageForeignRoutes=no " ]] || { echo "systemd-networkd and the stack's rules:"; echo "$out"; exit 1; }
 # The role's log is root's alone, and a trace (bash -x) is switched off before anything goes into
 # it: the script carries the stack's files in its variables
 touch "$tmp/role.log"; chmod 0644 "$tmp/role.log"
