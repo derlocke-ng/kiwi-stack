@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.97 — A Pi-hole keeps the network's names; two applies at once
+
+- **A Pi-hole no longer loses the network's names** when an apply moves them between its names file and the zone's view: each write of one names file has dnsmasq read the others again.
+- **Two applies of one machine at once:** the first one's end no longer removes the second one's role script.
+
 ## 0.9.96 — The LAN cache serves images and packages to the network
 
 - **The cache on a site's LAN is found by each machine itself (`kiwi-stack cache-near`)**, right before images are fetched, with a fixed address or one from DHCP. The cache says its LAN address (cache 1.1.0), and what answers there must hold its certificate. Then it is podman's first mirror and apt's proxy. When it is off, images come from elsewhere at once, without half a minute of waiting for each. Never over the VPN. The system's own updates (rpm-ostree, apt) look before they start, too.
