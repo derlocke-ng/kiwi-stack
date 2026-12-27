@@ -255,6 +255,12 @@ ks_ensure_podman() {
     if [[ $KS_OS == debian ]] && ! ls /usr/libexec/podman/catatonit /usr/bin/catatonit >/dev/null 2>&1; then
         ks_apt catatonit
     fi
+    # the containers' DNS (a Recommends on Debian, not a Depends): a machine that had podman from before may lack it, and
+    # without it no container finds a name: a fresh Pi-hole loads no list and restarts for ever (two boards, 27 Dec 2026)
+    if ! ks_container_dns; then
+        if [[ $KS_OS == debian ]]; then (ks_apt aardvark-dns) || true; fi
+        ks_container_dns || ks_warn "containers have no DNS on this machine: podman's aardvark-dns is missing. Install the package aardvark-dns, then apply again"
+    fi
     # netavark sets up the networks with nft; a minimal Debian (a cloud image, Armbian minimal) lacks it
     if [[ $KS_OS == debian ]] && ! command -v nft >/dev/null 2>&1; then
         ks_apt nftables
@@ -269,9 +275,42 @@ ks_ensure_podman() {
     if [[ -n $pv ]] && [[ $(printf '%s\n4.4\n' "$pv" | sort -V | head -1) != 4.4 ]]; then
         ks_die "podman $pv is too old for quadlets (4.4 or newer) — Debian trixie, or runtime: docker in the role block"
     fi
+    ks_podman_storage
     # the API socket: what Portainer (and anything else that speaks docker) talks to
     ks_enable --now podman.socket 2>/dev/null || true
     install -d -m 0755 /etc/containers/systemd
+}
+KS_PODMAN_HELPERS=(/usr/local/libexec/podman /usr/local/lib/podman /usr/libexec/podman /usr/lib/podman)      # (where podman looks)
+ks_container_dns() {
+    local d
+    for d in "${KS_PODMAN_HELPERS[@]}"; do [[ ! -x $d/aardvark-dns ]] || return 0; done
+    return 1
+}
+# Can podman write where its settings put the images? A machine that had podman from before may have a storage.conf of its
+# own that points at a disk no longer there. Every pull then failed three times, and the apply blamed the registry (two
+# boards, 27 Dec 2026). Said once, before the first pull, with the file and the place
+KS_CONTAINERS_DIR=${KS_CONTAINERS_DIR:-/etc/containers}
+ks_podman_storage() {
+    local said at='' up f tmp='' try file=$KS_CONTAINERS_DIR/storage.conf
+    if ! said=$(podman info 2>&1 >/dev/null); then
+        said=$(tail -n 1 <<<"$said"); said=${said#Error: }
+        if [[ -f $file ]]; then at=$(sed -n 's/^[[:space:]]*graphroot[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | tail -n 1); fi
+        up=$at
+        while [[ $up == /?* ]]; do      # (podman names the folder it could not make: that one or one above it)
+            [[ $said != *"$up"* ]] || ks_die "podman cannot use its container storage: $file puts it at $at ($said). Correct graphroot in that file or move the file away, then apply again"
+            up=${up%/*}
+        done
+        ks_die "podman does not work on this machine: $said"
+    fi
+    # where a pull unpacks: the last file that names a folder counts, as podman reads them
+    for f in "$KS_CONTAINERS_DIR/containers.conf" "$KS_CONTAINERS_DIR"/containers.conf.d/*.conf; do
+        [[ -f $f ]] || continue
+        at=$(sed -n 's/^[[:space:]]*image_copy_tmp_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | tail -n 1)
+        if [[ -n $at ]]; then tmp=$at file=$f; fi
+    done
+    [[ $tmp == /* ]] || return 0                # (not set, or "storage": beside the images)
+    if try=$(mktemp -p "$tmp" 2>/dev/null); then rm -f "$try"; return 0; fi
+    ks_die "podman cannot unpack images: $file puts them at $tmp (image_copy_tmp_dir), which cannot be written. Correct it in that file or move the file away, then apply again"
 }
 # What the stack's apps need of the system itself. The mesh app is the kernel's WireGuard: without `wg` it has no direct
 # connections and moves to no standby master. Debian brings the kernel's half only; every CoreOS and uCore image has both

@@ -147,6 +147,41 @@ has=nft; os=ostree; [[ -z $(said) ]]
 os=debian; KS_STACK_MODULES=(vpn-client dns); has=""; [[ -z $(said) ]]
 KS_STACK_MODULES=(mesh); has=nft; got=1; [[ $(said) == *"warn: wireguard-tools could not be installed"* ]]
 '
+# a machine that had podman before: what podman only recommends is installed there too, aardvark-dns (the containers' DNS) as
+# catatonit; where it cannot be, one sentence says so and the apply goes on
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+source ./lib.sh; T=$(mktemp -d "$KS_TMP/podman.XXXXXX"); H=$T/helpers; mkdir "$H"; KS_PODMAN_HELPERS=("$T/none" "$H")
+command() { return 0; }; ls() { return 0; }; install() { :; }; ks_enable() { :; }; ks_warn() { echo "warn: $*"; }
+podman() { [[ $1 != --version ]] || echo "podman version 5.4.2"; }
+ks_apt() { echo "apt $*" >> "$T/log"; [[ -e $T/noapt ]] && ks_die "no Internet"; [[ $1 != aardvark-dns ]] || { : > "$H/$1"; chmod +x "$H/$1"; }; }
+said() { : > "$T/log"; ks_ensure_podman 2>/dev/null; cat "$T/log"; }
+KS_OS=debian; [[ $(said) == "apt aardvark-dns" ]] || { echo "podman without aardvark-dns: it is not installed"; exit 1; }
+[[ -z $(said) ]] || { echo "aardvark-dns is there: nothing to install"; exit 1; }
+rm "$H/aardvark-dns"; touch "$T/noapt"; [[ $(said) == "warn: containers have no DNS on this machine: "*"apt aardvark-dns" ]] || { said; exit 1; }
+KS_OS=ostree; [[ $(said) == "warn: containers have no DNS on this machine: podman"*"Install the package aardvark-dns, then apply again" ]] || { said; exit 1; }
+'
+# container storage that cannot be written (a storage.conf from before that points at a disk no longer there): the apply stops
+# before anything is pulled, with the file and the place in one sentence; the folder a pull unpacks in counts too
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+export KS_CONTAINERS_DIR=$KS_TMP/etc-containers; source ./lib.sh; C=$KS_CONTAINERS_DIR; mkdir -p "$C/containers.conf.d" "$KS_TMP/unpack"
+podman() { [[ -z ${broken:-} ]] || { echo "level=warning msg=another" >&2; echo "Error: $broken" >&2; return 125; }; }
+says() { local out rc=0; out=$( (ks_podman_storage) 2>&1) || rc=$?; [[ $rc == "$1" && $out == $2 ]] || { echo "podman storage: exit $rc: $out"; exit 1; }; }
+says 0 ""
+printf "[storage]\n# graphroot = \"/other\"\n  graphroot = \"/srv/disk/containers/root\"\n" > "$C/storage.conf"
+broken="creating runtime static files directory \"/srv/disk/containers/root/libpod\": mkdir /srv/disk/containers: operation not permitted"
+says 1 "error: podman cannot use its container storage: $C/storage.conf puts it at /srv/disk/containers/root (creating*operation not permitted). Correct graphroot*"
+broken="mkdir /srv/disk/containers: read-only file system"; says 1 "error: podman cannot use its container storage: $C/storage.conf puts it at /srv/disk/containers/root (mkdir*"
+broken="something else"; says 1 "error: podman does not work on this machine: something else"
+broken=""; says 0 ""
+printf "[engine]\nimage_copy_tmp_dir = \"%s\"\n" "$KS_TMP/gone" > "$C/containers.conf"
+says 1 "error: podman cannot unpack images: $C/containers.conf puts them at $KS_TMP/gone (image_copy_tmp_dir), which cannot be written.*"
+printf "[engine]\nimage_copy_tmp_dir = \"%s\"\n" "$KS_TMP/unpack" > "$C/containers.conf.d/50-x.conf"; says 0 ""
+[[ -z $(ls "$KS_TMP/unpack") ]]
+echo "image_copy_tmp_dir = \"storage\"" > "$C/containers.conf.d/60-x.conf"; says 0 ""
+'
+[[ $(sed -n "/^ks_ensure_podman() {/,/^}/p" lib.sh | grep -c "^    ks_podman_storage$") == 1 ]] || { echo "the container storage must be looked at before the first pull"; exit 1; }
 # known noise in the log (the owner, 18 Dec 2026: "silence both, but make that visible"): silenced only while the program
 # itself still says it, listed with its message and since when; once it no longer says it, the silence and the line go.
 # What someone else silenced is left alone and not listed. Under the role's error trap, inherited by subshells
