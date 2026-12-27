@@ -3053,6 +3053,13 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
             ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
             continue
         fi
+        # what the pull itself goes through (its VPN, its names) or the way in to it: stopped, the new image and the old one
+        # may both be out of reach, and the machine with them (a review, 27 Dec 2026)
+        case $name in
+            *-vpn-server|*-vpn-client|*-pihole|*-dns-up|*-fed-link|*-fed-dns|*-control|*-control-public)
+                ks_warn "the disk is ${use}% full: $name keeps its image until $want is here"
+                continue ;;
+        esac
         ks_say "the disk is ${use}% full: $name stops for a moment, its old image makes room for the new one"
         # its unit first, so that systemd does not bring it back on the old image meanwhile
         systemctl stop "$name.service" >/dev/null 2>&1 || podman stop -t 20 "$name" >/dev/null 2>&1 || true

@@ -475,6 +475,30 @@ grep -q "^  ghcr.io:" "$out" && grep -q "^  cache.a.home:" "$out"
 KS_ROLE_REGISTRY_MIRRORS=([docker.io]="ghcr.io/o/mirror"); ks_local_cache
 ! grep -q ExecStartPre "$out" && [[ ! -e $KS_UNIT_DIR/apt-daily.service.d/60-kiwi-cache.conf ]]
 '
+# a nearly full disk: what the pull goes through (VPN, names) or the way in keeps its image; another one makes room
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/room; mkdir -p "$d"
+df() { echo 99; }
+systemctl() { :; }
+podman() {
+    case "$*" in
+        info*) echo / ;;
+        ps*) echo "$NAME old" ;;
+        "image inspect"*old) echo oldref ;;
+        image*) return 1 ;;
+        rm*|stop*|rmi*) echo "$NAME" >> "$d/removed" ;;
+    esac
+}
+for NAME in km-vpn-server kn-vpn-client km-pihole kn-dns-up km-fed-link km-fed-dns kn-control kn-control-public kn-photos; do
+    echo "Image=new" > "$d/$NAME.container"
+    KS_STACK_RUNTIME=podman KS_QUADLET_DIR=$d KS_STACK_SERVICES=("$NAME") KS_STACK_IMAGES=(new)
+    ks_stack_make_room new 2>>"$d/said" >/dev/null || true
+done
+[[ $(sort -u "$d/removed") == kn-photos ]]
+grep -q "km-vpn-server keeps its image until new is here" "$d/said"
+'
 # install into a prefix
 KIWI_PREFIX=$tmp/p bash install.sh install >/dev/null
 test -x "$tmp/p/bin/kiwi-stack" && test -f "$tmp/p/lib/kiwi-stack/lib.sh"
