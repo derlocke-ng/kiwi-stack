@@ -288,29 +288,49 @@ ks_container_dns() {
 }
 # Can podman write where its settings put the images? A machine that had podman from before may have a storage.conf of its
 # own that points at a disk no longer there. Every pull then failed three times, and the apply blamed the registry (two
-# boards, 27 Dec 2026). Said once, before the first pull, with the file and the place
+# boards, 27 Dec 2026). Said once, before the first pull, with the file and the place. The apply ends here only when podman
+# itself names that place and does nothing else either (`podman ps`, three times): all else is said, and the apply goes on
 KS_CONTAINERS_DIR=${KS_CONTAINERS_DIR:-/etc/containers}
+ks_toml_text() { # KEY FILE: "=VALUE" of the last line that sets it to a text, "=" for an empty one; nothing when none does
+    sed -n -e "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/=\\1/p" \
+        -e "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'\\([^']*\\)'.*/=\\1/p" "$2" | tail -n 1
+}
+ks_names_place() { # TEXT PLACE: does TEXT name PLACE, something in it, or a folder above it (that one itself, not another in it)?
+    local said=" $1 " up=$2 no='[!A-Za-z0-9._/-]'
+    [[ $up == /?* ]] || return 1
+    # shellcheck disable=SC2053      # (a pattern on purpose)
+    [[ $said != *$no"$up"/* ]] || return 0
+    while [[ $up == /?* ]]; do
+        # shellcheck disable=SC2053
+        [[ $said != *$no"$up"$no* ]] || return 0
+        up=${up%/*}
+    done
+    return 1
+}
 ks_podman_storage() {
-    local said at='' up f tmp='' try file=$KS_CONTAINERS_DIR/storage.conf
+    local said at='' f n v tmp='' file=$KS_CONTAINERS_DIR/storage.conf
     if ! said=$(podman info 2>&1 >/dev/null); then
-        said=$(tail -n 1 <<<"$said"); said=${said#Error: }
-        if [[ -f $file ]]; then at=$(sed -n 's/^[[:space:]]*graphroot[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | tail -n 1); fi
-        up=$at
-        while [[ $up == /?* ]]; do      # (podman names the folder it could not make: that one or one above it)
-            [[ $said != *"$up"* ]] || ks_die "podman cannot use its container storage: $file puts it at $at ($said). Correct graphroot in that file or move the file away, then apply again"
-            up=${up%/*}
-        done
-        ks_die "podman does not work on this machine: $said"
+        said=$(awk '/^Error: / { e = $0 } NF { l = $0 } END { print (e != "" ? e : l) }' <<<"$said"); said=${said#Error: }
+        if [[ -f $file ]]; then at=$(ks_toml_text graphroot "$file"); at=${at#=}; fi
+        if ks_names_place "$said" "$at"; then
+            for n in 1 2 3; do
+                if podman ps -q >/dev/null 2>&1; then n=0; break; fi
+                sleep 2
+            done
+            (( ! n )) || ks_die "podman cannot use its container storage: $file puts it at $at ($said). Correct graphroot in that file or move the file away, then apply again"
+        fi
+        ks_warn "podman info does not work on this machine: ${said:-it does not say why}"
     fi
-    # where a pull unpacks: the last file that names a folder counts, as podman reads them
+    # where a pull unpacks: the last file that says it counts, as podman reads them; an empty one is podman's own place
     for f in "$KS_CONTAINERS_DIR/containers.conf" "$KS_CONTAINERS_DIR"/containers.conf.d/*.conf; do
         [[ -f $f ]] || continue
-        at=$(sed -n 's/^[[:space:]]*image_copy_tmp_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$f" | tail -n 1)
-        if [[ -n $at ]]; then tmp=$at file=$f; fi
+        v=$(ks_toml_text image_copy_tmp_dir "$f")
+        if [[ -n $v ]]; then tmp=${v#=} file=$f; fi
     done
     [[ $tmp == /* ]] || return 0                # (not set, or "storage": beside the images)
-    if try=$(mktemp -p "$tmp" 2>/dev/null); then rm -f "$try"; return 0; fi
-    ks_die "podman cannot unpack images: $file puts them at $tmp (image_copy_tmp_dir), which cannot be written. Correct it in that file or move the file away, then apply again"
+    # (said only: an apply that pulls nothing needs it not. With a limit: a network disk that is away answers never)
+    timeout -k 1 "${KS_TMP_LOOK:-10}" sh -c 'f=$(mktemp -p "$1") && rm -f "$f"' sh "$tmp" >/dev/null 2>&1 \
+        || ks_warn "podman cannot unpack new images: $file puts them at $tmp (image_copy_tmp_dir), which cannot be written. Correct it in that file or move the file away, then apply again"
 }
 # What the stack's apps need of the system itself. The mesh app is the kernel's WireGuard: without `wg` it has no direct
 # connections and moves to no standby master. Debian brings the kernel's half only; every CoreOS and uCore image has both
