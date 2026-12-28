@@ -79,6 +79,14 @@ class Usage(unittest.TestCase):
                 else:
                     self.assertIn(usage, rows)
 
+    def test_wg_arguments(self):
+        self.stack('podman')
+        for args in ('fill', 'trial', 'trial dest'):
+            with self.subTest(args=args):
+                result = self.shell('./kiwi-stack wg-key ' + args, 1)
+                self.assertIn('usage: kiwi-stack wg-key ', result)
+                self.assertNotIn('unbound variable', result)
+
     def test_address(self):
         self.stub('ip', '''case "$*" in
           *route*) echo "default via 192.168.1.1 dev eth0" ;;

@@ -13,6 +13,8 @@ apply a bundle from kiwi-modules.
 - podman 4.4 or newer, or docker with the compose plugin. Which one is used
   is written in the bundle. On Debian and Armbian, `kiwi-stack apply` can
   install a missing runtime. On other systems it must already be there.
+- On a machine with ufw active, kiwi-stack uses the Python 3 library that
+  ships with ufw to read and change the rules under ufw's lock.
 
 ## Supported systems
 

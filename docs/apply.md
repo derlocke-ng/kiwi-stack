@@ -49,9 +49,11 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    reads later, then installs `kiwi-stack` and its library.
 7. **The network and clock.** It sets up LAN rules, router advertisement
    rules, VLANs and time servers as requested. It opens the stack's ports
-   in firewalld or ufw if active. In ufw, kiwi-stack marks each rule it adds
-   with a comment. When the last app using a port goes, the next apply removes
-   that rule. Rules you added yourself stay, even on the same port.
+   in firewalld or ufw if active. If you have a ufw rule for a port, even
+   for just one address or only IPv6, the apply names the port in the log
+   and leaves it to you. kiwi-stack marks each ufw rule it adds with a
+   comment. When the last app using the port goes, the next apply removes
+   only the rules that still carry that mark.
 8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
    first when due. With `KS_STACK_AUTO_UPDATE=registry` (the default), the
    apply fetches missing images. With `KS_STACK_AUTO_UPDATE=off` it asks for

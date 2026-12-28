@@ -25,7 +25,8 @@ start with `KS_`.
 | `KS_STACK_APPS` | One entry per app, `APP\|CONTAINERS\|FILES\|UNITS`, with spaces between names in each list. An apply uses this to keep an app as it is when its backup fails. |
 | `KS_STACK_FILES`, `KS_STACK_DIRS` | Every file with its mode (`path:mode`), and the data directories. |
 | `KS_STACK_LIVE` | Files a part reads again by itself, relative to the stack's folder. Changing one alone calls for no restart. |
-| `KS_STACK_PORTS`, `KS_STACK_SYSCTL`, `KS_STACK_KMODS` | The ports to open, the kernel settings and the kernel modules. |
+| `KS_STACK_PORTS` | Ports to open, one per entry. Use a number, a range or a service name, optionally with `/tcp` or `/udp`. Examples include `443/tcp`, `2456-2458/udp`, `domain` and `http-alt/tcp`. The apply reports and skips invalid entries and unknown services. |
+| `KS_STACK_SYSCTL`, `KS_STACK_KMODS` | The kernel settings and the kernel modules. |
 | `KS_STACK_VPN_CONTAINER`, `KS_STACK_VPN_DEPENDENTS`, `KS_STACK_MESH_SUBNET`, `KS_STACK_MESH_VIA`, `KS_STACK_HOSTS`, `KS_STACK_DNS_IP`, `KS_STACK_NO_RESOLVED_STUB` | The network: the VPN client and what depends on it, the route into the mesh, the names for `/etc/hosts`, and the stack's resolver. |
 | `KS_STACK_NTP` | Time servers to ask first, with the public pool behind them. With none listed, kiwi-stack sets up public servers with NTS where it uses chrony. |
 | `KS_STACK_NAMES_ASK` | Whom to ask for the network's names, as `DOMAIN PIHOLE GATEWAY [MASTER...]`. Use `-` for a missing Pi-hole or gateway. While the stack runs, the machine asks its own Pi-hole first if it has one. |

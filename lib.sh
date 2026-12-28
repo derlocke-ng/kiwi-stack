@@ -527,45 +527,107 @@ ks_fw_list() { # sources|ports ZONE runtime|permanent   — one per line: 10.9.0
     local perm=(); [[ $where == permanent ]] && perm=(--permanent)
     { firewall-cmd "${perm[@]}" --zone="$zone" --list-"$what" 2>/dev/null || true; } | tr ' ' '\n' | { grep . || true; }
 }
+ks_firewall_ports() { # ufw|firewalld PORT...: numbers, one per line
+    local LC_ALL=C firewall=$1 entry p service first last proto sep=-; shift
+    [[ $firewall != ufw ]] || sep=:
+    for entry in "$@"; do
+        p=$entry
+        if [[ $p =~ ^[[:alpha:]][[:alnum:]]*(-[[:alnum:]]+)*(/(tcp|udp))?$ ]] && service=$(LC_ALL=C getent services "$p" 2>/dev/null); then
+            read -r _ service _ <<<"$service"
+            # A name for both protocols (domain, for example) is a bare number in ufw.
+            if [[ $p != */* ]] && LC_ALL=C getent services "$p/tcp" "$p/udp" >/dev/null 2>&1; then service=${service%/*}; fi
+            p=$service
+        fi
+        if [[ $p =~ ^([0-9]{1,5})([-:]([0-9]{1,5}))?(/(tcp|udp))?$ ]]; then
+            first=$((10#${BASH_REMATCH[1]})) last=$((10#${BASH_REMATCH[3]:-0})) proto=${BASH_REMATCH[4]}
+            if (( first && first <= 65535 )) && [[ -z ${BASH_REMATCH[2]} || ( last -gt first && last -le 65535 ) ]]; then
+                p=$first
+                if (( last )); then p+="$sep$last"; fi
+                # firewalld always needs a protocol, ufw only for a range.
+                if [[ -z $proto && ( $firewall == firewalld || $last != 0 ) ]]; then
+                    printf '%s\n' "$p/tcp" "$p/udp"
+                else
+                    echo "$p$proto"
+                fi
+                continue
+            fi
+        fi
+        ks_warn "KS_STACK_PORTS: leaving out unknown or invalid port '$entry'"
+    done
+}
 ks_ufw_ports() {
-    # ufw keeps the comment with the rule across boots. A separate list could get out of step with it
-    # when an apply breaks off, or someone replaces a rule with one of their own for the same port.
-    local file=$KS_STATE_DIR/ufw-id tag rules cmd action p rest service have=" " want=" " managed=()
+    local file=$KS_STATE_DIR/ufw-id tag ports=()
+    mapfile -t ports < <(ks_firewall_ports ufw "$@")
     if [[ ! -s $file ]]; then
+        (( ${#ports[@]} )) || return 0
+        mkdir -p "$KS_STATE_DIR"
         cat /proc/sys/kernel/random/uuid > "$file.tmp"
         ks_replace "$file.tmp" "$file"
     fi
     read -r tag < "$file" || return 1
-    tag="kiwi-stack $tag"
-    rules=$(ufw show added) || return 1
-    while read -r cmd action p rest; do
-        [[ $cmd == ufw && $action != route ]] || continue
-        # A plain allow replaces even a deny or another person's comment. ufw shows a rule for
-        # everyone in short form, with log or log-all before the port when it logs.
-        if [[ $action == allow && $rest == "comment '$tag'" ]]; then managed+=("$p"); fi
-        if [[ $p == log || $p == log-all ]]; then p=${rest%% *}; fi
-        have+="$p "
-    done <<<"$rules"
-    for p in "$@"; do
-        p=${p/-/:}      # ufw spells a range a:b
-        # ufw lists ssh as 22/tcp, and a name for both protocols as just the number.
-        if [[ $p == [[:alpha:]]* ]] && read -r _ service _ < <(getent services "$p"); then
-            if [[ $p != */* ]] && getent services "$p/tcp" "$p/udp" >/dev/null; then service=${service%/*}; fi
-            p=$service
-        fi
-        want+="$p "
-        [[ $have == *" $p "* ]] && continue
-        ufw allow "$p" comment "$tag" >/dev/null
-        have+="$p "
-    done
-    for p in "${managed[@]}"; do
-        # Without the comment a delete would take a replacement too, also one for IPv6 alone.
-        [[ $want == *" $p "* ]] || ufw delete allow "$p" comment "$tag" >/dev/null
-    done
+    # Use ufw's own reader under its lock. It gives both families and the ports behind profiles.
+    # A separate "ufw allow" after looking could replace a deny that arrived in between.
+    LC_ALL=C /usr/bin/python3 -I - "kiwi-stack $tag" "${ports[@]}" <<'KIWI_UFW'
+import gettext
+import sys
+from ufw.common import UFWRule
+from ufw.frontend import UFWFrontend
+from ufw.util import create_lock, hex_encode
+
+gettext.install("ufw")
+sys.argv[0] = sys.executable  # ufw checks the caller's file permissions. The script here comes from stdin.
+tag = hex_encode(sys.argv[1])
+lock = create_lock()
+ufw = UFWFrontend(False)
+
+def allow(port, proto):
+    return UFWRule("allow", proto, port, comment=tag)
+
+def spans(ports):
+    for part in ports.split(","):
+        if part != "any":
+            ends = part.split(":")
+            yield int(ends[0]), int(ends[-1])
+
+ours = {}
+other = []
+for rule in ufw.backend.get_rules():
+    key = rule.dport, rule.protocol
+    if rule.comment == tag and rule.dport != "any" and "," not in rule.dport:
+        plain = allow(*key)
+        plain.set_v6(rule.v6)
+        if plain.match(rule) == 0:
+            ours[key] = plain
+            continue
+    for ports in (rule.dport, rule.sport):
+        other.extend((lo, hi, rule.protocol) for lo, hi in spans(ports))
+
+wanted = set()
+for p in sys.argv[2:]:
+    port, _, proto = p.partition("/")
+    key = port, proto or "any"
+    if key in wanted:
+        continue
+    wanted.add(key)
+    start, end = next(spans(port))
+    if any(start <= hi and end >= lo and (not proto or protocol in ("any", proto))
+           for lo, hi, protocol in other):
+        print(":: ufw already has your own rule for %s, leaving that port to you" % p)
+    elif key not in ours:
+        ufw.set_rule(allow(*key), "both")
+
+for key, rule in ours.items():
+    if key not in wanted:
+        # Debian ufw matches a nonempty comment on delete, separately for each family.
+        rule.remove = True
+        ufw.set_rule(rule, "both")
+KIWI_UFW
 }
 ks_firewall_open() { # PORT/PROTO...
     if systemctl is-active -q firewalld 2>/dev/null; then
-        (( $# )) || return 0
+        local ports=()
+        mapfile -t ports < <(ks_firewall_ports firewalld "$@")
+        (( ${#ports[@]} )) || return 0
         # Each port into the permanent and the running configuration, and no reload: a reload
         # throws away what only the running one holds, and that was the stack network netavark
         # made a trusted source when the stack started. The containers stayed up and could no
@@ -577,11 +639,11 @@ ks_firewall_open() { # PORT/PROTO...
         zone=$(ks_fw_default_zone)
         kept=" $(ks_fw_list ports "$zone" permanent | tr '\n' ' ') "
         now=" $(ks_fw_list ports "$zone" runtime | tr '\n' ' ') "
-        for p in "$@"; do
+        for p in "${ports[@]}"; do
             [[ $kept == *" $p "* ]] || firewall-cmd -q --permanent --add-port="$p"
             [[ $now == *" $p "* ]] || firewall-cmd -q --add-port="$p"
         done
-    elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
+    elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | LC_ALL=C grep '^Status: active' >/dev/null; then
         ks_ufw_ports "$@"
     fi
 }
@@ -2290,15 +2352,16 @@ tidy() {        # [PUBLIC...]
         case $keep in *" $(public_of "$(cat "$f")") "*) ;; *) rm -f -- "${f:?}" ;; esac
     done
 }
+usage() { echo "usage: kiwi-stack wg-key make|has PUBLIC|state|tidy [PUBLIC...]|fill FILE|trial DEST NEW|watch" >&2; exit 1; }
 case ${1:-} in
     make) make ;;
     has) has "${2:-}" ;;
-    fill) fill "$2" ;;
-    trial) trial "$2" "$3" ;;
+    fill) [[ -n ${2:-} ]] || usage; fill "$2" ;;
+    trial) [[ -n ${2:-} && -n ${3:-} ]] || usage; trial "$2" "$3" ;;
     state) state ;;
     tidy) shift; tidy "$@" ;;
     watch) watch ;;
-    *) echo "usage: kiwi-stack wg-key make|has PUBLIC|state|tidy [PUBLIC...]|fill FILE|trial DEST NEW|watch" >&2; exit 1 ;;
+    *) usage ;;
 esac
 KIWI_WG_KEY
 }
@@ -3987,12 +4050,20 @@ ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a r
     KS_BUNDLE_DIR=$(readlink -f "$dir")
     ks_bundle_known "$KS_BUNDLE_DIR/stack.sh"
     if command -v flock >/dev/null 2>&1 && ! ks_apply_locked "$lock"; then
-        exec 8>>"$lock"
-        if ! flock -n 8; then
-            echo "kiwi-stack: waiting for another apply or update to finish" >&2
-            flock -w "${KS_APPLY_LOCK_WAIT:-900}" 8 || { echo "kiwi-stack: try again when it is done" >&2; exit 75; }
-        fi
+        mkdir -p -- "$(dirname -- "$lock")"
+        {
+            if ! flock -n 8; then
+                echo "kiwi-stack: waiting for another apply or update to finish" >&2
+                flock -w "${KS_APPLY_LOCK_WAIT:-900}" 8 || { echo "kiwi-stack: try again when it is done" >&2; exit 75; }
+            fi
+            # Only this shell keeps the lock. A hook or even the log's tee can outlive the apply.
+            ( exec 8>&-; ks_apply_bundle "$dir" )
+        } 8>>"$lock"
+    else
+        ks_apply_bundle "$dir"
     fi
+}
+ks_apply_bundle() { # DIR
     # shellcheck disable=SC1091
     . "$KS_BUNDLE_DIR/stack.sh"
     KS_OS=$(ks_detect_os)

@@ -743,7 +743,7 @@ UNITS_STARTED=()
 host_units() {
     local verb=$1 u; shift
     for u in $STACK_UNITS; do
-        [[ " ${UNITS_STARTED[*]} " == *" $u "* ]] && continue
+        [[ " ${UNITS_STARTED[*]:-} " == *" $u "* ]] && continue
         systemctl "$verb" "$@" "$u" 2>/dev/null || true
     done
 }

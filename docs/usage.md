@@ -11,7 +11,7 @@ stack's settings and its disk.
 | `kiwi-stack apply DIR` | Installs the bundle in `DIR` and starts the stack. [What apply does](apply.md) lists the steps. An unknown `KS_STACK_` setting at the start of a line stops the apply before bash runs `stack.sh`. |
 | `kiwi-stack status` | Shows containers, host units, apps waiting for a backup and [update notes](#when-a-new-image-does-not-work). Runs the checks of `verify` once, without waiting. |
 | `kiwi-stack verify` | Checks which containers run, then their health checks. Exits with 1 on failure. See [How verify waits](#how-verify-waits). |
-| `kiwi-stack start` | Starts the host units that say `Before=kiwi-stack.service`, starts the stack, then asks systemd to restart the host units. A calendar timer whose time passed while stopped waits for its next time, unless it sets `Persistent=true`, as the backup does. That one runs now. |
+| `kiwi-stack start` | Starts the host units that say `Before=kiwi-stack.service`, starts the stack, then asks systemd to restart the other host units and retry any that failed to start. A calendar timer whose time passed while stopped waits for its next time, unless it sets `Persistent=true`, as the backup does. That one runs now. |
 | `kiwi-stack stop` | Stops the host units and the stack. |
 | `kiwi-stack restart` | Stops and starts the stack. |
 | `kiwi-stack logs [service]` | Follows the logs of one service or all of them. With docker you can name several services. |

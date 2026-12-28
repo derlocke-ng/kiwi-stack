@@ -21,11 +21,11 @@ into this kernel and tries a machine's ports from a device beside it, over
 IPv4 and IPv6 (`tests/lan-netns.sh`). It also tries the rule for IPv6 router
 advertisements (`tests/ra-netns.sh`). It says which checks it left out.
 
-The usage and reference checks use temporary files and stand-ins for system
-tools. Run them separately with Python 3.
+The checks above include the stack, ufw, usage and reference tests. They use
+temporary files and stand-ins for system tools. You can run them on their own.
 
 ```bash
-cd tests && python3 -m unittest test_usage
+cd tests && python3 -m unittest test_stack test_ufw test_usage
 ```
 
 `tests/docker-only-changed.sh` tries with docker itself which containers an

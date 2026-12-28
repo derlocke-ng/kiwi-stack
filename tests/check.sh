@@ -847,6 +847,7 @@ docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Healt
 # fails stays as it is on the machine, and the rest of the apply goes on (a review, 22 Dec 2026).
 cat > "$tmp/ab.sh" <<'EOF'
 set -euo pipefail
+umask 022       # the files of the earlier version kept after a failed backup have mode 0644
 . ./lib.sh
 W=$1 KS_STACK_RUNTIME=$2; shift 2
 rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
