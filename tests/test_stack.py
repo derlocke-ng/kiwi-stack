@@ -24,7 +24,8 @@ class Stack(unittest.TestCase):
                         KS_FSTAB=d / "fstab", KS_CONF_BEFORE=d / "before", KS_IMAGES_STATE=d / "images",
                         KS_POSTPONED=d / "postponed", KS_NOT_UPDATED=d / "not-updated", KS_WENT_BACK=d / "went-back")
         # As in check.sh, run without root and keep the installed files in the test's own folder.
-        self.cli.write_text((ROOT / "kiwi-stack").read_text().replace("/etc/kiwi-server/stack.env", str(d / "stack.env")))
+        self.cli.write_text((ROOT / "kiwi-stack").read_text().replace("/etc/kiwi-server/stack.env", str(d / "stack.env"))
+                            .replace("/usr/local/bin/kiwi-stack", str(d / "bin/kiwi-stack")))
         self.cli.chmod(0o755)
         self.lib.write_text((ROOT / "lib.sh").read_text().replace("[[ $EUID -eq 0 ]]", "true")
                             .replace("/usr/local/bin/kiwi-stack", str(self.cli)))
@@ -222,6 +223,19 @@ logger() { :; }
                         self.assertEqual(result.returncode, 1)
                         self.assertEqual(self.calls.read_text(), "")
                         self.assertIn("usage:", result.stderr)
+
+    def test_stack_only_missing_image(self):
+        self.stack("podman")
+        result = self.command("bash", "-c", r'''
+set -euo pipefail
+. "$KIWI_STACK_LIB"
+KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=podman KS_STACK_IMAGES=(here gone)
+podman() { [[ $* == "image exists here" ]]; }
+ks_stack_snapshot() { exit 2; }
+if ks_stack_parts; then exit 3; fi
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("gone", result.stdout)
 
     def test_stack_only_during_backup(self):
         self.stack("docker")

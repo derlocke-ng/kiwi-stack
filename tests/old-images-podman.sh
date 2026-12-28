@@ -16,9 +16,11 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/kiwi-stack-images.XXXXXX") || exit 2
-P() { command podman --root "$work/root" --runroot "$work/run" "$@"; }
-trap 'P rm -f kn-control kn-web kn-db theirs >/dev/null 2>&1; command podman unshare rm -rf "$work" 2>/dev/null || rm -rf "$work"' EXIT
-P info --format '{{.Store.GraphRoot}}' >/dev/null 2>&1 || { echo "podman does not run here"; exit 2; }
+P() { command podman --remote=false --root "$work/root" --runroot "$work/run" "$@"; }
+# A remote podman would see the machine's containers, even in the cleanup after a failed first call.
+trap 'command podman --remote=false unshare rm -rf "$work" 2>/dev/null || rm -rf "$work"' EXIT
+root=$(P info --format '{{.Store.GraphRoot}}' 2>/dev/null) && [[ $root -ef $work/root ]] || { echo "podman does not run here in the test folder"; exit 2; }
+trap 'P rm -f kn-control kn-web kn-db theirs >/dev/null 2>&1; command podman --remote=false unshare rm -rf "$work" 2>/dev/null || rm -rf "$work"' EXIT
 
 n=0
 declare -A ID=()

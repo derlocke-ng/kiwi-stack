@@ -3,14 +3,21 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/images.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
-(cd tests && python3 -m unittest test_stack test_ufw test_usage)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# A missing stand-in, also in a child of timeout, must never reach the machine's containers.
+mkdir "$tmp/bin"
+for tool in podman docker systemctl systemd-run; do
+    printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 127\n' "$tmp/unexpected" > "$tmp/bin/$tool"
+    chmod +x "$tmp/bin/$tool"
+done
+export PATH="$tmp/bin:$PATH"
+(cd tests && python3 -m unittest test_stack test_ufw test_usage)
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
 export KS_DISKS_SH=$tmp/disks.sh KS_FSTAB=$tmp/fstab-none
@@ -452,7 +459,8 @@ if said=$(verify 2>&1); then echo "one this apply brought down must fail it"; ex
   said=$(verify now 2>&1 || true); [[ $said != *waited* && $said == *"not running: kn-loop"* ]] || { echo "verify now said: $said"; exit 1; }
   said=$(verify 2>&1 || true); [[ $(grep -c waited <<<"$said") == 3 ]] || { echo "verify no longer asks again: $said"; exit 1; } ) || exit 1
 '
-# a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
+bash tests/images.sh
+# a registry that does not answer: asked again, then postponed (exit 75, a mark); anything else still fails
 bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
@@ -463,7 +471,7 @@ stopped='"$tmp"'/stopped
 unit=""
 systemctl() { case $1 in list-units) echo "kiwi-stack-update-again-1700000000.timer loaded active waiting x" ;; stop) echo "$2" >> "$stopped" ;; cat) [[ -n $unit ]] ;; esac; }
 away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
-out=$(tries away)
+rc=0; out=$(tries away) || rc=$?; [[ $rc == 75 ]]
 [[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
 # and tried again in a few hours, not at the next weekly window (the research of 13 Dec 2026)
 grep -qE -- "--on-active=6h --unit=kiwi-stack-update-again-[0-9]+ /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
@@ -539,6 +547,39 @@ grep -q "^  ghcr.io:" "$out" && grep -q "^  cache.a.home:" "$out"
 KS_ROLE_REGISTRY_MIRRORS=([docker.io]="ghcr.io/o/mirror"); ks_local_cache
 ! grep -q ExecStartPre "$out" && [[ ! -e $KS_UNIT_DIR/apt-daily.service.d/60-kiwi-cache.conf ]]
 '
+# a nearly full disk: what the pull goes through (VPN, names) or the way in keeps its image; another one makes room
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/room; mkdir -p "$d"
+df() { if [[ $* == *avail* ]]; then echo 55000000; else echo 99; fi; }
+/usr/local/bin/kiwi-stack() { echo "$*" >> "$d/cleanup"; }
+systemctl() { if [[ $1 == stop ]]; then echo "$2" >> "$d/stopped"; fi; }
+podman() {
+    case "$*" in
+        info*) echo / ;;
+        ps*) echo "$NAME old" ;;
+        "container inspect"*) echo true ;;
+        "image inspect"*Size*old) echo 120000000 ;;
+        "image inspect"*old) echo oldref ;;
+        image*) return 1 ;;
+        "manifest inspect"*) echo "{\"layers\":[{\"size\":46000000}]}" ;;
+        rm*|stop*) echo "$NAME" >> "$d/removed" ;;
+    esac
+}
+KS_STACK_RUNTIME=podman KS_QUADLET_DIR=$d KS_STACK_IMAGES=(new) KS_STACK_VPN_CONTAINER=kn-tunnel
+for NAME in km-vpn-server kn-vpn-client km-pihole kn-dns-up km-fed-link km-fed-dns kn-control kn-control-public kn-tunnel km-nginx kn-photos kn-fan-control; do
+    echo "Image=new" > "$d/$NAME.container"
+    KS_STACK_SERVICES=("$NAME") KS_STACK_PREFIX=${NAME%%-*}
+    ks_stack_make_room new 2>>"$d/said" >/dev/null
+done
+[[ $(sort -u "$d/cleanup") == "old-images room" ]]
+[[ $(sort "$d/stopped") == "kn-fan-control.service
+kn-photos.service" ]] || { cat "$d/stopped"; exit 1; }
+[[ $(sort -u "$d/removed") == "kn-fan-control
+kn-photos" ]]
+grep -q "km-vpn-server keeps its image until new is here" "$d/said"
+'
 # install into a prefix
 KIWI_PREFIX=$tmp/p bash install.sh install >/dev/null
 test -x "$tmp/p/bin/kiwi-stack" && test -f "$tmp/p/lib/kiwi-stack/lib.sh"
@@ -608,32 +649,33 @@ unset KS_STACK_VLANS
 [[ -z $(ks_vlan_lines) ]]
 bash -n <<<"$KS_VLANS_UP"
 '
-# room for a changed image on a full disk: only a container of the stack whose image it no longer names goes, and only
-# when both images do not fit and the registry has the new one (a review, 20 Dec 2026: a registry away took the app)
+# Only an ordinary app can stop to make room. A digest alone does not say that the new image fits.
 mkdir -p "$tmp/room"
-printf '[Container]\nImage=docker.io/library/nginx:1-alpine\n' > "$tmp/room/km-nginx.container"
+printf '[Container]\nImage=docker.io/library/photos:1-alpine\n' > "$tmp/room/km-photos.container"
 printf '[Container]\nImage=docker.io/pihole/pihole:latest\n' > "$tmp/room/km-pihole.container"
 Q=$tmp/room L=$tmp/room/log bash -c '
 set -euo pipefail
 . ./lib.sh
-KS_QUADLET_DIR=$Q; log=$L; avail=55000000; registry=1; pulls=1
+KS_STACK_PREFIX=km KS_QUADLET_DIR=$Q KS_PENDING=$Q/restart-pending; log=$L; avail=55000000; registry=1; pulls=1
 podman() {
     case "$1 $2" in
-        "info --format") echo /var/lib/containers/storage ;;
-        # as podman shows them: inspect all 64 hex digits, ps the first 12
+        "info --format") if [[ $3 == *Arch* ]]; then echo arm64; else echo /var/lib/containers/storage; fi ;;
+        "container inspect") echo "${running:-false}" ;;
+        # Only the two names of the same image have the same ID.
         "image inspect") case "$4 $5" in
             *Size*) echo 190000000 ;;
-            *RepoDigests*) echo docker.io/library/nginx@sha256:0ld ;;
-            *nginx:1-alpine) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
+            *RepoDigests*) echo docker.io/library/photos@sha256:0ld ;;
+            *photos:1-alpine) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
+            *photos:keep) echo sha256:333333333333 ;;
             *pihole*) echo 2222222222222222222222222222222222222222222222222222222222222222 ;;
             *) return 1 ;; esac ;;
         "image exists") [[ $3 != *alpine ]] ;;
-        "manifest inspect") echo "ask $3" >> "$log"; (( registry )) ;;
+        "manifest inspect") echo "ask $3" >> "$log"; if [[ $3 == *@sha256:* ]]; then echo "$fits"; else echo "$reply"; fi; (( registry )) ;;
         "pull -q") echo "podman $*" >> "$log"; (( pulls )) || [[ $3 == *@sha256:0ld ]] ;;
-        "ps -a") if [[ $4 == *Image}}* ]]; then echo "km-nginx 333333333333 docker.io/library/nginx:1"
-                 else printf "%s\n" "km-nginx 333333333333" "km-pihole 222222222222" "other 444444444444"; fi ;;
+        "ps -a") if [[ $4 == *Image}}* ]]; then echo "km-photos 333333333333 docker.io/library/photos:1"
+                 else printf "%s\n" "km-photos 333333333333" "km-pihole 222222222222" "other 444444444444"; fi ;;
         # (the old image is gone, unless another container uses it: tag=1)
-        "tag 333333333333") echo "podman $*" >> "$log"; (( ${tag:-0} )) ;;
+        "tag 333333333333") echo "podman $*" >> "$log"; (( ${tag:-0} )) || [[ " ${KS_STACK_IMAGES[*]} " == *" photos:keep "* ]] ;;
         *) echo "podman $*" >> "$log" ;;
     esac
 }
@@ -641,27 +683,43 @@ systemctl() { echo "systemctl $*" >> "$log"; }
 /usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; }
 df() { case "$*" in *avail*) printf "Avail\n$avail\n" ;; *) printf "Use%%\n 94%%\n" ;; esac; }
 KS_STACK_RUNTIME=podman
-KS_STACK_IMAGES=(docker.io/library/nginx:1-alpine docker.io/pihole/pihole:latest)
-KS_STACK_SERVICES=(km-nginx km-pihole)
-room() { : > "$log"; ks_stack_make_room docker.io/library/nginx:1-alpine > "$log.said" 2>&1; }
+KS_STACK_IMAGES=(docker.io/library/photos:1-alpine docker.io/pihole/pihole:latest)
+KS_STACK_SERVICES=(km-photos km-pihole)
+room() { : > "$log"; ks_stack_make_room docker.io/library/photos:1-alpine > "$log.said" 2>&1; }
+# 245 MB after removal. The size of an index entry alone says nothing about the layers.
+fits="{\"config\":{\"size\":1000},\"layers\":[{\"size\":50000000},{\"size\":26000000}]}"      # (times three: unpacked)
+for reply in "" "{\"manifests\":[{\"size\":1400}]}" "{\"layers\":[{\"size\":4000},{}]}" "${fits/26000000/32000000}"; do
+    for running in true false; do
+        room
+        if grep -q "systemctl\\|rmi\\|podman rm" "$log"; then echo "took the only image without room for the new one" >&2; exit 1; fi
+        grep -q "km-photos" "$log.said"
+    done
+done
+digest=sha256:$(printf %064d 1)
+reply="{\"manifests\":[{\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"},\"digest\":\"$digest\",\"size\":640}]}"
 room
-grep -q "systemctl stop km-nginx.service" "$log"
+grep -qx "ask docker.io/library/photos@$digest" "$log" && grep -qx "systemctl stop km-photos.service" "$log" || exit 1
+reply=$fits; running=true; room
+grep -q "systemctl stop km-photos.service" "$log"
 grep -q "podman rmi 333333333333" "$log"
-grep -q "podman pull -q docker.io/library/nginx:1-alpine" "$log"
+grep -q "podman pull -q docker.io/library/photos:1-alpine" "$log"
 if grep -q "pihole\|other\|podman tag" "$log"; then exit 1; fi    # on an image the stack names, or not the stack'"'"'s: stays
+# With restarts held, even an ordinary app stays up until the window.
+KS_HOLD_RESTARTS=1 room
+if grep -q "systemctl\|rmi\|podman rm" "$log"; then exit 1; fi
 /usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; [[ $2 != room ]] || avail=900000000; }
 room                                         # the earlier images give room enough: nothing stops
-[[ $(cat "$log") == "ask docker.io/library/nginx:1-alpine
+[[ $(cat "$log") == "ask docker.io/library/photos:1-alpine
 kiwi-stack old-images room" ]] || { cat "$log" >&2; exit 1; }
 /usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; }; avail=55000000
 registry=0; room                             # the registry is away: it runs on, and says why
 if grep -q "systemctl\|rmi\|podman rm" "$log"; then echo "stopped with the registry away" >&2; exit 1; fi
-grep -q "km-nginx keeps the image it has" "$log.said"
+grep -q "km-photos keeps the image it has" "$log.said"
 registry=1; avail=900000000; room            # 94 % full, and room for both all the same: pulled beside it, nothing stops
 [[ ! -s $log ]]
 avail=55000000; pulls=0; tag=0; room         # the pull broke: the old image again, under the new name its quadlet has
-grep -q "podman pull -q docker.io/library/nginx@sha256:0ld" "$log"
-grep -q "podman tag docker.io/library/nginx@sha256:0ld docker.io/library/nginx:1-alpine" "$log"
+grep -q "podman pull -q docker.io/library/photos@sha256:0ld" "$log"
+grep -q "podman tag docker.io/library/photos@sha256:0ld docker.io/library/photos:1-alpine" "$log"
 grep -q "runs on its earlier image again" "$log.said"
 grep -qx "kiwi-stack old-images quiet" "$log"      # (room for it: old images of the stack itself, no prune of the runtime)
 if grep -q "prune" "$log"; then exit 1; fi
@@ -669,12 +727,18 @@ tag=1; room                                  # ...still here, another container 
 grep -q "runs on its earlier image again" "$log.said"
 if grep -q "@sha256:0ld" "$log"; then exit 1; fi
 tag=0
+# A second name the stack still needs keeps the image here. It must not be removed by ID.
+KS_STACK_IMAGES+=(photos:keep)
+reply=""
+room
+if grep -q "podman rmi 333333333333" "$log"; then exit 1; fi
+grep -qx "podman tag 333333333333 docker.io/library/photos:1-alpine" "$log"
 df() { printf "Use%%\n 50%%\n"; }; pulls=1
 room
 [[ ! -s $log ]]                              # room enough: nothing stops
 # a pull of an apply that finds no room: once more after the earlier images went, at any level, and only when some did
 : > "$log"; gone="2 old image(s) removed: 1.4 GB more room for images"
-/usr/local/bin/kiwi-stack() { echo "kiwi-stack $*" >> "$log"; echo "$gone"; }
+/usr/local/bin/kiwi-stack() { [[ $1 != cache-watch ]] || return 0; echo "kiwi-stack $*" >> "$log"; echo "$gone"; }
 sleep() { echo "sleep" >> "$log"; }; ks_stack_make_room() { :; }; ks_went_back_stays() { :; }
 was=$(declare -f podman)
 podman() { case "$1 $2" in "pull -q") echo pull >> "$log"; [[ $(grep -c pull "$log") -gt 1 ]] || { echo "Error: no space left on device" >&2; return 125; } ;; *) return 1 ;; esac; }
@@ -686,9 +750,9 @@ podman() { case "$1 $2" in "pull -q") echo pull >> "$log"; [[ $(grep -c pull "$l
 unset -f sleep; eval "$was"
 # an image that cannot be pulled and is not here: its container goes on with the one it has, if that is the same software
 tag=1; : > "$log"
-ks_earlier_image docker.io/library/nginx:1-alpine > "$log.said" 2>&1
-grep -qx "podman tag 333333333333 docker.io/library/nginx:1-alpine" "$log"
-grep -q "km-nginx goes on with the image it has (docker.io/library/nginx:1)" "$log.said"
+ks_earlier_image docker.io/library/photos:1-alpine > "$log.said" 2>&1
+grep -qx "podman tag 333333333333 docker.io/library/photos:1-alpine" "$log"
+grep -q "km-photos goes on with the image it has (docker.io/library/photos:1)" "$log.said"
 : > "$log"
 if ks_earlier_image docker.io/pihole/pihole:latest >/dev/null 2>&1; then exit 1; fi
 [[ ! -s $log ]]
@@ -754,6 +818,7 @@ done
 out=$(P=$tmp/due bash -c '
 set -euo pipefail
 mkdir -p "$P"
+declare -A PULL_RESULT=()
 eval "$(sed -n "/^starts_as() {/,/^}/p; /^update_done() {/p; /^update_due() {/,/^}/p; /^update_verb() {/,/^}/p" kiwi-stack)"
 podman() { cat "$P/plan"; return "$(cat "$P/rc")"; }
 plan() { printf "%s\n" "$@" > "$P/plan"; echo "${rc:-0}" > "$P/rc"; }
@@ -849,6 +914,7 @@ cat > "$tmp/ab.sh" <<'EOF'
 set -euo pipefail
 umask 022       # the files of the earlier version kept after a failed backup have mode 0644
 . ./lib.sh
+/usr/local/bin/kiwi-stack() { :; }
 W=$1 KS_STACK_RUNTIME=$2; shift 2
 rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
 KS_STACK_DIR=$W/here KS_BUNDLE_DIR=$W/bundle KS_QUADLET_DIR=$W/quadlets KS_SYSTEMD_DIR=$W/units KS_STATE_DIR=$W/state
@@ -964,6 +1030,12 @@ say: a backup of immich first
 backup.sh backup immich
 goes on
 say: all 1 images are here (newer ones come with the update: kiwi-stack update)" ]]
+    # A tag left on an earlier image must get its backup on the retry, even with automatic updates on.
+    [[ $(ab $rt "$off"'; KS_STACK_AUTO_UPDATE=registry; echo immich:3 > "$W/etc/pull-pending"; go') == "(pull immich:3)
+say: kn-immich gets another image: immich:3 (i3) goes, immich:3 (i3b) comes
+say: a backup of immich first
+backup.sh backup immich
+goes on" ]]
     [[ $(ab $rt "$off"'; KS_STACK_ONLY=1; go') == "goes on" ]]                 # (only the stack changed: nothing is pulled)
     [[ $(ab $rt "$off"'; export BACKUP_FAILS=immich; go; cat "$W/img/immich_3"') == *"(tag i3 immich:3)
 warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
@@ -1044,11 +1116,12 @@ on: " ]]
 [[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
 paperless kn-paperless kn-paperless-db
 goes on" ]]
-held=$(sed -n '/^backup_held() {$/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
+held=$(sed -n '/^starts_as() {/,/^}$/p; /^backup_held() {/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
 bh() { # RUNTIME [NAME=VALUE...]
     printf 'kn-immich\nkn-nginx\nkn-paperless-db\n' > "$tmp/ab/etc/restart-pending"; [[ -s $tmp/ab/etc/backup-pending ]] || printf 'immich kn-immich kn-immich-db\npaperless kn-paperless kn-paperless-db\n' > "$tmp/ab/etc/backup-pending"
     env "${@:2}" bash -c "set -euo pipefail; $held"'
 STACK_RUNTIME=$1 STACK_DIR=$2 STACK_SERVICES="kn-immich kn-immich-db kn-nginx kn-paperless kn-paperless-db"
+KS_QUADLET_DIR=${2%/*}/quadlets; podman() { [[ $1 == image && $2 == exists ]]; }
 systemctl() { echo "systemctl $*"; }; host_units() { echo "units"; }; mesh_route() { :; }; leans() { return 1; }
 rc=0; held || rc=$?; echo "rc $rc"' /usr/bin/true "$1" "$tmp/ab/here" 2>&1; }
 ab podman true
@@ -1112,7 +1185,7 @@ set -euo pipefail
 . ./lib.sh
 trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
 ks_say() { echo "say: $*"; }
-ks_replace() { mv "$1" "$2"; }
+ks_replace() { mv "$1" "$2"; }; ks_reload() { :; }
 systemctl() { [[ $1 == is-active && $3 != kn-down.service ]]; }
 podman() {      # the image each name points at on the machine, and the one each container was made from
     case "$1 $2" in
@@ -1138,8 +1211,10 @@ echo "changed: ${KS_CHANGED[*]##*/}; image name only: ${KS_IMAGE_ONLY[*]##*/}; n
 echo "noted: $(tr "\n" " " < "$KS_PENDING_IMAGES")"
 mapfile -t due < <(ks_stack_restart_due); echo "due: ${due[*]}"
 ks_stack_names_now
-ks_stack_images_now "${due[@]}"
-echo "another image: ${KS_IMAGES_MOVED[*]}; noted still: $([[ -e $KS_PENDING_IMAGES ]] && echo yes || echo no); to restart: $(tr "\n" " " < "$KS_PENDING")"
+( KS_PULL_RESULT[new:2]=no-space; KS_PULL_MISSING=(new:2)
+  ks_pull_waits >/dev/null 2>&1
+  ks_stack_images_now "${due[@]}"
+  echo "another image: ${KS_IMAGES_MOVED[*]}; noted still: $(cat "$KS_PENDING_IMAGES"); to restart: $(paste -sd" " "$KS_PENDING")" )
 # an apply that ended before it judged them: the next one does (one that left the stack since is nobody to judge)
 printf "%s\n" kn-control kn-app kn-gone > "$KS_PENDING_IMAGES"; rm -f "$KS_PENDING"
 ks_stack_remember; ks_stack_compare; ks_stack_note_pending; ks_stack_images_now
@@ -1156,7 +1231,7 @@ KS_STACK_AUTO_UPDATE=off
 ks_stack_images_now; echo "off, newer under the same name: ${KS_IMAGES_MOVED[*]:-none}; to restart: $(tr "\n" " " < "$KS_PENDING")"
 rm -f "$KS_PENDING"; ks_stack_images_now kn-new; echo "off, due already: ${KS_IMAGES_MOVED[*]:-none}"
 KS_KEPT=(kn-new); ks_stack_images_now; echo "off, its app waits for its backup: ${KS_IMAGES_MOVED[*]:-none}"; KS_KEPT=()
-name kn-new new:2; ks_stack_images_now; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
+name kn-new new:2; ks_stack_images_now 2>"$q/why"; grep -q "kn-new waits for new:2" "$q/why"; echo "off, no image under its name here (the pull failed): ${KS_IMAGES_MOVED[*]:-none}"; name kn-new new:3
 # docker: nothing to judge here (ks_docker_up compares the images there)
 KS_STACK_RUNTIME=docker; ks_stack_images_now; echo "docker: ${KS_IMAGES_MOVED[*]:-none}"
 if ks_stack_runs_image kn-control registry.example/control:2; then echo "judged on docker"; fi')
@@ -1165,7 +1240,7 @@ noted: kn-app kn-control kn-down kn-named kn-new
 due: kn-both
 say: 1 container(s) took the machine's new names without a restart
 say: left as they run, their image has another name and is the same: kn-control kn-named
-another image: kn-app kn-down kn-new; noted still: no; to restart: kn-app kn-both kn-down kn-new 
+another image: kn-app kn-down; noted still: kn-new; to restart: kn-app kn-both kn-down
 say: left as they run, their image has another name and is the same: kn-control
 after a cut-off run, another image: kn-app
 due already, another image: none
@@ -1174,6 +1249,7 @@ say: a newer image under the name they had (auto_update is off, so this apply br
 off, newer under the same name: kn-new; to restart: kn-new 
 off, due already: none
 off, its app waits for its backup: none
+not updated yet: new:2
 off, no image under its name here (the pull failed): none
 docker: none" ]] || { echo "an image under another name:"; echo "$out"; exit 1; }
 [[ $(cat "$tmp/im/hosts") == $'127.0.0.1\tlocalhost\n172.128.0.5\tvault.m.home' ]]      # (and its new names reached it)
@@ -1823,6 +1899,9 @@ again; KS_HOLD_RESTARTS=1 ks_stack_tls_reload kn-nginx         # its restart wai
 grep -qx "podman exec kn-nginx nginx -s reload" "$log"
 again; REFUSE=1; ks_stack_tls_reload                             # refused: restarted
 grep -qx "systemctl restart kn-nginx.service" "$log"
+again; KS_IMAGES_WAITING=(kn-nginx); ks_stack_tls_reload        # refused and its image did not come: no restart
+[[ -s $d/reload-pending ]] && ! grep -q "systemctl restart" "$log" || exit 1
+KS_IMAGES_WAITING=()
 again; rc=0; KS_HOLD_RESTARTS=1 ks_stack_tls_reload || rc=$?     # refused while restarts are held: it waits with them
 [[ $rc == 1 && $(cat "$KS_PENDING") == kn-nginx && ${KS_HELD:-0} == 1 ]] && ! grep -q "systemctl restart" "$log"
 # a new configuration, the same way: at once, also while restarts are held
@@ -2118,6 +2197,7 @@ set -euo pipefail
 d=$KS_TMP/vr; mkdir -p "$d/units"; log=$d/log
 touch "$d/units/kiwi-stack-vpn-restart.timer" "$d/units/kiwi-stack-vpn-restart.service"
 ks_unit() { cat >/dev/null; }; ks_enable() { echo "enable $*" >> "$log"; }; ks_disable() { echo "disable $*" >> "$log"; }
+systemctl() { echo "systemctl $*" >> "$log"; }
 KS_SYSTEMD_DIR=$d/units KS_ROLE_DAILY_VPN_RESTART="" KS_ROLE_WEEKLY_UPDATE="" KS_STACK_RUNTIME=podman KS_ROLE=node
 KS_STACK_MODULES=(vpn-client) KS_STACK_VPN_CONTAINER=km-vpn-client KS_STACK_DIR=$d KS_STACK_PREFIX=km
 ks_stack_units
@@ -2148,6 +2228,7 @@ bash -c '
 set -euo pipefail
 . ./lib.sh
 podman() { if [[ $1 == pull ]]; then [[ $3 != bad:* ]]; else return 1; fi; }
+/usr/local/bin/kiwi-stack() { :; }
 ks_image_here() { return 1; }; ks_stack_make_room() { :; }; sleep() { :; }
 KS_STACK_RUNTIME=podman KS_STACK_AUTO_UPDATE=registry KS_STACK_IMAGES=(good:1 bad:1 also:2)
 ks_stack_pull 2>/dev/null
@@ -2341,7 +2422,7 @@ KS_TMP=$tmp bash -c '
 set -euo pipefail
 d=$KS_TMP/leave; mkdir -p "$d/bin" "$d/stack/km-pihole/names"; z=$d/zone.tsv; out=$d/stack/km-pihole/names/zone.hosts
 printf "kiwi-zone\t1\tkiwi\tgate\tgate-b\nA\tm1.kiwi\t-\t-\t-\t10.8.0.6\t10.9.0.6\n" > "$z"
-sed "s|/etc/kiwi-server/stack.env|$d/stack.env|g; s|/etc/kiwi-server/restart-pending|$d/pending|g" kiwi-stack > "$d/kiwi-stack"; chmod +x "$d/kiwi-stack"
+sed "s|/etc/kiwi-server/|$d/|g" kiwi-stack > "$d/kiwi-stack"; chmod +x "$d/kiwi-stack"
 on() { printf "STACK_DIR=%s\nSTACK_PREFIX=km\nSTACK_RUNTIME=podman\nSTACK_SERVICES=\"km-vpn-server km-pihole km-tor\"\nSTACK_UNITS=\nSTACK_DNS_IP=\nSTACK_NAMES_VIEW=\"%s\"\n" "$d/stack" "$1" > "$d/stack.env"; }
 cat > "$d/bin/podman" <<EOF
 #!/bin/bash
@@ -2357,7 +2438,7 @@ printf "#!/bin/bash\necho \"\$2 \${@: -1}\" > %s\n" "$d/ping" > "$d/bin/nsenter"
 off() { [[ $(cat "$d/ping") == "4711 echo $1 > /proc/sys/net/ipv4/icmp_echo_ignore_all" ]] || { echo "its answer to a ping: $(cat "$d/ping")"; exit 1; }; }
 printf "#!/bin/bash\necho \"sleep \$* names \$(sed 1d %s | tr \"\\\\n\" \" \")\" >> %s\n" "$out" "$d/log" > "$d/bin/sleep"
 chmod +x "$d"/bin/*
-export PATH=$d/bin:$PATH KIWI_STACK_LIB=$PWD/lib.sh KS_NAMES_ZONE=$z KS_LEAVING=$d/run/leaving
+export PATH=$d/bin:$PATH KIWI_STACK_LIB=$PWD/lib.sh KS_NAMES_ZONE=$z KS_LEAVING=$d/run/leaving KS_QUADLET_DIR=$d
 ks() { : > "$d/log"; bash "$d/kiwi-stack" "$@"; }
 usual="10.8.0.6 m1.kiwi"; other="10.9.0.6 m1.kiwi 192.0.2.1 _kiwi-leaving.kiwi"       # (gate-b'"'"'s range for phones, which it translates)
 is() { [[ $(sed 1d "$out" | tr "\n" " ") == "$1 " ]] || { echo "the names: $(cat "$out")"; exit 1; }; }
@@ -2376,8 +2457,8 @@ on "one"; [[ -z $(ks leave) && ! -e $d/run/leaving ]]; on "master gate"         
 ks stop >/dev/null 2>&1 || true
 [[ $(grep -n "^sleep 35" "$d/log" | cut -d: -f1) -lt $(grep -n "^systemctl stop" "$d/log" | head -n 1 | cut -d: -f1) ]]; is "$other"; ks stay
 # what waited for the update window: only when the VPN server or the DNS is among it
-echo km-tor > "$d/pending"; ks held >/dev/null 2>&1 || true; ! grep -q "^sleep 35" "$d/log"
-printf "km-tor\nkm-vpn-server\n" > "$d/pending"; ks held >/dev/null 2>&1 || true
+echo km-tor > "$d/restart-pending"; ks held >/dev/null 2>&1 || true; ! grep -q "^sleep 35" "$d/log"
+printf "km-tor\nkm-vpn-server\n" > "$d/restart-pending"; ks held >/dev/null 2>&1 || true
 [[ $(grep -n "^sleep 35" "$d/log" | cut -d: -f1) -lt $(grep -n "^systemctl restart" "$d/log" | head -n 1 | cut -d: -f1) ]]; is "$usual"
 grep -q "^systemctl restart km-tor.service" "$d/log"; grep -q "^systemctl restart km-vpn-server.service" "$d/log"
 # an apply: the same two (ks_stack_leave), and its end (ks_stack_stay)
@@ -2395,7 +2476,7 @@ upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; 
 : > "$d/log"; rm -f "$d/run/leaving"; upd km-vpn-server; [[ ! -s $d/log ]]
 '
 grep -q '^        start)   proxy_start; "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
-[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
+[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; images_said; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
 # a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
 bash -c '
 set -euo pipefail
@@ -2573,7 +2654,9 @@ update: a registry did not answer; again in 0s
 update: a registry did not answer; again in 0s
 (tried again later)
 update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
-exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+not updated yet: db:1
+not updated yet: web:1
+exit 75, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
 -- two containers of one image name; one went back from the image the registry still has
 update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
 kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
@@ -2603,7 +2686,7 @@ kn-a.service|pg:16|true
 kn-b.service|pg:16|true
 update: new images for kn-a kn-b: waiting until they are well
 went back: kn-a p5 unhealthy, p1 restored
-went back: kn-b p5 unhealthy, p1 restored
+kn-b went back already: it runs p1
 kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
 kn-a pg:16 p5 p1 back unhealthy
 kn-b pg:16 p5 p1 back unhealthy
@@ -2666,6 +2749,9 @@ update: kn-web: the registry no longer has web:1, the name its container was mad
 update: new images for kn-web: waiting until they are well
 runs w14, exit 0
 -- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before
+not updated yet: db:1
+not updated yet: web:1.5
+(tried again later)
 exit 125
 -- a full disk, one image at a time: each is checked before its old copy goes
 update: web:1 (for kn-web.service), one at a time: the disk is nearly full
@@ -2799,7 +2885,9 @@ update: a registry did not answer; again in 0s
 update: a registry did not answer; again in 0s
 (tried again later)
 update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
-exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+not updated yet: db:1
+not updated yet: web:1
+exit 75, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
 -- two containers of one image name; one went back from the image the registry still has
 (pulled)
 update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
@@ -2884,6 +2972,7 @@ export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+/usr/local/bin/kiwi-stack() { :; }
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
@@ -2953,7 +3042,7 @@ fake() {
                 "{{.Image}}") echo "$sha$img" ;;
             esac ;;
         "inspect -f") [[ -d $F/c/$4 && $(says1 "$(runs "$4")") != dead ]] && echo running || echo exited ;;   # (docker, verify)
-        "image inspect") img=$(tagged "$5"); [[ -n $img ]] && echo "$sha$img" ;;
+        "image inspect") if [[ -f $F/health/$5 ]]; then img=$5; else img=$(tagged "$5"); fi; [[ -n $img ]] && echo "$sha$img" ;;
         "tag "*) here "$3" "${2#sha256:}" ;;
         "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
@@ -3017,7 +3106,7 @@ echo "-- status"; went_back_said | sed 's/([0-9T:Z-]*)/(WHEN)/'
 echo "-- the next update: the registry still has it"; was=$(life kn-web)
 update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), notes: $(notes | wc -l)"
 echo "-- an apply that pulls it (auto_update off)"; (
-    eval "$(sed -n "/^KS_WENT_BACK=/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
+    eval "$(sed -n "/^KS_WENT_BACK=/p; /^declare -gA KS_PULL_RESULT=/p; /^ks_image_id() {/,/^}/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
     ks_say() { echo ":: $*"; }; KS_STACK_RUNTIME=$STACK_RUNTIME
     podman pull -q web:1; ks_went_back_stays web:1; echo "web:1 is $(tagged web:1)"
     ks_went_back_stays db:1 )
@@ -3529,6 +3618,7 @@ cat > "$tmp/kept.sh" <<'EOF'
 set -euo pipefail
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+wait_for_disks() { :; }
 KS_STARTS_LOCK=$1/run/starts.lock STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-paperless kn-paperless-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$1/none
 from_before() { return 1; }
 wait_well() { :; }
@@ -3585,6 +3675,7 @@ cat > "$tmp/apart.sh" <<'EOF'
 set -euo pipefail
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^profile_up() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^vpn_restart() {/,/^}/p; /^vpn_restart_docker() {/,/^}/p; /^ready() {/,/^}/p; /^lease() {/,/^}/p" kiwi-stack)"
+wait_for_disks() { :; }
 KS_STARTS_LOCK=$1/run/starts.lock STACK_DIR=$1 STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-loader" KS_CHECK_LIMIT=1; mkdir -p "$1/kiwi/backup/not-back"
 proxy_now() { :; }
 docker() {
@@ -3750,6 +3841,8 @@ cat > "$D/starts.sh" <<'EOF'
 set -euo pipefail
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^docker_state() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p" kiwi-stack)"
+# checked_no runs the command in another shell. Both it and the timeout check use this checkout.
+eval "$(declare -f checked_no | sed "s|/usr/local/bin/kiwi-stack|$PWD/kiwi-stack|g")"
 D=$1; export KS_FSTAB=$D/fstab KS_MOUNTINFO=$D/table KS_PROC=$D/proc PATH=$D/bin:$PATH
 KS_STARTS_LOCK=$D/starts.lock STACK_DIR=$D/stack STACK_RUNTIME=docker STACK_SERVICES="kn-web kn-app kn-net" KS_CHECK_LIMIT=1
 wait_for_disks() { echo "waits for: $*"; }
@@ -3817,7 +3910,7 @@ printf '%s\n' "$root" "$disk" > "$D/table"
 want="waits for: 
 kiwi-stack: kn-app is left as it runs: no answer whether its disk is mounted
 docker up --detach --remove-orphans kn-web kn-net"
-got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted /x; sleep 30")
+got=$(starts CHECK="$PWD/kiwi-stack mounted /x; sleep 30")
 [[ $(sort <<<"$got") == "$(sort <<<"$want")" ]] || { echo "no answer whether its disk is mounted:"; echo "$got"; exit 1; }
 got=$(starts CHECK="sleep 30")
 [[ $got == *"docker rm --stop --force kn-app kn-net"* ]] || { echo "another check without an answer:"; echo "$got"; exit 1; }
@@ -3836,9 +3929,9 @@ sed -i '$d' "$D/fstab"
 # an app that needs two disks waits for both: the first one alone starts nothing, and nobody waited for the second. The disks are
 # asked for before the look at what may start: one that comes between the two starts nothing either, but for the wait
 printf '%s\n' "LABEL=two $D/two auto nofail 0 2" "LABEL=below $D/real/data/app/below auto nofail 0 2" >> "$D/fstab"; echo "$root" > "$D/table"
-got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x $D/link/data/app")
+got=$(starts CHECK="$PWD/kiwi-stack mounted $D/two/x $D/link/data/app")
 [[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "an app that needs more than one disk:"; echo "$got"; exit 1; }
-got=$(starts CHECK="/usr/local/bin/kiwi-stack mounted $D/two/x && true && /usr/local/bin/kiwi-stack mounted $D/link/data/app")
+got=$(starts CHECK="$PWD/kiwi-stack mounted $D/two/x && true && $PWD/kiwi-stack mounted $D/link/data/app")
 [[ $got == "waits for: $D/real/data $D/real/data/app/below $D/two"$'\n'* ]] || { echo "two looks at disks in one check:"; echo "$got"; exit 1; }
 sed -i '$d' "$D/fstab"; sed -i '$d' "$D/fstab"
 # the wait for a disk: once one is there what waited starts, with the stack's own service where that is down
@@ -4188,4 +4281,5 @@ echo 192.168.9.8 > "$D/there"; [[ $(says named) == DIRECT && $(says detect) == D
 echo 192.168.9.7 > "$D/there"; echo "cache.yuzu.internal 192.168.9.7 away" > "$D/near"; [[ $(says named) == DIRECT ]]
 rm "$D/near"; [[ $(says named) == DIRECT ]]
 
+if [[ -s $tmp/unexpected ]]; then echo "missing stand-in:"; sort -u "$tmp/unexpected"; exit 1; fi
 echo "kiwi-stack checks: ok"
