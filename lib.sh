@@ -527,8 +527,45 @@ ks_fw_list() { # sources|ports ZONE runtime|permanent   — one per line: 10.9.0
     local perm=(); [[ $where == permanent ]] && perm=(--permanent)
     { firewall-cmd "${perm[@]}" --zone="$zone" --list-"$what" 2>/dev/null || true; } | tr ' ' '\n' | { grep . || true; }
 }
+ks_ufw_ports() {
+    # ufw keeps the comment with the rule across boots. A separate list could get out of step with it
+    # when an apply breaks off, or someone replaces a rule with one of their own for the same port.
+    local file=$KS_STATE_DIR/ufw-id tag rules cmd action p rest service have=" " want=" " managed=()
+    if [[ ! -s $file ]]; then
+        cat /proc/sys/kernel/random/uuid > "$file.tmp"
+        ks_replace "$file.tmp" "$file"
+    fi
+    read -r tag < "$file" || return 1
+    tag="kiwi-stack $tag"
+    rules=$(ufw show added) || return 1
+    while read -r cmd action p rest; do
+        [[ $cmd == ufw && $action != route ]] || continue
+        # A plain allow replaces even a deny or another person's comment. ufw shows a rule for
+        # everyone in short form, with log or log-all before the port when it logs.
+        if [[ $action == allow && $rest == "comment '$tag'" ]]; then managed+=("$p"); fi
+        if [[ $p == log || $p == log-all ]]; then p=${rest%% *}; fi
+        have+="$p "
+    done <<<"$rules"
+    for p in "$@"; do
+        p=${p/-/:}      # ufw spells a range a:b
+        # ufw lists ssh as 22/tcp, and a name for both protocols as just the number.
+        if [[ $p == [[:alpha:]]* ]] && read -r _ service _ < <(getent services "$p"); then
+            if [[ $p != */* ]] && getent services "$p/tcp" "$p/udp" >/dev/null; then service=${service%/*}; fi
+            p=$service
+        fi
+        want+="$p "
+        [[ $have == *" $p "* ]] && continue
+        ufw allow "$p" comment "$tag" >/dev/null
+        have+="$p "
+    done
+    for p in "${managed[@]}"; do
+        # Without the comment a delete would take a replacement too, also one for IPv6 alone.
+        [[ $want == *" $p "* ]] || ufw delete allow "$p" comment "$tag" >/dev/null
+    done
+}
 ks_firewall_open() { # PORT/PROTO...
     if systemctl is-active -q firewalld 2>/dev/null; then
+        (( $# )) || return 0
         # Each port into the permanent and the running configuration, and no reload: a reload
         # throws away what only the running one holds, and that was the stack network netavark
         # made a trusted source when the stack started. The containers stayed up and could no
@@ -544,9 +581,8 @@ ks_firewall_open() { # PORT/PROTO...
             [[ $kept == *" $p "* ]] || firewall-cmd -q --permanent --add-port="$p"
             [[ $now == *" $p "* ]] || firewall-cmd -q --add-port="$p"
         done
-    elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-        local p
-        for p in "$@"; do ufw allow "${p/-/:}" >/dev/null; done   # ufw spells a range a:b
+    elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
+        ks_ufw_ports "$@"
     fi
 }
 
@@ -3719,7 +3755,7 @@ ks_stack_apply() {
                 ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
         "$step"; ks_took "$step"
     done
-    if [[ ${#KS_STACK_PORTS[@]} -gt 0 ]]; then
+    if [[ ${#KS_STACK_PORTS[@]} -gt 0 || -s $KS_STATE_DIR/ufw-id ]]; then
         ks_firewall_open "${KS_STACK_PORTS[@]}"; ks_took ks_firewall_open
     fi
     ks_reload all; ks_took "systemctl daemon-reload"

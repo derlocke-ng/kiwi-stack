@@ -46,6 +46,9 @@ Everything it does is written to `/var/log/kiwi-server-role.log`.
 6. **Itself.** It installs the `kiwi-stack` command and its library, and
    writes `/etc/kiwi-server/stack.env`, which the command reads later.
 7. **The firewall.** It opens the stack's ports in firewalld or ufw.
+   In ufw, kiwi-stack marks each rule it adds with a comment. When the last
+   app using a port goes, the next apply removes that rule. Rules you added
+   yourself stay, even on the same port.
 8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
    first when it changed, before any container is started or made anew. Then the
    apply fetches every image, with retries. An image that an
