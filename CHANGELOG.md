@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11.1 — An update is taken back only when every container could be looked at
+
+- An update is taken back only when every container of the machine could be looked at. When the container engine gave no answer, that counted as nobody else using the image, and its name went back to the old one.
+- On a nearly full disk an app whose image another image name keeps is no longer stopped to make room: stopping it would free nothing.
+- An app that still runs on its old image because the last try had no room is tried again.
+- The files that the stack writes are readable for root only from the first byte on.
+
 ## 0.11.0 — An update says which images wait, and a full disk no longer stops the VPN
 
 - An update that has to wait for an image names each one (`not updated yet: IMAGE`) and ends with exit code 75. It tries again in six hours. An apply says the same and ends with 76. The running app keeps its image meanwhile.
