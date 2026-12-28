@@ -17,7 +17,7 @@ for tool in podman docker systemctl systemd-run; do
     chmod +x "$tmp/bin/$tool"
 done
 export PATH="$tmp/bin:$PATH"
-(cd tests && python3 -m unittest test_stack test_ufw test_usage)
+(cd tests && python3 -m unittest test_stack test_ufw test_usage test_go_back)
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
 export KS_DISKS_SH=$tmp/disks.sh KS_FSTAB=$tmp/fstab-none
@@ -665,11 +665,11 @@ podman() {
         "image inspect") case "$4 $5" in
             *Size*) echo 190000000 ;;
             *RepoDigests*) echo docker.io/library/photos@sha256:0ld ;;
-            *photos:1-alpine) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
+            *photos:1-alpine) if (( ${same:-0} )); then echo sha256:333333333333; else echo 1111111111111111111111111111111111111111111111111111111111111111; fi ;;
             *photos:keep) echo sha256:333333333333 ;;
             *pihole*) echo 2222222222222222222222222222222222222222222222222222222222222222 ;;
             *) return 1 ;; esac ;;
-        "image exists") [[ $3 != *alpine ]] ;;
+        "image exists") [[ $3 != *alpine ]] || (( ${same:-0} )) ;;
         "manifest inspect") echo "ask $3" >> "$log"; if [[ $3 == *@sha256:* ]]; then echo "$fits"; else echo "$reply"; fi; (( registry )) ;;
         "pull -q") echo "podman $*" >> "$log"; (( pulls )) || [[ $3 == *@sha256:0ld ]] ;;
         "ps -a") if [[ $4 == *Image}}* ]]; then echo "km-photos 333333333333 docker.io/library/photos:1"
@@ -731,8 +731,17 @@ tag=0
 KS_STACK_IMAGES+=(photos:keep)
 reply=""
 room
-if grep -q "podman rmi 333333333333" "$log"; then exit 1; fi
-grep -qx "podman tag 333333333333 docker.io/library/photos:1-alpine" "$log"
+if grep -q "podman rmi\|systemctl" "$log"; then echo "stopped an app that would give no room" >&2; exit 1; fi
+grep -q "km-photos keeps its image until there is room" "$log.said"
+KS_STACK_IMAGES=("${KS_STACK_IMAGES[@]:0:2}")
+# The try before had no room, and the new name leads to the image it runs: this one makes room again
+reply=$fits pulls=1 same=1
+room
+if grep -q "systemctl" "$log"; then echo "a name that is no retry made room" >&2; exit 1; fi
+echo docker.io/library/photos:1-alpine > "$Q/pull-pending"
+room
+grep -qx "systemctl stop km-photos.service" "$log"
+rm "$Q/pull-pending"; same=0
 df() { printf "Use%%\n 50%%\n"; }; pulls=1
 room
 [[ ! -s $log ]]                              # room enough: nothing stops
