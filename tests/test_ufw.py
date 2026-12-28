@@ -126,7 +126,19 @@ firewall-cmd() { echo "$*" >> firewall; }
 getent() {
     echo "$*" >> lookups
     [[ $LC_ALL == C ]] || return 1
-    command getent "$@"
+    # The same names everywhere: http-alt is tcp alone on Debian 13, tcp and udp on others.
+    shift
+    local n rc=0        # (getent says 2 as soon as one of them is unknown)
+    for n in "$@"; do
+        case $n in
+            ssh|ssh/tcp) echo "ssh 22/tcp" ;;
+            domain|domain/tcp) echo "domain 53/tcp" ;;
+            domain/udp) echo "domain 53/udp" ;;
+            http-alt|http-alt/tcp) echo "http-alt 8080/tcp webcache" ;;
+            *) rc=2 ;;
+        esac
+    done
+    return $rc
 }
 ufw() {
     [[ $1 == status && $LC_ALL == C ]] || return 1
