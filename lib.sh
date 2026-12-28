@@ -2404,7 +2404,7 @@ ks_app_unit() { # here|bundle RUNTIME DIR SERVICE: what makes this container, in
         *) ks_content stack/docker-compose.yml | ks_compose_part "$4" ;;
     esac || true
 }
-ks_unit_image() { sed -n -e 's/^Image=//p' -e 's/^    image: //p' | tr -d "\"'" | head -n 1 || true; }      # (of ks_app_unit, on stdin)
+ks_unit_image() { sed -n -e 's/^Image=//p' -e 's/^    image: //p' | tr -d "\"'" | sed -n 1p || true; }      # (of ks_app_unit, on stdin; to its end: ks_content writes it)
 ks_image_id() { # RUNTIME IMAGE: "" when it is not on this machine
     local id
     id=$("$1" image inspect --format '{{.Id}}' "$2" 2>/dev/null | head -n 1) || true
@@ -2677,7 +2677,8 @@ ks_stack_unpack() {
     local dd=$KS_STACK_DIR u=$KS_STACK_USER d entry rel mode unit old_rt='' old_dir='' old_services='' svc keep moved=0 gone
     # the disk the stack's own folder lies on, when it is not mounted: what is written there now is hidden once it is, and the
     # machine says it has what it has not. This release's own look at the disks, the installed one may be older
-    if gone=$(ks_content kiwi-stack | bash -s -- mounted --above "$dd" 2>&1) || [[ $gone != *" is not mounted" ]]; then :; else
+    # (the rest of the text is read too: a reader that stops early makes base64 say "Broken pipe" in the log)
+    if gone=$(ks_content kiwi-stack | { bash -s -- mounted --above "$dd" 2>&1; rc=$?; cat >/dev/null; exit "$rc"; }) || [[ $gone != *" is not mounted" ]]; then :; else
         ks_die "${gone#kiwi-stack: }, and the stack lies on it ($dd): nothing of the stack was changed. Mount the disk and apply again"
     fi
     if [[ -f $KS_STACK_ENV ]]; then
@@ -2734,7 +2735,7 @@ ks_stack_unpack() {
     ks_stack_drop_old "$dd"
     for unit in "${KS_STACK_UNITS[@]}"; do
         # (a part's own calendar timer, the backup's or the VPN client's, does not start at once for another time either)
-        if [[ $unit == *.timer ]] && ks_content "unit/$unit" | grep -qi '^OnCalendar='; then ks_content "unit/$unit" | ks_timer "$unit"
+        if [[ $unit == *.timer ]] && ks_content "unit/$unit" | grep -i '^OnCalendar=' >/dev/null; then ks_content "unit/$unit" | ks_timer "$unit"
         else ks_file "unit/$unit" "$KS_SYSTEMD_DIR/$unit" 0644; fi
     done
     if [[ $KS_STACK_RUNTIME == podman ]]; then
@@ -3985,7 +3986,7 @@ ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a r
     [[ -f $dir/stack.sh ]] || ks_die "$dir is not a stack bundle (no stack.sh) — kiwi-modules render writes one"
     KS_BUNDLE_DIR=$(readlink -f "$dir")
     ks_bundle_known "$KS_BUNDLE_DIR/stack.sh"
-    if ! ks_apply_locked "$lock"; then
+    if command -v flock >/dev/null 2>&1 && ! ks_apply_locked "$lock"; then
         exec 8>>"$lock"
         if ! flock -n 8; then
             echo "kiwi-stack: waiting for another apply or update to finish" >&2

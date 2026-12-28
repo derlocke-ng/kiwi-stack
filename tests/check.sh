@@ -7,7 +7,7 @@ shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh te
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
-(cd tests && python3 -m unittest test_stack)
+(cd tests && python3 -m unittest test_stack test_ufw test_usage)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
