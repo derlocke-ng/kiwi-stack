@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# The exit and last line an update over SSH gives its caller, after the machine has taken its names back.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+export KS_NOT_UPDATED=$d/not-updated KS_POSTPONED=$d/postponed KS_WENT_BACK=$d/went-back KS_APPLY_LOCK=$d/lock KS_UPDATE_WAITS="0 0"
+export KS_QUADLET_DIR=$d KS_PENDING=$d/restart-pending KS_APPLIED=$d/applied
+{
+    echo '#!/usr/bin/env bash'
+    echo 'set -euo pipefail; if [[ $1 == stay ]]; then echo stay; exit; fi'
+    sed -n '/^# The health checks of the containers/,/^# (the end of the health part)/p; /^KS_UPDATE_WAITS=/,/^update_verb() {/p' kiwi-stack | sed '$d'
+    sed -n '/^update_verb() {/,/^}/p' kiwi-stack
+    cat <<'RUN'
+d=${KS_APPLY_LOCK%/*}
+STACK_RUNTIME=podman STACK_SERVICES="a b c" STACK_DIR=$d
+backup_first() { echo backup; }
+old_images() { echo "$*" >> "$d/cleanup"; OLD_GONE=0; }
+tight() { [[ $mode != bulk && $mode != flaky ]]; }
+leave_first() { :; }; mesh_route() { :; }; logger() { :; }; sleep() { :; }
+systemd-run() { echo retry >> "$d/retry"; }
+systemctl() { if [[ $1 == restart ]]; then echo "$2" >> "$d/actions"; cp "$d/${2%.service}:1" "$d/${2%.service}"; fi; }
+wait_well() { :; }
+if [[ $mode == docker ]]; then
+    STACK_RUNTIME=docker
+    docker() { podman "$@"; }
+    compose() {
+        if [[ $1 == config ]]; then printf '%s\n' a:1 b:1 c:1; return 0; fi
+        echo new > "$d/a:1"; echo "dial tcp: connection refused" >&2; return 1
+    }
+    up_all() { echo up >> "$d/actions"; }
+fi
+podman() {
+    case "$1 $2" in
+        "container inspect") case $4 in
+            *State.Status*) echo "running|healthy||$5|100||" ;;
+            *'|'*) echo "$(cat "$d/$5")|$5:1|true" ;;
+            *) cat "$d/$5" ;;
+        esac ;;
+        "image inspect") cat "$d/$5" ;;
+        "auto-update --dry-run")
+            echo "a.service a:1 pending"; echo "c.service c:1 false"
+            if [[ $mode == plan ]]; then echo "429 Too Many Requests" >&2; return 125; fi
+            echo "b.service b:1 pending" ;;
+        "auto-update --format")
+            if [[ $mode == flaky ]]; then
+                if [[ ! -e $d/first ]]; then touch "$d/first"; echo "b.service|b:1|failed"; echo "dial tcp: connection refused" >&2; return 125; fi
+                echo "b.service|b:1|false"; return 0
+            fi
+            echo "a.service|a:1|true"; echo new > "$d/a"; echo new > "$d/a:1"
+            echo "c.service|c:1|false"; echo "b.service|b:1|failed"
+            echo "Error: no space left on device" >&2; return 125 ;;
+        "pull -q")
+            echo "$3" >> "$d/pulls"
+            if [[ $3 == b:1 && ! -e $d/back ]]; then echo "network is unreachable" >&2; return 125; fi
+            echo new > "$d/$3" ;;
+        "tag "*) echo "tag $2 $3" >> "$d/actions"; echo "$2" > "$d/$3" ;;
+        "rmi "*) echo "removed $2" >> "$d/actions" ;;
+    esac
+}
+RUN
+    sed -n '/^if \[\[ \$STACK_RUNTIME == podman \]\]; then$/,$p' kiwi-stack
+} > "$d/stack"
+chmod +x "$d/stack"
+reset_stack() {
+    for name in a b c a:1 b:1 c:1 old; do echo old > "$d/$name"; done
+    : > "$d/actions"; : > "$d/cleanup"; : > "$d/retry"; : > "$KS_WENT_BACK"
+}
+run() { rc=0; mode=$1 "$d/stack" update "${@:2}" > "$d/out" 2>&1 || rc=$?; last=$(tail -1 "$d/out"); }
+bad() { echo "$1 (exit $rc)"; cat "$d/out" "$d/actions"; exit 1; }
+pulls() {
+    reset_stack; run single
+    [[ $rc == 75 && $last == "images: a:1=new b:1=network c:1=current" ]] || bad "partial pull"
+    grep -qx 'not updated yet: b:1' "$d/out"
+    [[ $(cat "$d/actions") == a.service && $(cat "$d/b") == old && $(cat "$KS_NOT_UPDATED") == b:1 && $(cat "$d/retry") == retry ]]
+    touch "$d/back"; run single
+    [[ $rc == 0 && ! -e $KS_NOT_UPDATED && $(cat "$d/b") == new && $last == "images: a:1=current b:1=new c:1=current" ]] || bad "retry"
+    reset_stack; run plan
+    [[ $rc == 75 && -s $KS_POSTPONED && ! -s $d/actions && $last == "images: a:1=rate-limit b:1=rate-limit c:1=current" ]] || bad "cut-off plan"
+    reset_stack; run bulk
+    [[ $rc == 125 && $last == "images: a:1=new b:1=no-space c:1=current" && $(cat "$d/cleanup") == room && -s $d/retry ]] || bad "bulk pull"
+    reset_stack; run flaky
+    [[ $rc == 0 && $last == "images: b:1=current" && ! -e $KS_NOT_UPDATED && ! -s $d/retry ]] || bad "the registry came back"
+    reset_stack; run docker
+    [[ $rc == 75 && $last == "images: a:1=fetched-network b:1=network c:1=network" && ! -s $d/actions && $(cat "$d/a") == old ]] || bad "compose pull cut short"
+}
+rollback() {
+    reset_stack; echo "a a:1 broken old when kept unhealthy" > "$KS_WENT_BACK"
+    run single --go-back a
+    [[ $rc == 0 && $last == stay && ! -s $d/actions ]] && grep -q 'went back already' "$d/out" || bad "already on the earlier image"
+    echo broken > "$d/a"; echo "a a:1 broken old when moved unhealthy" > "$KS_WENT_BACK"
+    run single --go-back a
+    [[ $rc == 0 && $(cat "$d/a") == old && $(cut -d' ' -f3,4 "$KS_WENT_BACK") == "broken old" ]] || bad "the name already points at the earlier image"
+    for target in broken gone; do
+        reset_stack; echo broken > "$d/a"; echo broken > "$d/a:1"; echo broken > "$d/broken"
+        echo "a a:1 broken $target when kept unhealthy" > "$KS_WENT_BACK"; cp "$KS_WENT_BACK" "$d/before"
+        run single --go-back a
+        [[ $rc == 1 && ! -s $d/actions ]] && cmp "$d/before" "$KS_WENT_BACK" || bad "cannot restore $target"
+    done
+    reset_stack; echo broken > "$d/a"; echo broken > "$d/a:1"; echo "a a:1 broken old when back unhealthy" > "$KS_WENT_BACK"
+    run single --go-back a
+    [[ $rc == 0 && $(cat "$d/a") == old ]] || bad "the note alone does not say what runs"
+}
+# shellcheck disable=SC2034   # the role settings are read by lib.sh
+apply_images() {
+    . ./lib.sh
+    KS_STACK_RUNTIME=podman KS_STACK_AUTO_UPDATE=off KS_STACK_IMAGES=(a:1 b:1 c:1) KS_STACK_SERVICES=(a b c)
+    KS_STACK=1 KS_STACK_USER=app KS_STACK_MODULES=(app) KS_STACK_PORTS=() KS_STACK_URLS=() KS_STACK_DIR=$d KS_STACK_UNITS=()
+    for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_stack_install_cli ks_cache_near \
+                ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before \
+                ks_stack_make_room ks_stack_units ks_enable ks_stack_names_now ks_stack_tls_reload ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after \
+                ks_stack_old_images ks_stack_leave ks_mesh_route_again sync sleep /usr/local/bin/kiwi-stack; do eval "$step() { :; }"; done
+    systemctl() { if [[ $1 == restart ]]; then echo "$2" >> "$d/actions"; fi; }
+    podman() {
+        case "$1 $2" in
+            "pull -q") echo "$3" >> "$d/pulls"; [[ $3 != b:1 || -f $d/available ]] || { echo "429 Too Many Requests" >&2; return 125; }; echo new > "$d/$3" ;;
+            "image exists") [[ -s $d/$3 ]] ;;
+            "image inspect"|"container inspect") cat "$d/$5" ;;
+        esac
+    }
+    reset_stack; : > "$d/pulls"
+    for name in a b c; do echo "Image=$name:1" > "$d/$name.container"; done
+    rc=0
+    echo b > "$KS_PENDING"
+    (ks_ask_newer b:1; ks_stack_apply) > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 76 && $(grep -c ^b "$d/pulls") == 3 && $(cat "$d/c:1") == new ]] || bad "an early pull that kept a copy"
+    grep -qx 'not updated yet: b:1' "$d/out"
+    [[ $(tail -1 "$d/out") == "images: a:1=new b:1=rate-limit c:1=new" ]] || bad "apply result"
+    [[ $(cat "$d/pull-pending") == b:1 && $(cat "$d/actions") == $'a.service\nc.service' && $(cat "$KS_PENDING") == b ]]
+    # A name given to a local copy must be asked for again even when an apply normally leaves local images alone.
+    touch "$d/available"; : > "$d/actions"; : > "$d/pulls"; : > "$KS_PENDING"
+    (KS_STACK_AUTO_UPDATE=registry; ks_stack_apply; ks_stack_waits) > "$d/out" 2>&1
+    [[ ! -e $d/pull-pending && $(cat "$d/pulls") == b:1 && $(cat "$d/actions") == b.service ]] || bad "apply retry"
+    [[ $(tail -1 "$d/out") == "images: a:1=here b:1=new c:1=here" ]] || bad "retry results"
+}
+pulls
+rollback
+apply_images

@@ -21,7 +21,7 @@ ks_die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 # an apply that did all it had to and finds something not up at its end: an exit of its own, so that who asked for an
 # update too goes on with it (a newer image may be what that container needs)
 KS_NOT_UP=76
-ks_not_up() { printf 'error: %s\n' "$*" >&2; exit "$KS_NOT_UP"; }
+ks_not_up() { printf 'error: %s\n' "$*" >&2; ks_images_said; exit "$KS_NOT_UP"; }
 ks_fail() { # EXIT LINE COMMAND — the ERR trap: say where it stopped and leave a marker status can show
     local rc=$1 line=$2 cmd=$3 fn=${FUNCNAME[1]:-main}
     # KS_STEP is the last thing ks_say announced, which may be an earlier step; the
@@ -1785,6 +1785,12 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
+    if [[ -s ${KS_PENDING%/*}/pull-pending ]]; then
+        for svc in "${KS_STACK_SERVICES[@]}"; do
+            img=$(ks_app_unit here podman "$KS_STACK_DIR" "$svc" | ks_unit_image) || continue
+            if ks_retry_image "$img" && [[ " ${noted[*]} " != *" $svc "* ]]; then noted+=("$svc"); fi
+        done
+    fi
     # (with auto_update off an apply is how images change: a container whose name stands for a newer one by now restarts too,
     # but not one of an app that waits for its backup)
     [[ $KS_STACK_RUNTIME != podman || ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] || for svc in "${KS_STACK_SERVICES[@]}"; do
@@ -2452,6 +2458,9 @@ KS_WAITS=()             # "APP|WHY": the apps that wait for a backup of theirs t
 KS_WAITS_DISK=" "       # those of them whose data's disk is not mounted: they are down, and that fails no apply
 KS_KEPT=()              # their containers
 KS_KEPT_DUE=()          # those of them an earlier apply left to restart: due again once the app goes on
+declare -gA KS_PULL_RESULT=()
+KS_PULL_LINE=
+KS_PULL_WAIT=()         # also when this machine has a copy, or gave an earlier image the new name
 KS_ASKED=()             # images whose newer copy was asked for before the files (ks_stack_pull leaves them)
 declare -gA KS_RAN=()   # container -> "ID NAME" of the image it runs, or would start from
 KS_WAITING=${KS_WAITING:-/etc/kiwi-server/backup-waits}         # "APP SINCE WHY": for kiwi-stack status
@@ -2480,8 +2489,10 @@ ks_same_name() { [[ ${1#docker.io/} == "${2#docker.io/}" || ${1#docker.io/librar
 
 # With auto_update off an apply brings newer images under the same names (ks_stack_pull). Those of an app with a backup are
 # asked for before the files are written: whether it gets a new version is known then
+ks_retry_image() { grep -qsxF -- "$1" "${KS_PENDING%/*}/pull-pending"; }
 ks_ask_newer() { # IMAGE
-    [[ ${KS_STACK_AUTO_UPDATE:-registry} != registry && ${KS_STACK_ONLY:-0} != 1 && " ${KS_ASKED[*]} " != *" $1 "* ]] || return 0
+    [[ ${KS_STACK_ONLY:-0} != 1 && " ${KS_ASKED[*]} " != *" $1 "* ]] || return 0
+    [[ ${KS_STACK_AUTO_UPDATE:-registry} != registry ]] || ks_retry_image "$1" || return 0
     KS_ASKED+=("$1")
     if ks_pull_image "$1"; then ks_went_back_stays "$1"; else ks_warn "cannot pull $1: going on with the copy this machine has"; fi
 }
@@ -2502,7 +2513,7 @@ ks_gets_newer() { # RUNTIME DIR SERVICE: does this container come back on anothe
         ks_ask_newer "$want"; now=$(ks_image_id "$rt" "$want")
         [[ -z $id || $now != "$id" ]] || return 1                           # the image it runs, whatever it is called
         # (the same name, and auto_update on: only kiwi-stack update brings a newer one, after a backup of its own)
-        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ks_same_name "$name" "$want"; then return 1; fi
+        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ks_same_name "$name" "$want" && ! ks_retry_image "$want"; then return 1; fi
     fi
     ks_say "$svc gets another image: $name${id:+ (${id:0:12})} goes, $want${now:+ (${now:0:12})} comes"
 }
@@ -2570,6 +2581,7 @@ ks_waits_said() { # [WORDS BEFORE]
 ks_stack_waits() { # the end of an apply that left an app on its version (one that found more wrong names it with that)
     local said; said=$(ks_waits_said)
     [[ -z $said ]] || ks_not_up "$said"
+    ks_images_said
 }
 
 # KS_STACK_APPS says what of the bundle is each app's: "APP|its containers|its files|its host units"; stack.env keeps the last
@@ -2607,6 +2619,7 @@ ks_stack_keep_app() { # APP CONTAINER...   — the containers as the backup know
         img=$(ks_app_unit here "$KS_STACK_RUNTIME" "$KS_STACK_DIR" "$svc" | ks_unit_image)
         [[ -n $img ]] || continue
         names+=("$img")
+        if [[ ${KS_PULL_RESULT[$img]:-} == new ]]; then KS_PULL_RESULT[$img]=backup; fi
         read -r i e <<<"${KS_RAN[$svc]:-}" || true
         [[ -n $i && $i != - ]] || continue
         if ks_same_name "$e" "$img"; then
@@ -3173,7 +3186,7 @@ ks_earlier_image() { # IMAGE   — it cannot be pulled, and no copy is here: wha
 ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images this machine lacks
     # A changed image (nginx:1 to nginx:1-alpine) is pulled while the container still holds the
     # old one: on a master in RAM (crumble, 19 Nov 2026: 55 MB free) the pull fails. A container
-    # whose image the stack no longer names is stopped and goes, with its image, before the pull;
+    # already stopped whose image the stack no longer names goes, with its image, before the pull;
     # the units bring it back on the new one a moment later.
     # Only where both do not fit, and only when the registry has the new one now: it took the running
     # image of a machine whose registry was away, and the app, or the network, was gone (a review, 20 Dec
@@ -3222,7 +3235,9 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
                 ks_warn "the disk is ${use}% full: $name keeps its image until $want is here"
                 continue ;;
         esac
-        ks_say "the disk is ${use}% full: $name stops for a moment, its old image makes room for the new one"
+        # A manifest is no promise the layers will come. Never take a running app down to find out.
+        [[ $(podman container inspect -f '{{.State.Running}}' "$name" 2>/dev/null) == false ]] || continue
+        ks_say "the disk is ${use}% full: $name is stopped, its old image makes room for the new one"
         # its unit first, so that systemd does not bring it back on the old image meanwhile
         systemctl stop "$name.service" >/dev/null 2>&1 || podman stop -t 20 "$name" >/dev/null 2>&1 || true
         podman rm -f "$name" >/dev/null 2>&1 || true
@@ -3256,9 +3271,12 @@ ks_went_back_stays() { # IMAGE   — just pulled
         if [[ $KS_STACK_RUNTIME == podman ]]; then now=$(podman image inspect -f '{{.Id}}' "$1" 2>/dev/null || true)
         else now=$(docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true); fi
         [[ ${now#sha256:} == "$bad" ]] || continue
-        if { [[ $KS_STACK_RUNTIME == podman ]] && podman tag "$old" "$1" 2>/dev/null; } \
-           || { [[ $KS_STACK_RUNTIME == docker ]] && docker tag "$old" "$1" 2>/dev/null; }; then
+        if [[ $bad != "$old" && -n $old && $(ks_image_id "$KS_STACK_RUNTIME" "$old") == "$old" ]] && "$KS_STACK_RUNTIME" tag "$old" "$1" 2>/dev/null; then
+            KS_PULL_RESULT[$1]=held
             ks_say "  $1 stays at ${old:0:12}: ${bad:0:12} went back when $name was updated (kiwi-stack status)"
+        else
+            KS_PULL_RESULT[$1]=unavailable
+            ks_warn "$name: the earlier image cannot be put back"
         fi
     done < "$KS_WENT_BACK"
     return 0
@@ -3338,21 +3356,28 @@ ks_or_missing() { # MESSAGE   — a step failed: with an image that could not be
 
 KS_ROOM_MADE=0           # an image found no room in this run, and the earlier images went
 ks_pull_image() { # IMAGE: three tries
-    local n ok said
+    local n ok said before
+    before=$(ks_image_id "$KS_STACK_RUNTIME" "$1")
     for n in 1 2 3; do
         said=$("$KS_STACK_RUNTIME" pull -q "$1" 2>&1 >/dev/null) && ok=1 || ok=0
         [[ -z $said ]] || printf '%s\n' "$said" >&2
-        (( ! ok )) || return 0
+        (( ! ok )) || break
+        if grep -qiE 'no space left on device|disk quota exceeded' <<<"$said"; then KS_PULL_RESULT[$1]="no-space"
+        elif grep -qiE '(^|[^[:alnum:]])429([^[:alnum:]]|$)|too ?many ?requests|rate limit|pull limit' <<<"$said"; then KS_PULL_RESULT[$1]="rate-limit"
+        elif grep -qiE 'pinging container registry|dial tcp|i/o timeout|connection refused|no such host|TLS handshake timeout|503 Service|502 Bad Gateway|connection reset|network is unreachable|no route to host|temporary failure in name resolution|connection timed out' <<<"$said"; then KS_PULL_RESULT[$1]=network
+        else KS_PULL_RESULT[$1]=failed; fi
         # no room: the images the containers ran before go, however full the disk is, and at once again when some went
-        if (( ! KS_ROOM_MADE )) && grep -qiE 'no space left on device|disk quota exceeded' <<<"$said"; then
+        if (( ! KS_ROOM_MADE )) && [[ ${KS_PULL_RESULT[$1]} == no-space ]]; then
             KS_ROOM_MADE=1; said=$(/usr/local/bin/kiwi-stack old-images room 2>&1 </dev/null) || true
             [[ -z $said ]] || printf '%s\n' "$said"
-            if [[ $said == *"old image(s) removed"* ]]; then "$KS_STACK_RUNTIME" pull -q "$1" >/dev/null && return 0; fi
+            if [[ $said == *"old image(s) removed"* ]] && "$KS_STACK_RUNTIME" pull -q "$1" >/dev/null; then ok=1; break; fi
         fi
         ks_warn "pull of $1 failed (try $n of 3)"; sleep $((n * 10))
     done
-    return 1
+    (( ok )) || return 1
+    if [[ -n $before && $(ks_image_id "$KS_STACK_RUNTIME" "$1") == "$before" ]]; then KS_PULL_RESULT[$1]=current; else KS_PULL_RESULT[$1]=new; fi
 }
+ks_images_said() { [[ -z $KS_PULL_LINE ]] || echo "$KS_PULL_LINE"; }
 ks_stack_pull() {
     # Every image before the first start, one after the other with retries and a
     # visible name: a target that starts a dozen cold pulls at once on a home
@@ -3365,7 +3390,8 @@ ks_stack_pull() {
     KS_PULL_MISSING=()
     [[ ${#KS_STACK_IMAGES[@]} -gt 0 ]] || return 0
     for img in "${KS_STACK_IMAGES[@]}"; do
-        if [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry || " ${KS_ASKED[*]} " == *" $img "* ]] && ks_image_here "$img"; then
+        if { [[ " ${KS_ASKED[*]} " == *" $img "* ]] || { [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ! ks_retry_image "$img"; }; } && ks_image_here "$img"; then
+            KS_PULL_RESULT[$img]=${KS_PULL_RESULT[$img]:-here}
             continue
         fi
         want+=("$img")
@@ -3400,6 +3426,31 @@ ks_stack_pull() {
         ks_say "  $img"
         ks_went_back_stays "$img"
     done
+}
+
+# Keep the names across applies: a tag made by ks_earlier_image looks just like a successful pull on the next run.
+# An app that needs a backup must be asked about that image before its files change, as with auto_update off.
+ks_pull_waits() {
+    local img svc pending=${KS_PENDING%/*}/pull-pending names=()
+    (( ${#KS_PULL_RESULT[@]} )) || return 0
+    mapfile -t names < <(printf '%s\n' "${!KS_PULL_RESULT[@]}" | LC_ALL=C sort)
+    KS_PULL_LINE=images:
+    for img in "${names[@]}"; do
+        KS_PULL_LINE+=" $img=${KS_PULL_RESULT[$img]}"
+        case ${KS_PULL_RESULT[$img]} in new|current|here|held|backup) continue ;; esac
+        echo "not updated yet: $img"
+        KS_PULL_WAIT+=("$img")
+    done
+    (( ${#KS_PULL_WAIT[@]} )) || return 0
+    { cat -- "$pending" 2>/dev/null || true; printf '%s\n' "${KS_PULL_WAIT[@]}"; } | sort -u > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"
+    [[ $KS_STACK_RUNTIME == podman ]] || return 0
+    for svc in "${KS_STACK_SERVICES[@]}"; do
+        img=$(ks_app_unit here podman "$KS_STACK_DIR" "$svc" | ks_unit_image) || continue
+        [[ -n $img && " ${KS_PULL_WAIT[*]} " == *" $img "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
+        KS_KEPT+=("$svc")
+        if grep -qsxF -- "$svc" "$KS_PENDING"; then KS_KEPT_DUE+=("$svc"); fi
+    done
+    return 0
 }
 
 ks_stack_install_cli() {
@@ -3779,7 +3830,7 @@ $rt_requires
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/kiwi-stack update
-# 75: an apply had the machine for 15 minutes; the update runs again in 6 hours (not a failed unit)
+# 75: the lock or some images must wait. The update runs again in 6 hours
 SuccessExitStatus=75
 UNIT
         ks_timer kiwi-stack-update.timer <<UNIT
@@ -3834,7 +3885,7 @@ ks_stack_apply() {
     fi
     ks_reload all; ks_took "systemctl daemon-reload"
     ks_stack_units_before; ks_took ks_stack_units_before
-    ks_stack_pull; ks_took ks_stack_pull
+    ks_stack_pull; ks_pull_waits; ks_took ks_stack_pull
     ks_say "starting the stack (${KS_STACK_MODULES[*]})"
     ks_stack_units; ks_took ks_stack_units
     ks_enable kiwi-stack.service
@@ -3887,6 +3938,8 @@ ks_stack_apply() {
         ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?$(ks_waits_said " And ")"
     fi
     ks_stack_verified
+    if (( ${#KS_PULL_WAIT[@]} )); then ks_not_up "the next apply will try these images again: ${KS_PULL_WAIT[*]}$(ks_waits_said ". And ")"; fi
+    rm -f "${KS_PENDING%/*}/pull-pending"
     ks_stack_old_images; ks_took ks_stack_old_images
     ks_say "stack is up in $KS_STACK_DIR — manage it with: sudo kiwi-stack start|stop|update|status|verify|logs"
     for url in "${KS_STACK_URLS[@]}"; do ks_say "  $url"; done
@@ -4151,7 +4204,7 @@ ks_main() {
     ks_log_open
     exec > >(tee -a "$KS_LOG") 2>&1
     ks_say "kiwi-server $KS_VERSION — role $KS_ROLE on $KS_HOSTNAME ($KS_OS, target $KS_TARGET)"
-    if [[ -f $KS_MARKER && ${1:-} != --force ]]; then
+    if [[ -f $KS_MARKER && ${1:-} != --force && ( ${KS_STACK:-0} != 1 || ! -s ${KS_PENDING%/*}/pull-pending ) ]]; then
         ks_say "already applied on $(cat "$KS_MARKER") — run with --force to apply again"
         exit 0
     fi
@@ -4163,7 +4216,7 @@ ks_main() {
     ks_silence || ks_warn "log: the known noise could not be checked"
     local a stack_only=0
     for a in "$@"; do [[ $a == --stack-only ]] && stack_only=1; done
-    if (( stack_only )) && (( ${KS_STACK:-0} )) && ks_stack_parts; then
+    if (( stack_only )) && (( ${KS_STACK:-0} )) && [[ ! -s ${KS_PENDING%/*}/pull-pending ]] && ks_stack_parts; then
         :
     else
         ks_wait_dns

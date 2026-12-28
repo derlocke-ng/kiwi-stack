@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/images.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
@@ -452,7 +452,8 @@ if said=$(verify 2>&1); then echo "one this apply brought down must fail it"; ex
   said=$(verify now 2>&1 || true); [[ $said != *waited* && $said == *"not running: kn-loop"* ]] || { echo "verify now said: $said"; exit 1; }
   said=$(verify 2>&1 || true); [[ $(grep -c waited <<<"$said") == 3 ]] || { echo "verify no longer asks again: $said"; exit 1; } ) || exit 1
 '
-# a registry that does not answer: asked again, then postponed (exit 0, a mark); anything else still fails
+bash tests/images.sh
+# a registry that does not answer: asked again, then postponed (exit 75, a mark); anything else still fails
 bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
@@ -463,7 +464,7 @@ stopped='"$tmp"'/stopped
 unit=""
 systemctl() { case $1 in list-units) echo "kiwi-stack-update-again-1700000000.timer loaded active waiting x" ;; stop) echo "$2" >> "$stopped" ;; cat) [[ -n $unit ]] ;; esac; }
 away() { echo x >> "$c"; echo "Error: pinging container registry registry-1.docker.io: Get: dial tcp: i/o timeout"; return 125; }
-out=$(tries away)
+rc=0; out=$(tries away) || rc=$?; [[ $rc == 75 ]]
 [[ $(wc -l < "$c") == 3 && -f $POSTPONED && $out == *"update postponed"* ]] || { echo "a registry away three times: $out"; exit 1; }
 # and tried again in a few hours, not at the next weekly window (the research of 13 Dec 2026)
 grep -qE -- "--on-active=6h --unit=kiwi-stack-update-again-[0-9]+ /usr/local/bin/kiwi-stack update" "$again" || { echo "no retry: $(cat "$again" 2>/dev/null)"; exit 1; }
@@ -644,6 +645,7 @@ KS_QUADLET_DIR=$Q; log=$L; avail=55000000; registry=1; pulls=1
 podman() {
     case "$1 $2" in
         "info --format") echo /var/lib/containers/storage ;;
+        "container inspect") echo "${running:-false}" ;;
         # as podman shows them: inspect all 64 hex digits, ps the first 12
         "image inspect") case "$4 $5" in
             *Size*) echo 190000000 ;;
@@ -668,6 +670,8 @@ KS_STACK_RUNTIME=podman
 KS_STACK_IMAGES=(docker.io/library/nginx:1-alpine docker.io/pihole/pihole:latest)
 KS_STACK_SERVICES=(km-nginx km-pihole)
 room() { : > "$log"; ks_stack_make_room docker.io/library/nginx:1-alpine > "$log.said" 2>&1; }
+running=true room
+if grep -q "systemctl\|rmi\|podman rm" "$log"; then echo "stopped a running app before its image came" >&2; exit 1; fi
 room
 grep -q "systemctl stop km-nginx.service" "$log"
 grep -q "podman rmi 333333333333" "$log"
@@ -778,6 +782,7 @@ done
 out=$(P=$tmp/due bash -c '
 set -euo pipefail
 mkdir -p "$P"
+declare -A PULL_RESULT=()
 eval "$(sed -n "/^starts_as() {/,/^}/p; /^update_done() {/p; /^update_due() {/,/^}/p; /^update_verb() {/,/^}/p" kiwi-stack)"
 podman() { cat "$P/plan"; return "$(cat "$P/rc")"; }
 plan() { printf "%s\n" "$@" > "$P/plan"; echo "${rc:-0}" > "$P/rc"; }
@@ -988,6 +993,12 @@ say: a backup of immich first
 backup.sh backup immich
 goes on
 say: all 1 images are here (newer ones come with the update: kiwi-stack update)" ]]
+    # A tag left on an earlier image must get its backup on the retry, even with automatic updates on.
+    [[ $(ab $rt "$off"'; KS_STACK_AUTO_UPDATE=registry; echo immich:3 > "$W/etc/pull-pending"; go') == "(pull immich:3)
+say: kn-immich gets another image: immich:3 (i3) goes, immich:3 (i3b) comes
+say: a backup of immich first
+backup.sh backup immich
+goes on" ]]
     [[ $(ab $rt "$off"'; KS_STACK_ONLY=1; go') == "goes on" ]]                 # (only the stack changed: nothing is pulled)
     [[ $(ab $rt "$off"'; export BACKUP_FAILS=immich; go; cat "$W/img/immich_3"') == *"(tag i3 immich:3)
 warn: immich stays on the version it runs: the backup before its new one failed. The rest goes on
@@ -2419,7 +2430,7 @@ upd; [[ ! -s $d/log ]]; echo "km-vpn-server.service pending" >> "$d/plan"; upd; 
 : > "$d/log"; rm -f "$d/run/leaving"; upd km-vpn-server; [[ ! -s $d/log ]]
 '
 grep -q '^        start)   proxy_start; "$0" stay' kiwi-stack && [[ $(grep -c '^    leave_first$' kiwi-stack) == 2 ]] || { echo "start and update of a master must know of the other one"; exit 1; }
-[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
+[[ $(grep -c 'if any_restarted; then host_units restart --no-block; fi; images_said; exit "$UPDATE_RC" ;;$' kiwi-stack) == 2 ]] || { echo "an update must leave the stack's own units as they run when it restarted no container"; exit 1; }
 # a new seed is taken from any seed the fleet says it had before: a machine that was off through two rotations has an older one
 bash -c '
 set -euo pipefail
@@ -2597,7 +2608,9 @@ update: a registry did not answer; again in 0s
 update: a registry did not answer; again in 0s
 (tried again later)
 update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
-exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+not updated yet: db:1
+not updated yet: web:1
+exit 75, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
 -- two containers of one image name; one went back from the image the registry still has
 update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
 kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
@@ -2627,7 +2640,7 @@ kn-a.service|pg:16|true
 kn-b.service|pg:16|true
 update: new images for kn-a kn-b: waiting until they are well
 went back: kn-a p5 unhealthy, p1 restored
-went back: kn-b p5 unhealthy, p1 restored
+kn-b went back already: it runs p1
 kn-a runs p1, kn-b runs p1, pg:16 is p1, exit 0
 kn-a pg:16 p5 p1 back unhealthy
 kn-b pg:16 p5 p1 back unhealthy
@@ -2690,6 +2703,9 @@ update: kn-web: the registry no longer has web:1, the name its container was mad
 update: new images for kn-web: waiting until they are well
 runs w14, exit 0
 -- one whose container has the name its unit names, and the registry does not have it: the update ends there, as before
+not updated yet: db:1
+not updated yet: web:1.5
+(tried again later)
 exit 125
 -- a full disk, one image at a time: each is checked before its old copy goes
 update: web:1 (for kn-web.service), one at a time: the disk is nearly full
@@ -2823,7 +2839,9 @@ update: a registry did not answer; again in 0s
 update: a registry did not answer; again in 0s
 (tried again later)
 update postponed: a registry did not answer three times; the running containers stay; tried again in 6h
-exit 0, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
+not updated yet: db:1
+not updated yet: web:1
+exit 75, runs d1, postponed: yes, kn-web web:1 w2 w8 back unhealthy
 -- two containers of one image name; one went back from the image the registry still has
 (pulled)
 update: kn-a stays on p1: the registry still has p2, which went back (WHEN)
@@ -2977,7 +2995,7 @@ fake() {
                 "{{.Image}}") echo "$sha$img" ;;
             esac ;;
         "inspect -f") [[ -d $F/c/$4 && $(says1 "$(runs "$4")") != dead ]] && echo running || echo exited ;;   # (docker, verify)
-        "image inspect") img=$(tagged "$5"); [[ -n $img ]] && echo "$sha$img" ;;
+        "image inspect") if [[ -f $F/health/$5 ]]; then img=$5; else img=$(tagged "$5"); fi; [[ -n $img ]] && echo "$sha$img" ;;
         "tag "*) here "$3" "${2#sha256:}" ;;
         "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
@@ -3041,7 +3059,7 @@ echo "-- status"; went_back_said | sed 's/([0-9T:Z-]*)/(WHEN)/'
 echo "-- the next update: the registry still has it"; was=$(life kn-web)
 update; echo "restarted: $([[ $(life kn-web) != "$was" ]] && echo yes || echo no), runs $(runs kn-web), notes: $(notes | wc -l)"
 echo "-- an apply that pulls it (auto_update off)"; (
-    eval "$(sed -n "/^KS_WENT_BACK=/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
+    eval "$(sed -n "/^KS_WENT_BACK=/p; /^declare -gA KS_PULL_RESULT=/p; /^ks_image_id() {/,/^}/p; /^ks_went_back_stays() {/,/^}/p" lib.sh)"
     ks_say() { echo ":: $*"; }; KS_STACK_RUNTIME=$STACK_RUNTIME
     podman pull -q web:1; ks_went_back_stays web:1; echo "web:1 is $(tagged web:1)"
     ks_went_back_stays db:1 )

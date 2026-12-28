@@ -87,6 +87,14 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
 
 ## Applying again
 
+When an image could not be pulled, the apply says `not updated yet: IMAGE`
+and ends with 76, even when the machine has a copy. The next apply asks
+for it again. The names wait in `/etc/kiwi-server/pull-pending`, one per
+line. This also covers a new name given to an earlier image to keep an
+app running. The last line lists the [image results](usage.md#updates).
+An apply also uses `here` for a local copy it did not ask the registry
+about and `backup` when the app kept its version for lack of a backup.
+
 An apply can be repeated. It leaves unchanged files in place and picks up
 work an earlier apply left unfinished. The same bundle can still bring
 new images with automatic updates off. A change to a file listed in

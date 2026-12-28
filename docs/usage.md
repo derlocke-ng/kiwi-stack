@@ -157,6 +157,26 @@ After three misses it postpones the update. A postponed update or a failed
 pull during a one-at-a-time podman update gets another try in six hours
 when `systemd-run` is available.
 
+When a pull has to wait, the update says `not updated yet: IMAGE` for each
+image that waits. It exits with 75 and tries again in six hours. A failure
+of podman, docker or a container keeps its own exit code. The running app
+keeps its image. With docker, no container starts on a new image until the
+whole pull goes through.
+
+The last line lists the images the update checked, in order by name.
+Each word after `images:` is an image name, an equals sign and its result.
+
+```
+images: db:1=current dns:2=network web:1=new
+```
+
+`new` means a new image came, `current` that the image was up to date,
+`back` that a container went back and `held` that it stayed on the earlier
+image. An image that waits says why with `network`, `rate-limit`, `no-space`,
+`unavailable` (the earlier image could not be put back) or `failed` (see
+the error above). With docker, `fetched-` before the reason means the new
+image is here but has to wait for the rest.
+
 With podman, a running container can carry another image name than its unit
 file. That is so after an apply gave the unit file
 [another name for the same image](apply.md#another-name-for-the-same-image)
@@ -239,10 +259,21 @@ the same way. When the registry has the old image again, the note goes.
 After `kiwi-stack update --forget NAME`, a later update can try that image
 again unless another note holds the same image name back.
 
+<<<<<<< ours
 An update reports failure if it leaves a newly failing container on its new
 image, cannot put the old image back or finds it fails there too. A failed
 restart or a rollback reported by podman can still mean failure after
 the container goes back. A postponed update can exit with 0.
+=======
+`kiwi-stack update --go-back NAME` checks the image the container runs.
+If it runs the earlier image already, the command says so and leaves it
+running. If that image is gone or is itself the one that failed, the
+command exits with 1 and leaves the note in place.
+
+`kiwi-stack update` exits with 1 when it leaves a container that is not well,
+and when a new image did not start, even if the container went back. It exits
+with what podman or docker returned when their part of the update failed.
+>>>>>>> theirs
 
 Known gaps:
 
