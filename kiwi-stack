@@ -202,6 +202,7 @@ if [[ ${1:-} == address ]]; then
     echo "kiwi-stack: $want did not work on $ifc (the router $gw was not there): what it had before is back" >&2
     exit 4
 fi
+docker_state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | grep . || echo missing; }     # (it prints an empty line for one that is not there)
 # The disks /etc/fstab names, but those with noauto. DISK_AT its mount point as written there, DISK_REAL without links, DISK_DEV, and
 # DISK_ON "MAJOR:MINOR ROOT" while it is mounted ("MAJOR:MINOR autofs": it is mounted when somebody looks). Read from the kernel's table: a look at the folder itself waits for ever on an
 # NFS mount whose server does not answer, and a running app was taken for one without its disk (backlog 251)
@@ -857,7 +858,6 @@ own_dns() { # on|off
 # each container that got a new image. Going back to the image it had is the container's own choice (the label
 # kiwi.update.go-back=true): a part with data never moves by itself. Both runtimes answer the same templates.
 ctr() { if [[ $STACK_RUNTIME == podman ]]; then podman "$@"; else docker "$@"; fi; }
-docker_state() { docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null | grep . || echo missing; }     # (it prints an empty line for one that is not there)
 # STATE|HEALTH|START INTERVAL RETRIES (ns)|ID|STARTED|NETWORK|ERROR: HEALTH is healthy, unhealthy or starting, empty
 # without a check; STARTED in seconds (podman) or as docker writes it; NETWORK is container:ID for one in another's
 # network; ERROR what the runtime said when it could not start it

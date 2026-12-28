@@ -41,9 +41,8 @@ A *host unit* is a systemd unit that a module needs on the host itself and
 not in a container, for example the routing of a gateway.
 
 `ready` and `lease` list by default. Each takes all its containers unless
-you name some. With podman, the list includes each unit's state. With
-docker, both currently print the names without states and report
-`docker_state: command not found`.
+you name some. The list has the state of each, with podman its unit's and
+with docker its container's.
 
 ## Commands the software runs
 

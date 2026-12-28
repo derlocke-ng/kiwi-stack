@@ -59,14 +59,17 @@ class UFWFrontend:
     def get_rules(self):
         return [UFWRule(**r) for r in json.loads(Path("rules").read_text())]
 
+    def use_ipv6(self):
+        return not Path("no-ipv6").exists()
+
     def set_rule(self, rule, family):
-        assert family == "both"
+        assert family == "both" and not rule.v6         # (it starts with IPv4)
         rules = self.get_rules()
         # A new comment after the first read, just before ufw compares the rules for deletion.
         if rule.remove and Path("edit").exists():
             rules[0].comment = hex_encode("mine")
             Path("edit").unlink()
-        for v6 in (False, True):
+        for v6 in (False, True) if self.use_ipv6() else (False,):
             rule.set_v6(v6)
             for old in rules:
                 match = rule.match(old)
@@ -218,14 +221,23 @@ ks_stack_apply
                UFWRule("allow", "tcp", "90", direction="out"), UFWRule("deny", "udp", "2457", forward=True)]
         self.write(own)
         ports = ("80/tcp", "81/tcp", "443/tcp", "8443/tcp", "82/tcp", "83/tcp", "22/tcp", "51820/udp",
-                 "84", "88/tcp", "53/udp", "123/udp", "90/tcp", "2456:2458/udp")
-        output = self.apply(*ports, "443/tcp", "ssh/tcp", "443/udp")
+                 "84", "88/tcp", "53/udp")
+        free = ("123/udp", "90/tcp", "2456:2458/udp")       # a source port, what goes out and what goes through are no rule for them
+        output = self.apply(*ports, *free, "443/tcp", "ssh/tcp", "443/udp")
         self.assertEqual(self.read()[:len(own)], own)
-        self.assertEqual([r.dport for r in self.read()[len(own):]], ["443", "443"])
+        self.assertEqual([r.dport for r in self.read()[len(own):]], ["123", "123", "90", "90", "2456:2458", "2456:2458", "443", "443"])
         for port in ports:
             self.assertEqual(output.count(f"for {port},"), 1, output)
         self.apply()
         self.assertEqual(self.read(), own)
+
+    def test_ipv6_turned_on_later(self):
+        (self.d / "no-ipv6").touch()
+        self.apply("443/tcp")
+        self.assertEqual([r.v6 for r in self.read()], [False])
+        (self.d / "no-ipv6").unlink()
+        self.apply("443/tcp")
+        self.check_ports("443/tcp")
 
     def test_one_family_replaced(self):
         self.apply("443/tcp", "53")

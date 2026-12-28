@@ -166,6 +166,7 @@ STACK_IMAGES=app:new STACK_AUTO_UPDATE=off
 systemctl() {
     case $1 in
         show) if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; fi ;;
+        is-active) echo inactive ;;
         start|restart) echo "$*" >> "$D/calls"; [[ $* != "start ${FAIL_START:-}" ]] ;;
     esac
 }
@@ -174,6 +175,7 @@ docker() {
         compose) echo "$4" >> "$D/calls" ;;
         images) echo "a app old"; echo "b app new" ;;
         image) echo a ;;
+        inspect) [[ $4 != kn-gone ]] && echo exited ;;
         rmi) echo "$*" >> "$D/calls" ;;
     esac
 }
@@ -194,6 +196,18 @@ logger() { :; }
                 self.assertIn("kn-mesh.service did not start", result.stderr)
                 self.assertEqual(self.calls.read_text().splitlines(), ["start kn-mesh.service", start,
                                  "restart --no-block kn-late.service", "restart --no-block kn-mesh.service"])
+
+    def test_ready_and_lease_list_with_states(self):
+        """With docker both said `docker_state: command not found` and no state."""
+        for runtime, states in (("podman", ("inactive", "inactive")), ("docker", ("exited", "missing"))):
+            for verb, name in (("ready", "STACK_READY"), ("lease", "STACK_LEASED")):
+                with self.subTest(runtime=runtime, verb=verb):
+                    self.stack(runtime)
+                    with open(self.d / "stack.env", "a") as fh:
+                        fh.write(f'{name}="kn-app kn-gone"\n')
+                    result = self.command(self.cli, verb, "list")
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertEqual(result.stdout.split(), ["kn-app", states[0], "kn-gone", states[1]])
 
     def test_old_images(self):
         for runtime in ("podman", "docker"):

@@ -532,7 +532,7 @@ ks_firewall_ports() { # ufw|firewalld PORT...: numbers, one per line
     [[ $firewall != ufw ]] || sep=:
     for entry in "$@"; do
         p=$entry
-        if [[ $p =~ ^[[:alpha:]][[:alnum:]]*(-[[:alnum:]]+)*(/(tcp|udp))?$ ]] && service=$(LC_ALL=C getent services "$p" 2>/dev/null); then
+        if [[ $p =~ ^[[:alpha:]][[:alnum:]_+.-]*(/(tcp|udp))?$ ]] && service=$(LC_ALL=C getent services "$p" 2>/dev/null); then
             read -r _ service _ <<<"$service"
             # A name for both protocols (domain, for example) is a bare number in ufw.
             if [[ $p != */* ]] && LC_ALL=C getent services "$p/tcp" "$p/udp" >/dev/null 2>&1; then service=${service%/*}; fi
@@ -591,16 +591,18 @@ def spans(ports):
 
 ours = {}
 other = []
+families = {False, True} if ufw.backend.use_ipv6() else {False}
 for rule in ufw.backend.get_rules():
+    if rule.direction != "in" or rule.forward:
+        continue            # what goes out or through says nothing about a port of this machine
     key = rule.dport, rule.protocol
     if rule.comment == tag and rule.dport != "any" and "," not in rule.dport:
         plain = allow(*key)
         plain.set_v6(rule.v6)
         if plain.match(rule) == 0:
-            ours[key] = plain
+            ours.setdefault(key, set()).add(rule.v6)
             continue
-    for ports in (rule.dport, rule.sport):
-        other.extend((lo, hi, rule.protocol) for lo, hi in spans(ports))
+    other.extend((lo, hi, rule.protocol) for lo, hi in spans(rule.dport))
 
 wanted = set()
 for p in sys.argv[2:]:
@@ -613,12 +615,13 @@ for p in sys.argv[2:]:
     if any(start <= hi and end >= lo and (not proto or protocol in ("any", proto))
            for lo, hi, protocol in other):
         print(":: ufw already has your own rule for %s, leaving that port to you" % p)
-    elif key not in ours:
+    elif ours.get(key, set()) != families:      # (IPv6 turned on in ufw later: only that half is missing)
         ufw.set_rule(allow(*key), "both")
 
-for key, rule in ours.items():
+for key in ours:
     if key not in wanted:
         # Debian ufw matches a nonempty comment on delete, separately for each family.
+        rule = allow(*key)
         rule.remove = True
         ufw.set_rule(rule, "both")
 KIWI_UFW
