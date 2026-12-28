@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.0 — Applies wait for each other; ufw rules carry a mark
+
+- `kiwi-stack apply DIR` by hand waits for an apply or update that runs, says so, and gives up after 15 minutes with exit code 75. It also works where `flock` is missing.
+- A stack-only apply leaves its mark, so an update that was making its backup meanwhile makes it again.
+- ufw: the rules kiwi-stack adds carry its mark. When the last app that uses a port goes, the next apply removes the rule, for IPv4 and IPv6. A rule a person made stays, also on the same port. When IPv6 is turned on in ufw later, the next apply adds the missing half.
+- `kiwi-stack ready list` and `lease list` show each container's state on Docker too. They ended with `docker_state: command not found`.
+- `kiwi-stack old-images --help` shows the usage and removes nothing. An unknown argument is refused.
+- `kiwi-stack start` no longer restarts the host units it has just started.
+- An embedded file is read to its end: no more `base64: write error: Broken pipe` in the log.
+- The guides and usage texts say what the commands do.
+
 ## 0.9.99 — A machine that had podman before: its containers get DNS
 
 - A machine that had podman before kiwi-server gets the containers' DNS (aardvark-dns) on Debian: without it a fresh Pi-hole found no name and restarted for ever. Where it cannot be installed, the apply says so and goes on.
