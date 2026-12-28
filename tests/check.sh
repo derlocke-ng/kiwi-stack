@@ -4290,5 +4290,12 @@ echo 192.168.9.8 > "$D/there"; [[ $(says named) == DIRECT && $(says detect) == D
 echo 192.168.9.7 > "$D/there"; echo "cache.yuzu.internal 192.168.9.7 away" > "$D/near"; [[ $(says named) == DIRECT ]]
 rm "$D/near"; [[ $(says named) == DIRECT ]]
 
+# a program whose output goes into `grep -q` is cut off at its next write once the first match is found, and under pipefail
+# what was found counts as not found (kiwi-modules' backup.sh: 13 of 12000 tries on a busy core). ip writes address by address
+grep -nE '(^|[^|])\| *grep +-[a-zA-Z]*q' lib.sh kiwi-stack | grep -vE '^[a-z.-]+:[0-9]+: *#' && { echo "a pipe into grep -q: grep ... >/dev/null reads to the end"; exit 1; }
+mkdir -p "$tmp/slow"; printf '#!/bin/sh\necho "2: eth0    inet 192.168.9.7/24 scope global eth0"; sleep 0.3; echo "2: eth0    inet 192.168.9.8/24 scope global secondary eth0"\n' > "$tmp/slow/ip"; chmod +x "$tmp/slow/ip"
+mine=$(grep -oE 'mine\(\) \{ .* \}' kiwi-stack); [[ -n $mine ]]
+PATH="$tmp/slow:$PATH" bash -c 'set -euo pipefail; ifc=eth0 ip=192.168.9.7; '"$mine"'; mine' || { echo "an address that is there first of two counted as not there"; exit 1; }
+
 if [[ -s $tmp/unexpected ]]; then echo "missing stand-in:"; sort -u "$tmp/unexpected"; exit 1; fi
 echo "kiwi-stack checks: ok"
