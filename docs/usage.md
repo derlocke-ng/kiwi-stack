@@ -259,21 +259,15 @@ the same way. When the registry has the old image again, the note goes.
 After `kiwi-stack update --forget NAME`, a later update can try that image
 again unless another note holds the same image name back.
 
-<<<<<<< ours
-An update reports failure if it leaves a newly failing container on its new
-image, cannot put the old image back or finds it fails there too. A failed
-restart or a rollback reported by podman can still mean failure after
-the container goes back. A postponed update can exit with 0.
-=======
 `kiwi-stack update --go-back NAME` checks the image the container runs.
 If it runs the earlier image already, the command says so and leaves it
 running. If that image is gone or is itself the one that failed, the
 command exits with 1 and leaves the note in place.
 
-`kiwi-stack update` exits with 1 when it leaves a container that is not well,
-and when a new image did not start, even if the container went back. It exits
-with what podman or docker returned when their part of the update failed.
->>>>>>> theirs
+An update reports failure if it leaves a newly failing container on its new
+image, cannot put the old image back or finds it fails there too. A failed
+restart or a rollback reported by podman can still mean failure after
+the container goes back. A postponed update exits with 75.
 
 Known gaps:
 
