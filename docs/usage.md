@@ -1,47 +1,78 @@
 # Using kiwi-stack
 
-Every command runs on the machine, as root.
+Run kiwi-stack as root on the machine.
+
+`apply`, `address`, `mounted`, `when-mounted`, `cache-near` and `cache-watch`
+run before kiwi-stack reads `stack.env`. The other commands need the
+stack's settings and its disk.
 
 | Command | What it does |
 |---|---|
-| `kiwi-stack apply DIR` | Installs the bundle in `DIR` and starts the stack. [What apply does](apply.md) lists the steps. A bundle that needs a newer kiwi-stack is refused before anything changes. |
-| `kiwi-stack status` | Shows the containers and the host units, and names every container that is not running or not healthy. It looks once and does not wait: a container whose health check has not passed yet is named as still starting. It also names every container an update [went back](#when-a-new-image-does-not-work) for, or left on a new image it is not well on. |
-| `kiwi-stack verify` | Checks that every container of the stack is running, and healthy where it has a health check of its own. [How verify waits](#how-verify-waits) says how long it waits. It exits with 1 and names each container that is not running or not healthy; for an unhealthy one it also shows the last line its health check wrote. |
-| `kiwi-stack start` | Starts the host units that say `Before=kiwi-stack.service`, the whole stack, then the other host units. A calendar timer among them whose time passed while the stack was stopped waits for its next time, unless its unit sets `Persistent=true`, as the backup does: that one runs now. |
+| `kiwi-stack apply DIR` | Installs the bundle in `DIR` and starts the stack. [What apply does](apply.md) lists the steps. An unknown `KS_STACK_` setting at the start of a line stops the apply before bash runs `stack.sh`. |
+| `kiwi-stack status` | Shows containers, host units, apps waiting for a backup and [update notes](#when-a-new-image-does-not-work). Runs the checks of `verify` once, without waiting. |
+| `kiwi-stack verify` | Checks which containers run, then their health checks. Exits with 1 on failure. See [How verify waits](#how-verify-waits). |
+| `kiwi-stack start` | Starts the host units that say `Before=kiwi-stack.service`, starts the stack, then asks systemd to restart the host units. A calendar timer whose time passed while stopped waits for its next time, unless it sets `Persistent=true`, as the backup does. That one runs now. |
 | `kiwi-stack stop` | Stops the host units and the stack. |
 | `kiwi-stack restart` | Stops and starts the stack. |
-| `kiwi-stack logs [service]` | Follows the log of one container, or of all of them. |
-| `kiwi-stack update` | Fetches newer images and restarts the containers that got one. It then checks each of them ([Updates](#updates)). |
-| `kiwi-stack update --go-back NAME` | Puts the container `NAME` back on the image it had before an update that left it on a new image it was not well on, and checks it there. |
-| `kiwi-stack update --forget NAME` | Forgets what an update noted for the container `NAME`. The next update takes the newest image for it again. |
-| `kiwi-stack vpn-restart` | Restarts the VPN client and the containers that depend on it. A daily timer runs this when the bundle asks for it. |
-| `kiwi-stack held` | Restarts the services a change left waiting (`/etc/kiwi-server/restart-pending`) and runs the parts' own scripts that waited with them. An app that gets a new version is backed up first; if that fails, it [waits](apply.md#an-app-that-waits-for-its-backup) and the others restart. kiwi-server's agent runs it in the machine's update window, or when a person says so. Says `nothing is held` when nothing waits. |
-| `kiwi-stack old-images` | Removes the images of the stack's own repositories that nothing needs any more, and says what went and how much room that gave. An update and an apply that ended well do this themselves ([Old images](#old-images)). |
-| `kiwi-stack endpoint` | For a master that is named, not numbered: resolves the name in `wg0.conf` and, when the address is another than before, writes `wg0.resolved.conf` anew and restarts the VPN client. `kiwi-stack-endpoint.timer` runs it every minute. Does nothing when the config gives an address. |
-| `kiwi-stack mesh-route` | Sets the machine's route of the mesh again: through the container its stack routes the mesh through (the VPN server on a master, the VPN client on a node). That container's unit runs it after each start, so a restart of it alone, by hand, after a crash or by an update, keeps the machine in the mesh. Does nothing where the stack routes no mesh. |
-| `kiwi-stack names [ZONE]` | Writes how this machine answers the network's names into the folder its Pi-hole reads (`names/zone.hosts`), from the zone kiwi-server's agent keeps (`/var/lib/kiwi-server/engine/names/zone.tsv`, or `ZONE`). Only when the bundle says how it answers (`STACK_NAMES_VIEW`): every name at its one address, the same on a master and on a site's gateway; a second master in use also at the name's place in its range for phones. Without it, it does nothing; a view it wrote before goes. kiwi-server's agent runs it at every report; an apply writes the view too. |
-| `kiwi-stack ready [list\|start\|stop] [CONTAINER...]` | The containers of parts this machine keeps ready for another one (a standby): `list` says each one's state; `start` starts them (kiwi-server's switch does), `stop` stops them. An apply makes them and never starts them. |
-| `kiwi-stack wg-key make` | Makes a WireGuard key for this machine and prints its public half; the private half stays in `/etc/kiwi-server/wireguard/`. kiwi-server asks for it (`kiwi-server rotate NETWORK machine-key NAME`). `kiwi-stack wg-key has PUBLIC` says whether the machine holds a key, `state` which key each tunnel has and whether its master answered with it, `tidy` removes the keys no config names. See [WireGuard keys made on the machine](#wireguard-keys-made-on-the-machine). |
-| `kiwi-stack backup` | Saves the machine's data now. |
+| `kiwi-stack logs [service]` | Follows the logs of one service or all of them. With docker you can name several services. |
+| `kiwi-stack update` | Fetches newer images when automatic updates are on, restarts the containers that got one and checks them ([Updates](#updates)). |
+| `kiwi-stack update --go-back NAME` | Puts `NAME` back on the image an update kept for it and checks it there. Check the data of all containers that share the image name first. |
+| `kiwi-stack update --forget NAME` | Drops the update note for `NAME`. A later update can try that image again. |
+| `kiwi-stack vpn-restart` | Restarts the VPN client and its dependents. A stopped dependent that needs permission stays stopped. A daily timer runs this when the bundle asks for it. |
+| `kiwi-stack held` | Runs the restarts in `/etc/kiwi-server/restart-pending`. With podman, an app whose [backup fails](apply.md#an-app-that-waits-for-its-backup) waits, the others restart and the host units wait until all are done. With docker, `kiwi-stack.service` restarts the whole stack only if no backup failed. kiwi-server's agent runs this in the update window or when asked. With nothing waiting it says `nothing is held`. |
+| `kiwi-stack old-images [quiet\|room]` | Removes [old images](#old-images) of the stack and reports the space freed when it can measure it. An apply and an update use `quiet` to skip the message when nothing goes. **`room` can also remove previous versions at any disk level.** |
+| `kiwi-stack endpoint` | Resolves the master's name in `wg0.conf` for `wg0.resolved.conf`. A plain address replaces an existing resolved config too. If the file changes and `kiwi-stack.service` is active, it runs `vpn-restart`. For a named master, `kiwi-stack-endpoint.timer` checks every minute. |
+| `kiwi-stack mesh-route` | Sets the route to the mesh through the stack's VPN server or client. Its unit calls this after each start. With a mesh subnet but no `STACK_MESH_VIA`, it removes old routes through container networks so the machine can use its own WireGuard. Without a mesh subnet it does nothing. |
+| `kiwi-stack names [ZONE]` | Writes the network's names to Pi-hole's `names/zone.hosts` from the agent's zone (`/var/lib/kiwi-server/engine/names/zone.tsv`, or `ZONE`). A gateway or master answers each name at its one address. A second master also answers in its range for phones. Without `STACK_NAMES_VIEW` any old view goes. The agent runs this at every report. An apply writes the view too. |
+| `kiwi-stack ready [list\|start\|stop] [CONTAINER...]` | Lists, starts or stops the containers kept ready for another machine (a standby). An apply stops any still running here. A switch starts them and tries to reload the proxy for their sites. |
+| `kiwi-stack lease [list\|start\|stop] [CONTAINER...]` | Lists, starts or stops this machine's containers that have a standby. `kiwi-lease` decides when they may run and calls this command. |
+| `kiwi-stack wg-key make` | Makes a [WireGuard key on this machine](#wireguard-keys-made-on-the-machine) and prints its public half. |
+| `kiwi-stack wg-key has PUBLIC` | Succeeds if the machine holds the matching private key. |
+| `kiwi-stack wg-key state` | Lists each tunnel, its public key and its state (`works`, `trial` or `back`). |
+| `kiwi-stack wg-key tidy [PUBLIC...]` | Removes unused keys. Keeps keys named here or in a current or trial config. |
+| `kiwi-stack backup [APP...]` | Saves the machine's data or the named apps. |
 | `kiwi-stack snapshots` | Lists the saved states. |
-| `kiwi-stack restore` | Brings data back from a saved state. |
-| `kiwi-stack mounted FOLDER...` | Exits with 1 and names the disk when one of the folders needs a disk that `/etc/fstab` names and that is not mounted. [Containers ask this](reference.md#a-container-with-a-condition) before they start. |
-| `kiwi-stack address` | Says which address the machine has at home and whether it is fixed. |
-| `kiwi-stack address ADDRESS/PREFIX GATEWAY [DNS...]` | Gives the machine a fixed address, where systemd-networkd runs the network (Armbian). When the new address does not work, what it had before comes back within a minute. |
+| `kiwi-stack restore [ARGS...]` | Passes the restore request to the [backup module](#backups), for example `kiwi-stack restore photos` for an app called `photos`. |
+| `kiwi-stack mounted [--above] FOLDER...` | Names the first missing disk in `/etc/fstab` and exits with 1. Checks disks above and below each folder, or only the ones it lies on with `--above`. [Containers ask this](reference.md#a-container-with-a-condition) before they start. |
+| `kiwi-stack address` | Shows the card with the default IPv4 route and its addresses. `fixed` means the kiwi network file is there or the active NetworkManager profile is `kiwi-static`. Otherwise it says `dhcp`. |
+| `kiwi-stack address ADDRESS/PREFIX GATEWAY [DNS...]` | Sets a fixed IPv4 address on that card with systemd-networkd (Armbian) or NetworkManager (Fedora CoreOS, uCore). If another device answers at that address, nothing changes. If the card fails to get the address or see the router in 20 tries, it tries to restore the previous settings. |
 
 A *host unit* is a systemd unit that a module needs on the host itself and
 not in a container, for example the routing of a gateway.
 
+`ready` and `lease` list by default. Each takes all its containers unless
+you name some. With podman, the list includes each unit's state. With
+docker, both currently print the names without states and report
+`docker_state: command not found`.
+
+## Commands the software runs
+
+| Command | What it does |
+|---|---|
+| `kiwi-stack up` | Starts the units that come before the stack and brings up the containers. An apply uses this to leave the other host units for later. |
+| `kiwi-stack when-mounted MOUNT...` | The unit `kiwi-stack-disks.service` waits for these mount points. As disks come back it runs `up` or starts the stack service. |
+| `kiwi-stack wg-key fill FILE` | Fills in the private key in a tunnel config. |
+| `kiwi-stack wg-key trial DEST NEW` | Keeps both configs for a change of key. |
+| `kiwi-stack wg-key watch` | Checks whether a tunnel's master answers with the key in use. |
+| `kiwi-stack leave` | Before a master stops, if another master is in use and a VPN peer was heard in the last three minutes, points names at the other master, stops answering VPN pings and waits 35 seconds. |
+| `kiwi-stack stay` | Restores the master's usual names and answers to pings. `kiwi-leave.service` calls `stay` at start and `leave` at stop. |
+| `kiwi-stack cache-near` | Checks which caches answer on this LAN. Updates `/etc/hosts`, podman's mirrors and the list apt uses. An absent cache drops out. |
+| `kiwi-stack cache-watch PID` | While process `PID` runs, checks the cache mirrors every ten seconds. After three misses it asks `ss` to close **all established connections to that address on port 443** so pulls can continue elsewhere. |
+
 ## WireGuard keys made on the machine
 
-A VPN config whose private key was made on this machine comes without it: its
-`PrivateKey` line is empty and `# PublicKey = …` names the key. An apply fills
-the line in. When the machine does not hold that key (it was installed anew),
-the apply stops before it changes anything.
+`kiwi-server rotate NETWORK machine-key NAME` asks for `kiwi-stack wg-key make`.
+It prints the public key. The private key stays in `/etc/kiwi-server/wireguard/`.
 
-When a config with another private key takes the place of the one a tunnel had,
-both are kept in `/etc/kiwi-server/wireguard/trial/` until the master answers a
-ping through the tunnel. `kiwi-wg-key.timer` looks every minute. After 150
+A VPN config whose private key was made on this machine comes without it: its
+`PrivateKey` line is empty and `# PublicKey = …` names the key. An apply uses
+`fill FILE` to fill in that line. A missing key stops the apply before it
+copies the stack's files.
+
+When a tunnel keeps its address but changes its private key and either config
+names a key made here, `trial DEST NEW` keeps both configs in
+`/etc/kiwi-server/wireguard/trial/` until the master answers a ping through the
+tunnel. `kiwi-wg-key.timer` runs `watch` every minute. After at least 150
 seconds of silence the tunnel takes the other config and starts again, and so
 on, waiting twice as long each time (at most an hour). A restart that waits for
 the update window is not a silence: the tunnel still runs with the key it had.
@@ -52,15 +83,22 @@ A *health check* is a command that a container runs every few seconds to say
 whether it works. Its state is `starting` until the check passes for the first
 time, then `healthy`, or `unhealthy` once it has failed too often.
 
-`kiwi-stack verify` first waits up to about a minute until every container runs. Then
-it waits for the containers that have a health check:
+`verify` and `status` skip sleeping containers, parts run by permission and
+Tang servers switched off on purpose. If a restore is running, `verify`
+waits up to 15 minutes (`KS_RESTORE_WAIT` in seconds). If the restore still
+runs, it says to check later and exits with 0. A failed check that overlapped
+a restore is tried again once the restore ends.
+
+`verify` gives containers about a minute to start. If any still count as
+down, it names them and exits before checking health. Otherwise it checks
+the running containers. `status` takes one look at each step.
 
 - `healthy` is fine.
-- `unhealthy` fails at once. verify names the container and the last line its
-  check wrote.
+- `unhealthy` fails at once. verify names the container and shows up to 100
+  characters of the last nonempty answer.
 - `starting` is waited for. A container gets as long as its own check may take
   to decide: its start period, plus its interval times its retries, plus
-  10 seconds. verify never waits longer than 300 seconds in total; set
+  10 seconds. The health checks share a limit of 300 seconds. Set
   `KS_HEALTH_WAIT` to another number of seconds to change that. A container
   that is still starting when its own time is over fails. One whose own time is
   longer than that limit is named as still starting, and that is not a failure.
@@ -70,46 +108,55 @@ that `kiwi-stack verify` cannot find at all counts as not running once its
 time is over.
 
 An apply runs `kiwi-stack verify` after it has started the stack. There, verify
-judges what this apply did. The apply notes each container at its start, and
+judges what this apply did. When the whole stack starts anew, every checked
+container counts. Otherwise the apply notes each container at its start, and
 verify fails only for a container that the apply made, started or restarted,
 or that was restarted with one of those. A container the apply did not touch,
 and one that was not well already when the apply began (for example one that
 restarts itself every few minutes), is named, but the apply does not fail for
-it. So a part that has been failing since yesterday does not stop every apply
+it. A missing data disk is [reported separately](reference.md#a-container-with-a-condition).
+So a part that has been failing since yesterday does not stop every apply
 of the machine. When verify fails, the apply still runs its remaining steps
 and fails at its end.
 
 ## Updates
 
-`kiwi-stack update` only fetches images when the bundle allows automatic
-updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
+`kiwi-stack update` asks the registry for newer images when the bundle allows
+automatic updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
 change with an apply: it asks the registry for every image and restarts the
-containers that run an earlier one. When kiwi-server holds restarts for the
-machine's maintenance window, these restarts wait for it too. When the bundle asks for a weekly update, a timer
-runs this command.
+containers that run an earlier one. With podman these restarts can
+[wait for the update window](apply.md#restarts-that-wait). With docker,
+`update` still runs compose up with automatic updates off, skipping the pull.
+The weekly timer, when set, adds a fixed delay of up to two hours per machine.
 
 After an update that restarted a container of the stack, kiwi-stack starts the
 host units again: a host unit can work inside a container, and that container
-is another one now. An update that restarted no container leaves the host
-units and their timers as they run.
+is another one now. A new or missing container counts as a change too. With
+no change, the host units and timers keep running as they were.
 
-An update makes a backup first, on a machine that has the `backup` module.
-With podman it asks beforehand whether any image is newer
-(`podman auto-update --dry-run`, which pulls nothing). When none is, it makes
-no backup and updates nothing; what comes later is taken by the next update,
-with its backup. It makes the backup whenever that question has no clear
-answer, and always with docker.
+An update makes a backup first on a machine that has the `backup` module,
+unless you set `KIWI_UPDATE_NO_BACKUP=1`. A failed backup stops the update.
+With podman it skips the backup and update when automatic updates are
+off or when `podman auto-update --dry-run` finds nothing newer and there
+are no earlier notes or changed image names to check. The dry run pulls
+nothing. When the answer is unclear, and always with docker, it makes
+the backup. The two manual options below skip the backup.
 
-An update waits while an apply runs on the machine. Both take the lock
-`/run/kiwi-apply.lock`, which kiwi-server's apply and its machine agent use too.
-The update makes its backup first and then waits for the lock. After 15 minutes
-it gives up, exits with 75 and is tried again six hours later; the update timer
-does not count that as a failure. `--go-back` and `--forget` wait the same way,
-but nothing is tried again for them. If an apply ran during the backup, the
-update makes another backup while it holds the lock.
+An update waits for the lock `/run/kiwi-apply.lock` that every apply takes:
+kiwi-server's, its machine agent's and a `kiwi-stack apply DIR` by hand. The update makes its backup before waiting and repeats
+it if it sees an apply ran meanwhile. After 15 minutes waiting for the lock
+it exits with 75 and asks systemd for another try six hours later. The update
+timer counts that exit as a success. `--go-back` and `--forget` wait the same way,
+but nothing is tried again for them.
 
 `kiwi-stack apply DIR` says when it has to wait for an update or another apply.
 It waits up to 15 minutes and exits with 75 if the lock is still taken.
+
+If a registry does not answer during a pull with docker or an automatic
+update with podman, kiwi-stack tries again after 60 and then 180 seconds.
+After three misses it postpones the update. A postponed update or a failed
+pull during a one-at-a-time podman update gets another try in six hours
+when `systemd-run` is available.
 
 With podman, a running container can carry another image name than its unit
 file. That is so after an apply gave the unit file
@@ -124,32 +171,29 @@ and the update goes on with the name in its unit file.
 
 ### When a new image does not work
 
-After an update, kiwi-stack checks every container that got a new image. It
+After an update, kiwi-stack checks containers it saw move to a new image. It
 waits as [verify](#how-verify-waits) does. A container without a health check
 must keep running for 30 seconds without a restart (`KS_UPDATE_SETTLE` sets
 another number of seconds). A container that shares the network of another
 container is restarted with that one; such a restart does not count against
 it.
 
-A container that never ran on its new image goes back to the image it had,
-whatever its label: its restart failed, or the runtime could not start it.
-Nothing of it can have changed its data, and a machine is never left with its
-VPN, its names or its proxy down on an image that does not start. The update
-says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`. A
+If a container never ran on its new image, kiwi-stack tries to put the old
+one back whatever its label. The new one cannot have changed its data.
+On success the update says `went back: kn-db 1a2b3c4d5e6f never started, 0f9e8d7c6b5a restored`. A
 container that started and stopped again a moment later did run; podman
 removes such a container, but that alone does not count as "never ran".
 
 Going back changes where the image name points. When another container uses
-the same image name, ran on the new image and does not have the label, the
+the same image name, lacks the label and might have run on the new image, the
 name stays on the new image: the container that never started stays down, the
 update says so and exits with 1, and `kiwi-stack status` names it first. Go
 back by hand with `kiwi-stack update --go-back NAME` once you have checked the
 other container.
 
-With podman, `podman auto-update` puts the old image back itself when a
-container does not start on its new image. The update says so, exits with 1,
-and notes the new image as one that container went back from, so the next
-update does not try it again. Another container of the same image name that
+When `podman auto-update` puts the old image back itself, kiwi-stack
+reports failure. If it can identify the rejected image, it writes a
+note so the next update skips it. Another container of the same image name that
 already runs the new image starts the old one at its next start; the update
 says that too, and `kiwi-stack status` shows it.
 
@@ -165,8 +209,8 @@ on the container:
   1. The image name the stack uses (for example
      `docker.io/library/nginx:1-alpine`) points at the image the container had
      before the update again. This is a tag on the machine. A restart, a reboot
-     and the next apply all start the old image, because an apply only pulls
-     images that the machine does not have.
+     and an apply use that image while the name points at it. If an apply
+     pulls the rejected image again, it tries to put the old tag back.
   2. The container restarts on the old image, and kiwi-stack checks that it is
      well there.
   3. The update says `went back: kn-nginx 1a2b3c4d5e6f unhealthy, 0f9e8d7c6b5a restored`
@@ -193,12 +237,13 @@ leave it on the old image as long as the registry still has the image it went
 back from. Several containers that use the same image name are kept together.
 When the registry has a newer image, the next update tries it and checks it in
 the same way. When the registry has the old image again, the note goes.
-`kiwi-stack update --forget NAME` makes the next update try the newest image
-again.
+After `kiwi-stack update --forget NAME`, a later update can try that image
+again unless another note holds the same image name back.
 
-`kiwi-stack update` exits with 1 when it leaves a container that is not well,
-and when a new image did not start, even if the container went back. It exits
-with what podman or docker returned when their part of the update failed.
+An update reports failure if it leaves a newly failing container on its new
+image, cannot put the old image back or finds it fails there too. A failed
+restart or a rollback reported by podman can still mean failure after
+the container goes back. A postponed update can exit with 0.
 
 Known gaps:
 
@@ -238,8 +283,8 @@ the same when you run it. An image goes when all of this is true:
 - No note of an update names it
   ([When a new image does not work](#when-a-new-image-does-not-work)).
 
-Images are only removed while every container of the stack is running and
-healthy. Otherwise kiwi-stack says `old images stay for now` and looks again
+Normally the quick check used by `status` must pass with no container still
+starting. Otherwise kiwi-stack says `old images stay for now` and looks again
 the next time.
 
 When the disk under the images is nearly full, or a new image does not fit on
@@ -253,29 +298,32 @@ it, kiwi-stack removes more, and says so:
   `kiwi-stack update --go-back` uses always stays: a note of the update names
   it.
 - When the pull of a new image fails because the disk has no room, the images
-  that the containers ran before go at any level, each if its own container is
-  well. The old images go too. Then the pull is tried once more. What a
+  that the containers ran before can go at any level (`old-images room`).
+  If the stack is unwell, each goes only if its own containers are well.
+  The old images go too. If any went, the pull gets another try. What a
   container ran before a running update stays until that update has checked it.
 
 kiwi-stack removes an image name by name, one without a name by its ID, and
 never by force, so podman or docker refuses an image that something uses after
-all. It never touches an image that has or had a name from another repository,
-or one that was made on the machine and never had a name. An image that was
-pulled by its digest goes like one that lost its name: when its repository is
-the stack's and nothing uses it.
+all. For an image without a tag, podman supplies its old names and docker
+its digests. If the runtime knows no names for it, the image stays.
 
-Nothing else in kiwi-stack removes images. An image of a repository the stack
-does not use stays until you remove it yourself, for example with
-`sudo podman image prune`.
+On podman an apply can also make room **before** a pull. From 85 % full,
+if both versions may not fit and the registry has the new image, it first
+tries `old-images room`. If space is still short and it has a digest to
+fetch the old image by, it can stop and remove the container and remove
+its old image. If the pull fails it tries to put the old image back.
 
-It says what it removed, for example
+`old-images` says what it removed, for example
 `old images removed: registry.example/app 2.1.0 2.2.0`, and then
 `2 old image(s) removed: 1.4 GB more room for images`.
 
 ## Backups
 
-`backup`, `snapshots` and `restore` exist on a machine that has the `backup`
-module. On any other machine they say so and stop. kiwi-server's page
+`backup`, `snapshots` and `restore` pass all arguments to the stack's
+`kiwi/backup.sh`. Without that script they say the backup module is missing
+and stop. If a restore breaks off, the affected containers stay down to
+protect their data. `verify` names the app to restore again. kiwi-server's page
 [Backups](https://kiwi-network.eu/docs/server/operations/#backing-up-the-machines-data) describes
 how backups are set up and restored.
 

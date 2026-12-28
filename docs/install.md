@@ -11,8 +11,8 @@ apply a bundle from kiwi-modules.
 
 - bash and systemd.
 - podman 4.4 or newer, or docker with the compose plugin. Which one is used
-  is written in the bundle. `kiwi-stack apply` installs or enables it when it
-  is missing.
+  is written in the bundle. On Debian and Armbian, `kiwi-stack apply` can
+  install a missing runtime. On other systems it must already be there.
 
 ## Supported systems
 
@@ -37,8 +37,10 @@ sudo ./install.sh install
 ```
 
 This puts the command at `/usr/local/bin/kiwi-stack` and the library at
-`/usr/local/lib/kiwi-stack/lib.sh`. `KIWI_PREFIX=/some/path` installs under
-another path.
+`/usr/local/lib/kiwi-stack/lib.sh`. `KIWI_PREFIX=/some/path` changes the
+installer's destination. The command still looks under `/usr/local` unless
+you set `KIWI_STACK_LIB` to the library file. An apply installs the command
+and library under `/usr/local` and the units use that path.
 
 `sudo ./install.sh update` does the same and replaces the installed copy.
 
@@ -48,5 +50,7 @@ another path.
 sudo ./install.sh uninstall
 ```
 
-This removes the command and the library. The stack on the machine stays:
-its containers, its units and `/etc/kiwi-server/stack.env` are not touched.
+This removes the command and the whole `/usr/local/lib/kiwi-stack/` folder,
+including `wg-key.sh` and `names-upstream.sh` if installed. The containers,
+units and `/etc/kiwi-server/stack.env` stay. Units that call the removed
+programs will need them back to work. Adding `--purge` has no further effect.

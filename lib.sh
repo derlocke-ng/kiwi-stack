@@ -2298,7 +2298,7 @@ case ${1:-} in
     state) state ;;
     tidy) shift; tidy "$@" ;;
     watch) watch ;;
-    *) echo "usage: kiwi-stack wg-key make|has PUBLIC|state|tidy [PUBLIC...]" >&2; exit 1 ;;
+    *) echo "usage: kiwi-stack wg-key make|has PUBLIC|state|tidy [PUBLIC...]|fill FILE|trial DEST NEW|watch" >&2; exit 1 ;;
 esac
 KIWI_WG_KEY
 }
