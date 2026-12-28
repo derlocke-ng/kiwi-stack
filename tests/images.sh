@@ -134,9 +134,22 @@ apply_images() {
     (KS_STACK_AUTO_UPDATE=registry; ks_stack_apply; ks_stack_waits) > "$d/out" 2>&1
     [[ ! -e $d/pull-pending && $(cat "$d/pulls") == b:1 && $(cat "$d/actions") == b.service ]] || bad "apply retry"
     [[ $(tail -1 "$d/out") == "images: a:1=here b:1=new c:1=here" ]] || bad "retry results"
+    # Two waited, and only one of them comes: it restarts now, although the list of what waits no longer names it.
+    reset_stack; : > "$d/pulls"; rm -f "$d/available"; : > "$KS_PENDING"; rc=0
+    printf 'a:1\nb:1\n' > "$d/pull-pending"
+    (KS_STACK_AUTO_UPDATE=registry; ks_stack_apply) > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 76 && $(cat "$d/actions") == a.service && $(cat "$d/pull-pending") == b:1 ]] || bad "one of two came"
+}
+# The number of a "too many requests", never a part of an image's version.
+reasons() {
+    eval "$(sed -n '/^REGISTRY_AWAY=/p; /^no_room() {/p; /^pull_reason() {/,/^}/p' kiwi-stack)"
+    rc=0; : > "$d/out"; : > "$d/actions"
+    [[ $(pull_reason "reading manifest 2.429.0 in registry/app:2.429.0: manifest unknown") == failed ]] || bad "a version with 429 in it"
+    [[ $(pull_reason "unexpected status code 429") == rate-limit && $(pull_reason "HTTP 429: slow down") == rate-limit ]] || bad "the registry's 429"
 }
 pulls
 rollback
+reasons
 apply_images
 # The VPN changes repository, Control can give the earlier image the new tag, and Photos has only 90 MB even
 # after its old image goes. One other change can go through. Use the same notes for an apply and for held.

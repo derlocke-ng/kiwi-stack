@@ -1789,7 +1789,7 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
-    if [[ -s ${KS_PENDING%/*}/pull-pending ]]; then
+    if [[ -s ${KS_PENDING%/*}/pull-pending || -n ${KS_RETRIED:-} ]]; then
         for svc in "${KS_STACK_SERVICES[@]}"; do
             img=$(ks_app_unit here podman "$KS_STACK_DIR" "$svc" | ks_unit_image) || continue
             if ks_retry_image "$img" && [[ " ${noted[*]} " != *" $svc "* ]]; then noted+=("$svc"); fi
@@ -2504,7 +2504,7 @@ ks_same_name() { [[ ${1#docker.io/} == "${2#docker.io/}" || ${1#docker.io/librar
 
 # With auto_update off an apply brings newer images under the same names (ks_stack_pull). Those of an app with a backup are
 # asked for before the files are written: whether it gets a new version is known then
-ks_retry_image() { grep -qsxF -- "$1" "${KS_PENDING%/*}/pull-pending"; }
+ks_retry_image() { grep -qsxF -- "$1" "${KS_PENDING%/*}/pull-pending" || grep -qxF -- "$1" <<<"${KS_RETRIED:-}"; }
 ks_ask_newer() { # IMAGE
     [[ ${KS_STACK_ONLY:-0} != 1 && " ${KS_ASKED[*]} " != *" $1 "* ]] || return 0
     [[ ${KS_STACK_AUTO_UPDATE:-registry} != registry ]] || ks_retry_image "$1" || return 0
@@ -3410,7 +3410,7 @@ ks_pull_image() { # IMAGE: three tries
         [[ -z $said ]] || printf '%s\n' "$said" >&2
         (( ! ok )) || break
         if grep -qiE 'no space left on device|disk quota exceeded' <<<"$said"; then KS_PULL_RESULT[$1]="no-space"
-        elif grep -qiE '(^|[^[:alnum:]])429([^[:alnum:]]|$)|too ?many ?requests|rate limit|pull limit' <<<"$said"; then KS_PULL_RESULT[$1]="rate-limit"
+        elif grep -qiE '(^|[^[:alnum:].:-])429([^[:alnum:].]|$)|too ?many ?requests|rate limit|pull limit' <<<"$said"; then KS_PULL_RESULT[$1]="rate-limit"
         elif grep -qiE 'pinging container registry|dial tcp|i/o timeout|connection refused|no such host|TLS handshake timeout|503 Service|502 Bad Gateway|connection reset|network is unreachable|no route to host|temporary failure in name resolution|connection timed out' <<<"$said"; then KS_PULL_RESULT[$1]=network
         else KS_PULL_RESULT[$1]=failed; fi
         # no room: the images the containers ran before go, however full the disk is, and at once again when some went
@@ -3491,7 +3491,9 @@ ks_pull_waits() {
     done
     (( ${#KS_PULL_WAIT[@]} )) || return 0
     # A second partial pull can have brought some of them. Their restarts need not wait for the rest.
-    printf '%s\n' "${KS_PULL_WAIT[@]}" > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"
+    [[ -n ${KS_RETRIED+set} ]] || KS_RETRIED=$(cat -- "$pending" 2>/dev/null) || true       # (what this apply tried again)
+    { printf '%s\n' "${KS_PULL_WAIT[@]}" > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"; } \
+        || ks_warn "could not write down which images are still to come (is the disk full?): the next apply asks for changed ones only"
     [[ $KS_STACK_RUNTIME == podman ]] || return 0
     for svc in "${KS_STACK_SERVICES[@]}"; do
         [[ " ${KS_IMAGES_WAITING[*]} " != *" $svc "* ]] || continue
@@ -3996,9 +3998,9 @@ ks_stack_apply() {
     if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then
         ks_not_up "cannot pull ${KS_PULL_MISSING[*]}, and this machine has no copy: the rest of the stack runs, what needs it waits for the next apply — is the registry reachable from this host?$(ks_waits_said " And ")"
     fi
+    (( ${#KS_PULL_WAIT[@]} )) || rm -f "${KS_PENDING%/*}/pull-pending"       # (all here: also when something else is not well)
     ks_stack_verified
     if (( ${#KS_PULL_WAIT[@]} )); then ks_not_up "the next apply will try these images again: ${KS_PULL_WAIT[*]}$(ks_waits_said ". And ")"; fi
-    rm -f "${KS_PENDING%/*}/pull-pending"
     ks_stack_old_images; ks_took ks_stack_old_images
     ks_say "stack is up in $KS_STACK_DIR — manage it with: sudo kiwi-stack start|stop|update|status|verify|logs"
     for url in "${KS_STACK_URLS[@]}"; do ks_say "  $url"; done

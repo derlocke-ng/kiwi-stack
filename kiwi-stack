@@ -1874,7 +1874,7 @@ REGISTRY_AWAY='pinging container registry|dial tcp|i/o timeout|connection refuse
 no_room() { grep -qiE 'no space left on device|disk quota exceeded' <<<"$1"; }       # WHAT-A-PULL-SAID
 pull_reason() {
     if no_room "$1"; then echo no-space
-    elif grep -qiE '(^|[^[:alnum:]])429([^[:alnum:]]|$)|too ?many ?requests|rate limit|pull limit' <<<"$1"; then echo rate-limit
+    elif grep -qiE '(^|[^[:alnum:].:-])429([^[:alnum:].]|$)|too ?many ?requests|rate limit|pull limit' <<<"$1"; then echo rate-limit
     elif grep -qiE "$REGISTRY_AWAY" <<<"$1"; then echo network
     else echo failed; fi
 }
@@ -1884,7 +1884,7 @@ declare -A PULL_RESULT=()
 pull_finished() {   # [WHY THE WHOLE PULL STOPPED]
     local image failed=() names=()
     if [[ -n ${1:-} ]]; then
-        for image in "${WAS_REF[@]}"; do PULL_RESULT[$image]=${PULL_RESULT[$image]:-$1}; done
+        for image in "${WAS_REF[@]}"; do [[ $image == *@* ]] || PULL_RESULT[$image]=${PULL_RESULT[$image]:-$1}; done      # (@: pinned, never updated)
     fi
     if (( ${#PULL_RESULT[@]} )); then mapfile -t names < <(printf '%s\n' "${!PULL_RESULT[@]}" | LC_ALL=C sort); fi
     for image in "${names[@]}"; do
@@ -2075,6 +2075,7 @@ rolled_back() {   # NAME
     UPDATE_RC=1
     if [[ -n $old && ( $(runs_image "$name") != "$old" || $(image_id "$old" || true) != "$old" ) ]]; then
         echo "update: $name did not start on its new image: cannot confirm it runs the earlier one" >&2
+        [[ -z $ref ]] || PULL_RESULT[$ref]=failed
         return 0
     fi
     echo "update: $name did not start on its new image: podman put the old one back" >&2
@@ -2119,6 +2120,9 @@ update_docker() {
             else PULL_RESULT[$image]=current; fi
         done
         if (( rc )); then UPDATE_RC=$rc; pull_finished "$PULL_REASON"; return 0; fi
+        if [[ " ${PULL_RESULT[*]} " == *" unavailable "* ]]; then      # nothing restarts now: what came is not in use yet
+            for image in "${!PULL_RESULT[@]}"; do [[ ${PULL_RESULT[$image]} != new ]] || PULL_RESULT[$image]=fetched-unavailable; done
+        fi
         pull_finished
         (( ! UPDATE_RC )) || return 0
     else
