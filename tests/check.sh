@@ -7,6 +7,7 @@ shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh te
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
+(cd tests && python3 -m unittest test_stack)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -2410,7 +2411,7 @@ printf "%s\n" KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_VERSION=1 KS_
 role() ( # SEED ks_main|ks_stack_standalone ARGUMENT...: what it does, in its order
     set +eu
     . "$t/stack.sh"
-    KS_STACK_ENV=$t/stack.env KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+    KS_STACK_ENV=$t/stack.env KS_APPLY_LOCK=$t/lock KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
     echo "STACK_SEED_ID=$1" > "$KS_STACK_ENV"; shift
     for f in ks_silence ks_wait_dns ks_base ks_trust_ca ks_stack_apply ks_stack_parts ks_post_script ks_stack_waits; do eval "$f() { echo \"did $f\"; }"; done
     ks_role_apply() { echo "did the data disks"; ks_stack_apply; }

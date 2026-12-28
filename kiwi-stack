@@ -734,7 +734,14 @@ timers_from_now() {
     systemctl daemon-reload || true
     systemctl enable -q "${past[@]}" 2>/dev/null || true
 }
-host_units() { local verb=$1 u; shift; for u in $STACK_UNITS; do systemctl "$verb" "$@" "$u" 2>/dev/null || true; done; }
+UNITS_STARTED=()
+host_units() {
+    local verb=$1 u; shift
+    for u in $STACK_UNITS; do
+        [[ " ${UNITS_STARTED[*]} " == *" $u "* ]] && continue
+        systemctl "$verb" "$@" "$u" 2>/dev/null || true
+    done
+}
 before_stack() { [[ " $(systemctl show -p Before --value "$1" 2>/dev/null) " == *" kiwi-stack.service "* ]]; }      # UNIT
 # The ones that start before the stack (Before=kiwi-stack.service) run before any container does, also when a person starts a
 # stopped stack: the machine starts them in that order by itself, `kiwi-stack start` started the containers first
@@ -742,7 +749,7 @@ units_before() {
     local u
     for u in $STACK_UNITS; do
         before_stack "$u" || continue
-        systemctl start "$u" || echo "kiwi-stack: $u did not start: journalctl -u $u" >&2
+        if systemctl start "$u"; then UNITS_STARTED+=("$u"); else echo "kiwi-stack: $u did not start: journalctl -u $u" >&2; fi
     done
 }
 # All of them stopped. One that starts before the stack (the machine's WireGuard, kn-mesh) is stopped by systemd after it:
@@ -1399,6 +1406,7 @@ is_well() {      # CONTAINER: it runs, and its health check, where it has one, s
 }
 old_images() {   # [quiet|room]   quiet: nothing said when there is nothing to remove (an apply, an update); room: quiet, and
     # a pull just found no room: the images the containers ran before go at any level, not only from 90 % full on
+    [[ $# == 0 || ( $# == 1 && ( $1 == quiet || $1 == room ) ) ]] || { echo "usage: kiwi-stack old-images [quiet|room]" >&2; return 1; }
     local quiet=${1:-} level=90 out kind a b c s id repo tag name plain prev now n=0 said root use='' well=0 told=0
     local -A repos=() named=() keep=() before=() used=() runs=() ran_now=() ran_before=() names=() byname=() todo=() tags=() shown=() has=()
     local -A nameless=() known=() byid=() gone=() cur=() pre=()

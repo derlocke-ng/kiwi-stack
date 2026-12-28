@@ -105,7 +105,11 @@ An update waits while an apply runs on the machine. Both take the lock
 The update makes its backup first and then waits for the lock. After 15 minutes
 it gives up, exits with 75 and is tried again six hours later; the update timer
 does not count that as a failure. `--go-back` and `--forget` wait the same way,
-but nothing is tried again for them.
+but nothing is tried again for them. If an apply ran during the backup, the
+update makes another backup while it holds the lock.
+
+`kiwi-stack apply DIR` says when it has to wait for an update or another apply.
+It waits up to 15 minutes and exits with 75 if the lock is still taken.
 
 With podman, a running container can carry another image name than its unit
 file. That is so after an apply gave the unit file

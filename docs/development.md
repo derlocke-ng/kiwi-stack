@@ -11,7 +11,7 @@ here reaches every machine of a fleet.
 bash tests/check.sh
 ```
 
-It needs `shellcheck`. It checks what can be checked without a machine: both
+It needs `shellcheck` and Python 3. It checks what can be checked without a machine: both
 scripts parse, `shellcheck` finds nothing, and the command answers sensibly
 when it is called without a bundle or without root.
 

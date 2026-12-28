@@ -3913,6 +3913,7 @@ ks_stack_parts() {
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
     ks_stack_units_after "$restarted"
     sync -f "$KS_STACK_DIR" 2>/dev/null || sync
+    mkdir -p "${KS_APPLIED%/*}" && touch "$KS_APPLIED"
     ks_stack_verified
     ks_stack_old_images
     return 0
@@ -3929,12 +3930,32 @@ ks_bundle_known() { # STACK.SH
     (( ! ${#unknown[@]} )) || ks_die "this bundle needs a newer kiwi-stack than the one installed here: it sets ${unknown[*]}, which this one does not know. Nothing was changed"
 }
 
+# The agent may pass its lock on, or keep it while it waits for us. Opening the file again and waiting on it would
+# then wait for ourselves. An open file alone says nothing: the lock has to be on that very descriptor.
+ks_apply_locked() { # FILE
+    local pid=$BASHPID fd
+    while (( pid )); do
+        for fd in /proc/"$pid"/fd/*; do
+            [[ $fd -ef $1 ]] && grep -q '^lock:.* FLOCK .* WRITE ' "/proc/$pid/fdinfo/${fd##*/}" 2>/dev/null && return 0
+        done
+        pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null) || break
+    done
+    return 1
+}
+
 ks_stack_standalone() { # DIR   — `kiwi-stack apply DIR`: a bundle without a role script
-    local dir=$1
+    local dir=$1 lock=${KS_APPLY_LOCK:-/run/kiwi-apply.lock}
     [[ $EUID -eq 0 ]] || ks_die "this must run as root"
     [[ -f $dir/stack.sh ]] || ks_die "$dir is not a stack bundle (no stack.sh) — kiwi-modules render writes one"
     KS_BUNDLE_DIR=$(readlink -f "$dir")
     ks_bundle_known "$KS_BUNDLE_DIR/stack.sh"
+    if ! ks_apply_locked "$lock"; then
+        exec 8>>"$lock"
+        if ! flock -n 8; then
+            echo "kiwi-stack: waiting for another apply or update to finish" >&2
+            flock -w "${KS_APPLY_LOCK_WAIT:-900}" 8 || { echo "kiwi-stack: try again when it is done" >&2; exit 75; }
+        fi
+    fi
     # shellcheck disable=SC1091
     . "$KS_BUNDLE_DIR/stack.sh"
     KS_OS=$(ks_detect_os)
