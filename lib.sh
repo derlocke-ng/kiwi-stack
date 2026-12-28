@@ -3269,7 +3269,8 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
         for img in "${KS_STACK_IMAGES[@]}"; do
             if [[ $img != "$want" && $(ks_image_id podman "$img") == "$id" ]]; then kept=$img; break; fi
         done
-        need=$(ks_image_bytes "$want" "$manifest") || need=''
+        # (packed as they travel; unpacked and beside the download they take up to three times that)
+        need=$(ks_image_bytes "$want" "$manifest") && need=$((need * 3)) || need=''
         if [[ -n $free && -n $need ]] && (( free >= need )); then continue; fi
         old=$(podman image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$id" 2>/dev/null || true)
         if [[ -z $kept ]]; then

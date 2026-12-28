@@ -563,7 +563,7 @@ podman() {
         "image inspect"*Size*old) echo 120000000 ;;
         "image inspect"*old) echo oldref ;;
         image*) return 1 ;;
-        "manifest inspect"*) echo "{\"layers\":[{\"size\":140000000}]}" ;;
+        "manifest inspect"*) echo "{\"layers\":[{\"size\":46000000}]}" ;;
         rm*|stop*) echo "$NAME" >> "$d/removed" ;;
     esac
 }
@@ -687,8 +687,8 @@ KS_STACK_IMAGES=(docker.io/library/photos:1-alpine docker.io/pihole/pihole:lates
 KS_STACK_SERVICES=(km-photos km-pihole)
 room() { : > "$log"; ks_stack_make_room docker.io/library/photos:1-alpine > "$log.said" 2>&1; }
 # 245 MB after removal. The size of an index entry alone says nothing about the layers.
-fits="{\"config\":{\"size\":1000},\"layers\":[{\"size\":150000000},{\"size\":80000000}]}"
-for reply in "" "{\"manifests\":[{\"size\":1400}]}" "{\"layers\":[{\"size\":4000},{}]}" "${fits/80000000/95000000}"; do
+fits="{\"config\":{\"size\":1000},\"layers\":[{\"size\":50000000},{\"size\":26000000}]}"      # (times three: unpacked)
+for reply in "" "{\"manifests\":[{\"size\":1400}]}" "{\"layers\":[{\"size\":4000},{}]}" "${fits/26000000/32000000}"; do
     for running in true false; do
         room
         if grep -q "systemctl\\|rmi\\|podman rm" "$log"; then echo "took the only image without room for the new one" >&2; exit 1; fi
