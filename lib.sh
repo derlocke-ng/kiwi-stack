@@ -1488,6 +1488,8 @@ KS_CHANGED=()
 KS_NAMES_ONLY=()        # quadlets that changed in nothing but the names they give their container
 KS_IMAGE_ONLY=()        # quadlets that changed in nothing but the name of their image (and those names)
 KS_IMAGES_MOVED=()      # of those, the services that restart after all (ks_stack_images_now)
+declare -gA KS_BEFORE_UNIT=()       # a working quadlet to put back when its new image does not come
+KS_IMAGES_WAITING=()                # services that cannot restart yet, even in the update window
 KS_LIVE_CHANGED=()      # files that changed and that their part reads again by itself (KS_STACK_LIVE)
 KS_TLS_CHANGED=()       # the reverse proxy's certificates, keys and configuration that changed: a reload takes them (ks_proxy_file)
 KS_NAMES_FAILED=()
@@ -1528,13 +1530,14 @@ ks_stack_remember() {   # the files and quadlets as they are before the apply wr
     if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then
         for q in "${KS_STACK_SERVICES[@]}"; do KS_BEFORE_PARTS[$q]=$(ks_app_unit here docker "$KS_STACK_DIR" "$q"); done
     fi
-    KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=(); KS_BEFORE_IMAGELESS=()
+    KS_BEFORE_NAMELESS=(); KS_BEFORE_NAMES=(); KS_BEFORE_IMAGELESS=(); KS_BEFORE_UNIT=()
     local p
     for q in "${KS_STACK_QUADLETS[@]}"; do
         p=$(ks_quadlet_path "$q")
         [[ -f $p ]] || continue
         KS_BEFORE[$p]=$(sha256sum < "$p")
         if [[ $q == *.container ]]; then
+            KS_BEFORE_UNIT[$p]=$(base64 -w0 < "$p")
             KS_BEFORE_NAMELESS[$p]=$(ks_nameless "$p")
             KS_BEFORE_NAMES[$p]=$(ks_names_of "$p")
             KS_BEFORE_IMAGELESS[$p]=$(ks_imageless "$p")
@@ -1753,6 +1756,7 @@ ks_stack_names_now() {      # the names reach the running containers; KS_NAMES_F
     local q n=0
     KS_NAMES_FAILED=()
     for q in "${KS_NAMES_ONLY[@]}"; do
+        [[ " ${KS_IMAGES_WAITING[*]} " != *" $(basename "$q" .container) "* ]] || continue
         if ks_stack_names_live "$q"; then n=$((n + 1)); else KS_NAMES_FAILED+=("$(basename "$q" .container)"); fi
     done
     (( n )) && ks_say "$n container(s) took the machine's new names without a restart"
@@ -1774,14 +1778,14 @@ ks_stack_runs_image() {
 # The containers whose quadlet changed in nothing but the name of its image (KS_IMAGE_ONLY, and those an earlier run noted
 # and did not get to), after the pull: one that runs the image the new name points at is left as it runs. Its unit is
 # written and read already, so its next start and the next update go by the new name (kiwi-stack update asks by the
-# unit's name, not the container's). Another image, a name that is not on this machine, or a container that does not
-# run: KS_IMAGES_MOVED, and it restarts as for any other change.
+# unit's name, not the container's). Another image, or a container that does not run: KS_IMAGES_MOVED, and it restarts
+# as for any other change. One whose image did not come is among KS_KEPT (ks_pull_waits).
 # With auto_update off the apply is how images change: it pulled the newer ones under the names they had (ks_stack_pull),
 # and that changes no quadlet. A container that runs an earlier image than its name stands for now is one of
 # KS_IMAGES_MOVED too. Until 0.9.87 it went on with the earlier one until something else restarted it, at any hour. A
 # change that came from the control node (KS_HOLD_RESTARTS) waits for the update window with it (ks_stack_hold).
 ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged)
-    local svc q img quiet=() noted=() newer=()
+    local svc q img quiet=() noted=() newer=() missing=0
     KS_IMAGES_MOVED=()
     mapfile -t noted < <({ cat -- "$(ks_pending_images)" 2>/dev/null || true
                          for q in "${KS_IMAGE_ONLY[@]}"; do basename "$q" .container; done; } | sort -u)
@@ -1802,15 +1806,23 @@ ks_stack_images_now() { # DUE...   (the services that restart anyway: not judged
     KS_IMAGES_MOVED+=("${newer[@]}")
     for svc in "${noted[@]}"; do
         [[ -n $svc && " ${KS_STACK_SERVICES[*]} " == *" $svc "* && " $* ${KS_KEPT[*]} " != *" $svc "* ]] || continue
-        img=$(sed -n 's/^Image=//p' "$KS_QUADLET_DIR/$svc.container" 2>/dev/null | head -n 1) || true
-        if ks_stack_runs_image "$svc" "$img"; then quiet+=("$svc"); else KS_IMAGES_MOVED+=("$svc"); fi
+        img=$(ks_app_unit here podman "$KS_STACK_DIR" "$svc" | ks_unit_image)
+        if ks_stack_runs_image "$svc" "$img"; then quiet+=("$svc")
+        elif [[ -n $img ]] && ! ks_image_here "$img"; then
+            # A pending name alone says nothing about whether the image is here now.
+            KS_PULL_RESULT[$img]=failed; KS_PULL_MISSING+=("$img"); missing=1
+        else KS_IMAGES_MOVED+=("$svc"); fi
     done
+    (( ! missing )) || ks_pull_waits
     # (kept until they have restarted, with the others that are due)
     if (( ${#KS_IMAGES_MOVED[@]} )); then
         { cat -- "$KS_PENDING" 2>/dev/null || true; printf '%s\n' "${KS_IMAGES_MOVED[@]}"; } | sort -u > "$KS_PENDING.tmp" \
             && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
     fi
-    rm -f "$(ks_pending_images)"
+    # held needs to know which ones still wait, also after the working quadlet went back.
+    if (( ${#KS_IMAGES_WAITING[@]} )); then
+        printf '%s\n' "${KS_IMAGES_WAITING[@]}" > "$(ks_pending_images).tmp" && ks_replace "$(ks_pending_images).tmp" "$(ks_pending_images)"
+    else rm -f "$(ks_pending_images)"; fi
     (( ! ${#quiet[@]} )) || ks_say "left as they run, their image has another name and is the same: ${quiet[*]}"
     return 0
 }
@@ -2078,7 +2090,10 @@ ks_stack_tls_reload() { # RESTARTED...   (the services this apply restarted)
             fi
         fi
         why=''; if (( rc == 2 )) && [[ -n $KS_PROXY_SAID ]]; then why=" ($KS_PROXY_SAID)"; fi
-        if (( held )); then
+        if [[ " ${KS_IMAGES_WAITING[*]} " == *" $svc "* ]]; then
+            ks_warn "$svc did not reload $what$why: the restart waits for its image"
+            keep=1
+        elif (( held )); then
             ks_warn "$svc did not reload $what$why: it restarts in the update window"
             { cat -- "$KS_PENDING" 2>/dev/null || true; echo "$svc"; } | sort -u > "$KS_PENDING.tmp"
             ks_replace "$KS_PENDING.tmp" "$KS_PENDING"
@@ -3166,7 +3181,7 @@ ks_same_repo() { # IMAGE IMAGE   — the same software, another tag or digest of
 
 ks_earlier_image() { # IMAGE   — it cannot be pulled, and no copy is here: what needs it goes on with the image it has
     # The quadlet names the new image already, so its next start would fail and leave the app down, on a machine that
-    # has the one it ran on until now. Only another tag of the same software; the weekly update brings the real one.
+    # has the one it ran on until now. Only another tag of the same software; the next apply asks for the real one.
     local img=$1 name id ref have='' who=() refs=()
     [[ $KS_STACK_RUNTIME == podman ]] || return 1
     while read -r name id ref; do
@@ -3183,66 +3198,97 @@ ks_earlier_image() { # IMAGE   — it cannot be pulled, and no copy is here: wha
     return 0
 }
 
+# The sizes in an index are those of the manifests, not the images. Count every layer of the image
+# for this machine. Without its sizes (or a reader for them) the only copy stays here.
+ks_image_bytes() { # IMAGE MANIFEST
+    local ref=${1%%@*} manifest=$2 arch='' bytes
+    if [[ $manifest == *'"manifests"'* ]]; then
+        arch=$(podman info --format '{{.Host.Arch}}' 2>/dev/null) || return 1
+        [[ ${ref##*/} != *:* ]] || ref=${ref%:*}
+    fi
+    while :; do
+        bytes=$(python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)
+if "manifests" in m:
+    digest, = (i["digest"] for i in m["manifests"] if i.get("platform", {}).get("os") == "linux" and i["platform"]["architecture"] == sys.argv[1])
+    print(digest)
+else:
+    layers = m["layers"]
+    sizes = [item["size"] for item in layers + ([m["config"]] if "config" in m else [])]
+    if layers and all(type(n) is int and n > 0 for n in sizes):
+        print(sum(sizes))
+' "$arch" 2>/dev/null <<<"$manifest") || return 1
+        if [[ $bytes =~ ^[1-9][0-9]{0,17}$ ]]; then echo "$bytes"; return 0; fi
+        [[ -n $arch && $bytes =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+        manifest=$(podman manifest inspect "$ref@$bytes" 2>/dev/null </dev/null) || return 1
+        arch=''
+    done
+}
+
 ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images this machine lacks
-    # A changed image (nginx:1 to nginx:1-alpine) is pulled while the container still holds the
-    # old one: on a master in RAM (crumble, 19 Nov 2026: 55 MB free) the pull fails. A container
-    # already stopped whose image the stack no longer names goes, with its image, before the pull;
-    # the units bring it back on the new one a moment later.
-    # Only where both do not fit, and only when the registry has the new one now: it took the running
-    # image of a machine whose registry was away, and the app, or the network, was gone (a review, 20 Dec
-    # 2026). Should the pull fail all the same, the old image is pulled again and it runs on that.
+    # A changed image is pulled while the container still holds the old one: on a master in RAM
+    # (crumble, 19 Nov 2026: 55 MB free) the pull fails. An ordinary app can stop for the pull
+    # if its image stays under another name or the new one fits once the old one goes.
     [[ $KS_STACK_RUNTIME == podman && $# -gt 0 ]] || return 0
-    local root use names keep id name img want free size old
+    local root use names id name img want free size old prefix=${KS_STACK_PREFIX:-} manifest need kept
     root=$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) || return 0
     use=$(df --output=pcent "$root" 2>/dev/null | tail -1 | tr -dc 0-9)
     (( ${use:-0} >= ${KS_ROOM_AT:-85} )) || return 0
-    # compared by their first 12 hex digits: `podman ps` shows those, `image inspect` all 64
-    keep=" "
-    for img in "${KS_STACK_IMAGES[@]}"; do
-        id=$(podman image inspect --format '{{.Id}}' "$img" 2>/dev/null || true)
-        id=${id#sha256:}
-        [[ -n $id ]] && keep+="${id:0:12} "
-    done
     names=" ${KS_STACK_SERVICES[*]} "
     while read -r name id; do
         id=${id#sha256:}
-        id=${id:0:12}
-        [[ -n $name && -n $id && $names == *" $name "* && $keep != *" $id "* ]] || continue
-        want=$(sed -n 's/^Image=//p' "${KS_QUADLET_DIR:-/etc/containers/systemd}/$name.container" 2>/dev/null | head -n 1)
-        [[ -n $want ]] || continue
+        [[ -n $name && -n $id && $names == *" $name "* && " ${KS_KEPT[*]} " != *" $name "* ]] || continue
+        want=$(ks_app_unit here podman "${KS_STACK_DIR:-}" "$name" | ks_unit_image)
+        [[ -n $want && " $* " == *" $want "* ]] || continue
         if podman image exists "$want" 2>/dev/null; then continue; fi       # (pulled for another container a moment ago)
         # the new one is about as big as the old one: half as much again and 200 MB free is room for both
-        free=$(df --output=avail -B1 "$root" 2>/dev/null | tail -1 | tr -dc 0-9 || true)
-        size=$(podman image inspect --format '{{.Size}}' "$id" 2>/dev/null | tr -dc 0-9 || true)
-        if [[ -n $size ]] && (( ${free:-0} > size * 3 / 2 + 200000000 )); then continue; fi
-        if ! podman manifest inspect "$want" >/dev/null 2>&1 </dev/null; then
+        free=$(df --output=avail -B1 "$root" 2>/dev/null | awk 'END {print $1}') || free=''
+        size=$(podman image inspect --format '{{.Size}}' "$id" 2>/dev/null) || size=''
+        [[ $size =~ ^[1-9][0-9]{0,17}$ ]] || size=''
+        if [[ -n $size && $free =~ ^[1-9][0-9]{0,17}$ ]] && (( free > size * 3 / 2 + 200000000 )); then continue; fi
+        if ! manifest=$(podman manifest inspect "$want" 2>/dev/null </dev/null); then
             ks_warn "the disk is ${use}% full, and the registry does not answer for $want: $name keeps the image it has"
             continue
         fi
         # first what no container runs: the stack's old images, and the earlier ones kept for a go-back by hand
         /usr/local/bin/kiwi-stack old-images room </dev/null || true
-        free=$(df --output=avail -B1 "$root" 2>/dev/null | tail -1 | tr -dc 0-9 || true)
-        if [[ -n $size ]] && (( ${free:-0} > size * 3 / 2 + 200000000 )); then continue; fi
-        old=$(podman image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$id" 2>/dev/null || true)
-        if [[ -z $old ]]; then      # (an image made here: no registry could give it back)
-            ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
-            continue
-        fi
-        # what the pull itself goes through (its VPN, its names) or the way in to it: stopped, the new image and the old one
-        # may both be out of reach, and the machine with them (a review, 27 Dec 2026)
+        free=$(df --output=avail -B1 "$root" 2>/dev/null | awk 'END {print $1}') || free=''
+        [[ $free == 0 || $free =~ ^[1-9][0-9]{0,17}$ ]] || free=''
+        if [[ -n $size && -n $free ]] && (( free > size * 3 / 2 + 200000000 )); then continue; fi
+        # What the pull itself goes through (its VPN, its names) or the way in to it: stopped, the new image and the old one
+        # may both be out of reach, and the machine with them. The stack's proxy can be the way to the control page.
         case $name in
-            *-vpn-server|*-vpn-client|*-pihole|*-dns-up|*-fed-link|*-fed-dns|*-control|*-control-public)
+            "$prefix-vpn-server"|"$prefix-vpn-client"|"$prefix-pihole"|"$prefix-dns-up"|"$prefix-fed-link"|"$prefix-fed-dns"|"$prefix-control"|"$prefix-control-public"|"$prefix-nginx"|"${KS_STACK_VPN_CONTAINER:-}")
                 ks_warn "the disk is ${use}% full: $name keeps its image until $want is here"
                 continue ;;
         esac
-        # A manifest is no promise the layers will come. Never take a running app down to find out.
-        [[ $(podman container inspect -f '{{.State.Running}}' "$name" 2>/dev/null) == false ]] || continue
-        ks_say "the disk is ${use}% full: $name is stopped, its old image makes room for the new one"
+        [[ ${KS_HOLD_RESTARTS:-0} != 1 ]] || continue
+        # Another tag the stack still needs stays here, even if the registry has forgotten the old digest.
+        kept=''
+        for img in "${KS_STACK_IMAGES[@]}"; do
+            if [[ $img != "$want" && $(ks_image_id podman "$img") == "$id" ]]; then kept=$img; break; fi
+        done
+        need=$(ks_image_bytes "$want" "$manifest") || need=''
+        if [[ -n $free && -n $need ]] && (( free >= need )); then continue; fi
+        old=$(podman image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$id" 2>/dev/null || true)
+        if [[ -z $kept ]]; then
+            if [[ -z $old ]]; then      # (an image made here: no registry could give it back)
+                ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
+                continue
+            fi
+            if [[ -z $need || -z $free || -z $size ]] || (( free + size < need )); then
+                ks_warn "$name keeps its image: there may not be room for $want even after removing it"
+                continue
+            fi
+        fi
+        ks_say "the disk is ${use}% full: $name stops to make room for $want"
         # its unit first, so that systemd does not bring it back on the old image meanwhile
-        systemctl stop "$name.service" >/dev/null 2>&1 || podman stop -t 20 "$name" >/dev/null 2>&1 || true
+        systemctl stop "$name.service" >/dev/null 2>&1 || podman stop -t 20 "$name" >/dev/null 2>&1 || continue
         podman rm -f "$name" >/dev/null 2>&1 || true
-        podman rmi "$id" >/dev/null 2>&1 || true
-        podman pull -q "$want" >/dev/null 2>&1 </dev/null && continue
+        [[ -n $kept ]] || podman rmi "$id" >/dev/null 2>&1 || true
+        # Asked here already: the ordinary pull must not turn a success into a failure if the registry goes away.
+        if podman pull -q "$want" >/dev/null 2>&1 </dev/null; then KS_PULL_RESULT[$want]=new; continue; fi
         # back to the one it had: still here where another container uses it, else from the registry
         if podman tag "$id" "$want" >/dev/null 2>&1; then
             ks_warn "cannot pull $want: $name runs on its earlier image again"
@@ -3250,10 +3296,10 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
         fi
         # (room for it: the stack's own old images, which go while a container is not well on a disk this full)
         /usr/local/bin/kiwi-stack old-images quiet >/dev/null 2>&1 </dev/null || true
-        if podman pull -q "$old" >/dev/null 2>&1 </dev/null && podman tag "$old" "$want" >/dev/null 2>&1; then
+        if [[ -n $old ]] && podman pull -q "$old" >/dev/null 2>&1 </dev/null && podman tag "$old" "$want" >/dev/null 2>&1; then
             ks_warn "cannot pull $want: $name runs on its earlier image again"
         fi
-    done < <(podman ps -a --format '{{.Names}} {{.ImageID}}' 2>/dev/null)
+    done < <(podman ps -a --format '{{.Names}} {{.ImageID}}' --no-trunc 2>/dev/null)
     return 0
 }
 
@@ -3409,7 +3455,7 @@ ks_stack_pull() {
     # (a cache on the LAN that goes in the middle holds no pull up: kiwi-stack cache-watch)
     [[ ! -x /usr/local/bin/kiwi-stack ]] || ( /usr/local/bin/kiwi-stack cache-watch $$ </dev/null >/dev/null 2>&1 7>&- 8>&- & )
     for img in "${want[@]}"; do
-        if ! ks_pull_image "$img"; then
+        if [[ ${KS_PULL_RESULT[$img]:-} != new ]] && ! ks_pull_image "$img"; then
             # a registry that is down must not stop an apply that has the image already
             if { [[ $KS_STACK_RUNTIME == podman ]] && podman image exists "$img"; } ||
                { [[ $KS_STACK_RUNTIME == docker ]] && docker image inspect "$img" >/dev/null 2>&1; }; then
@@ -3431,25 +3477,37 @@ ks_stack_pull() {
 # Keep the names across applies: a tag made by ks_earlier_image looks just like a successful pull on the next run.
 # An app that needs a backup must be asked about that image before its files change, as with auto_update off.
 ks_pull_waits() {
-    local img svc pending=${KS_PENDING%/*}/pull-pending names=()
+    local img svc q pending=${KS_PENDING%/*}/pull-pending names=()
     (( ${#KS_PULL_RESULT[@]} )) || return 0
     mapfile -t names < <(printf '%s\n' "${!KS_PULL_RESULT[@]}" | LC_ALL=C sort)
     KS_PULL_LINE=images:
     for img in "${names[@]}"; do
         KS_PULL_LINE+=" $img=${KS_PULL_RESULT[$img]}"
         case ${KS_PULL_RESULT[$img]} in new|current|here|held|backup) continue ;; esac
+        [[ " ${KS_PULL_WAIT[*]} " != *" $img "* ]] || continue
         echo "not updated yet: $img"
         KS_PULL_WAIT+=("$img")
     done
     (( ${#KS_PULL_WAIT[@]} )) || return 0
-    { cat -- "$pending" 2>/dev/null || true; printf '%s\n' "${KS_PULL_WAIT[@]}"; } | sort -u > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"
+    # A second partial pull can have brought some of them. Their restarts need not wait for the rest.
+    printf '%s\n' "${KS_PULL_WAIT[@]}" > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"
     [[ $KS_STACK_RUNTIME == podman ]] || return 0
     for svc in "${KS_STACK_SERVICES[@]}"; do
+        [[ " ${KS_IMAGES_WAITING[*]} " != *" $svc "* ]] || continue
         img=$(ks_app_unit here podman "$KS_STACK_DIR" "$svc" | ks_unit_image) || continue
-        [[ -n $img && " ${KS_PULL_WAIT[*]} " == *" $img "* ]] && systemctl is-active -q "$svc.service" 2>/dev/null || continue
-        KS_KEPT+=("$svc")
-        if grep -qsxF -- "$svc" "$KS_PENDING"; then KS_KEPT_DUE+=("$svc"); fi
+        [[ -n $img && " ${KS_PULL_WAIT[*]} " == *" $img "* ]] || continue
+        ks_warn "$svc waits for $img (${KS_PULL_RESULT[$img]}). The next apply tries again."
+        KS_KEPT+=("$svc"); KS_IMAGES_WAITING+=("$svc")
+        # A change to the image name alone has not reached restart-pending yet. Keep that restart too.
+        if grep -qsxF -- "$svc" "$KS_PENDING" "$(ks_pending_images)" "$(ks_pending_names)"; then KS_KEPT_DUE+=("$svc"); fi
+        # A boot before then must still start the old version, even when the new name is in another repository.
+        q=$KS_QUADLET_DIR/$svc.container
+        if [[ -n ${KS_BEFORE_UNIT[$q]:-} && " ${KS_PULL_MISSING[*]} " == *" $img "* ]]; then
+            base64 -d <<<"${KS_BEFORE_UNIT[$q]}" | ks_write "$q" 0600 "$(stat -c %U:%G -- "$q")"
+            KS_RELOAD_DUE=1
+        fi
     done
+    ks_reload
     return 0
 }
 
@@ -3889,7 +3947,7 @@ ks_stack_apply() {
     ks_say "starting the stack (${KS_STACK_MODULES[*]})"
     ks_stack_units; ks_took ks_stack_units
     ks_enable kiwi-stack.service
-    if [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service && (( ! ${KS_STACK_FROM_THE_START:-0} )); then
+    if [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service && (( ! ${KS_STACK_FROM_THE_START:-0} || ${#KS_IMAGES_WAITING[@]} )); then
         # a running stack: what is new starts, what changed restarts (a bind mount keeps the old
         # inode, so a changed file needs it), and the rest goes on serving (problem 55). What
         # lives in another's network follows it by BindsTo.
@@ -4031,7 +4089,11 @@ ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a st
 # images) are the same as before and are left out: seconds instead of minutes.
 ks_stack_parts() {
     [[ -x /usr/local/bin/kiwi-stack && -f $KS_STACK_ENV ]] || { ks_say "no stack here yet: the whole role instead"; return 1; }
-    local restarted=0 touched=()
+    local restarted=0 touched=() img
+    # This path pulls nothing. If an image went away, let the full apply fetch it before any restart.
+    if [[ $KS_STACK_RUNTIME == podman ]]; then
+        for img in "${KS_STACK_IMAGES[@]}"; do ks_image_here "$img" || { ks_say "$img is missing: the whole role instead"; return 1; }; done
+    fi
     KS_STACK_ONLY=1         # (no image is asked for: ks_ask_newer)
     ks_stack_snapshot
     ks_say "only the stack changed: its names and files, and what changed restarts"

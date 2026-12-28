@@ -203,6 +203,9 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertEqual(codes, [int(n) for n in re.findall(r'exit code (\d+)', waits)])
 
     def test_held(self):
+        self.env["KS_QUADLET_DIR"] = str(self.home)
+        (self.home / "kn-app.container").write_text("Image=app:1\n")
+        self.stub("podman", '[[ $* == "image exists app:1" ]]')
         for runtime, unit in [('docker', 'kiwi-stack.service'), ('podman', 'kn-app.service')]:
             self.stack(runtime)
             self.stub('systemctl', 'echo "$*" >> calls')

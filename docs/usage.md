@@ -334,9 +334,15 @@ its digests. If the runtime knows no names for it, the image stays.
 
 On podman an apply can also make room **before** a pull. From 85 % full,
 if both versions may not fit and the registry has the new image, it first
-tries `old-images room`. If space is still short and it has a digest to
-fetch the old image by, it can stop and remove the container and remove
-its old image. If the pull fails it tries to put the old image back.
+tries `old-images room`. The VPN, name services, control page and the
+stack's reverse proxy keep running. An app whose restart waits for the
+update window keeps running too.
+
+An ordinary app can stop briefly if another name the stack needs keeps
+its image here. To remove the only copy, the apply needs its digest and
+the sizes from the registry must show that the new image fits once the
+old one goes. Without those sizes or Python 3 to read them, the only copy
+stays. If the pull fails, the apply tries to put the old image back.
 
 `old-images` says what it removed, for example
 `old images removed: registry.example/app 2.1.0 2.2.0`, and then

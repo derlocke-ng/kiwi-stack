@@ -14,6 +14,7 @@ export KS_QUADLET_DIR=$d KS_PENDING=$d/restart-pending KS_APPLIED=$d/applied
     cat <<'RUN'
 d=${KS_APPLY_LOCK%/*}
 STACK_RUNTIME=podman STACK_SERVICES="a b c" STACK_DIR=$d
+/usr/local/bin/kiwi-stack() { :; }
 backup_first() { echo backup; }
 old_images() { echo "$*" >> "$d/cleanup"; OLD_GONE=0; }
 tight() { [[ $mode != bulk && $mode != flaky ]]; }
@@ -105,14 +106,15 @@ rollback() {
 apply_images() {
     . ./lib.sh
     KS_STACK_RUNTIME=podman KS_STACK_AUTO_UPDATE=off KS_STACK_IMAGES=(a:1 b:1 c:1) KS_STACK_SERVICES=(a b c)
-    KS_STACK=1 KS_STACK_USER=app KS_STACK_MODULES=(app) KS_STACK_PORTS=() KS_STACK_URLS=() KS_STACK_DIR=$d KS_STACK_UNITS=()
+    KS_STATE_DIR=$d KS_STACK=1 KS_STACK_USER=app KS_STACK_MODULES=(app) KS_STACK_PORTS=() KS_STACK_URLS=() KS_STACK_DIR=$d KS_STACK_UNITS=()
     for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_stack_install_cli ks_cache_near \
                 ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before \
-                ks_stack_make_room ks_stack_units ks_enable ks_stack_names_now ks_stack_tls_reload ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after \
+                ks_stack_units ks_enable ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after \
                 ks_stack_old_images ks_stack_leave ks_mesh_route_again sync sleep /usr/local/bin/kiwi-stack; do eval "$step() { :; }"; done
     systemctl() { if [[ $1 == restart ]]; then echo "$2" >> "$d/actions"; fi; }
     podman() {
         case "$1 $2" in
+            "info --format") return 1 ;;
             "pull -q") echo "$3" >> "$d/pulls"; [[ $3 != b:1 || -f $d/available ]] || { echo "429 Too Many Requests" >&2; return 125; }; echo new > "$d/$3" ;;
             "image exists") [[ -s $d/$3 ]] ;;
             "image inspect"|"container inspect") cat "$d/$5" ;;
@@ -136,3 +138,78 @@ apply_images() {
 pulls
 rollback
 apply_images
+# The VPN changes repository, Control can give the earlier image the new tag, and Photos has only 90 MB even
+# after its old image goes. One other change can go through. Use the same notes for an apply and for held.
+# shellcheck disable=SC2034
+waiting_images() {
+    KS_STACK_AUTO_UPDATE=registry KS_STACK_PREFIX=kn KS_STACK_FILES=()
+    KS_STACK_SERVICES=(kn-vpn-client kn-control kn-photos kn-web) KS_STACK_IMAGES=(tunnel:2 control:2 photos:2 web:2)
+    KS_STACK_QUADLETS=("${KS_STACK_SERVICES[@]/%/.container}") KS_STACK_LEASED=(kn-control)
+    ks_stack_unpack() {
+        ks_stack_remember
+        for i in "${!KS_STACK_SERVICES[@]}"; do echo "Image=${KS_STACK_IMAGES[i]}" > "$d/${KS_STACK_SERVICES[i]}.container"; done
+        echo Environment=changed >> "$d/kn-control.container"
+        ks_stack_compare; ks_stack_note_pending
+    }
+    df() { if [[ $* == *avail* ]]; then echo 30000000; else echo 98; fi; }
+    systemctl() {
+        case $1 in stop|restart|try-restart) echo "$*" >> "$d/actions" ;; esac
+    }
+    podman() {
+        case "$1 $2" in
+            "info --format") echo "$d" ;;
+            "ps -a")
+                for n in vpn-client control photos; do
+                    if [[ $4 == *"Image}}"* ]]; then echo "kn-$n $n $n:1"; else echo "kn-$n $n"; fi
+                done ;;
+            "container inspect") if [[ $4 == *Running* ]]; then echo true; else echo "${5#kn-}"; fi ;;
+            "image inspect") case $4 in
+                *Size*) if [[ $5 == photos ]]; then echo 60000000; else echo 300000000; fi ;;
+                *RepoDigests*) echo "$5@sha256:old" ;;
+                *) cat "$d/$5" ;; esac ;;
+            "image exists") [[ -s $d/$3 ]] ;;
+            "manifest inspect") echo '{"layers":[{"size":60000000},{"size":100000000}]}' ;;
+            "pull -q")
+                echo "$3" >> "$d/pulls"
+                [[ $3 == web:2 || -e $d/room || $3 == control:2 && -e $d/some ]] || { echo "no space left on device" >&2; return 125; }
+                echo new > "$d/$3" ;;
+            "tag "*) echo "$2" > "$d/$3" ;;
+            *) echo "podman $*" >> "$d/actions" ;;
+        esac
+    }
+    for n in vpn-client control photos web; do echo "Image=$n:1" > "$d/kn-$n.container"; echo "$n" > "$d/$n:1"; done
+    : > "$d/actions"; : > "$d/pulls"; rc=0
+    (KS_STACK_FROM_THE_START=1; ks_stack_apply) > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 76 && $(tail -1 "$d/out") == "images: control:2=no-space photos:2=no-space tunnel:2=no-space web:2=new" ]] || bad "missing images"
+    [[ $(cat "$d/actions") == "restart kn-web.service" && $(cat "$d/control:2") == control ]] || bad "an app lost its image or restarted"
+    [[ $(cat "$d/kn-vpn-client.container") == Image=vpn-client:1 ]] || bad "VPN cannot start again"
+    for n in kn-control kn-photos kn-vpn-client; do
+        grep -qx "$n" "$KS_PENDING" && grep -q "$n.*wait" "$d/out" || bad "$n must wait"
+    done
+    [[ $(cat "$d/pull-pending") == $'control:2\nphotos:2\ntunnel:2' ]] || bad "images to try again"
+    # The window cannot take a fallback tag for a successful pull, even after the working unit went back.
+    sed "s|/etc/kiwi-server/|$d/|g" kiwi-stack > "$d/held"; chmod +x "$d/held"
+    { declare -f podman systemctl; echo "d=$d STACK_RUNTIME=podman STACK_DIR=$d STACK_PREFIX=kn STACK_UNITS= STACK_SERVICES='${KS_STACK_SERVICES[*]}' STACK_LEASED=kn-control"; } > "$d/stack.env"
+    : > "$d/actions"; rc=0
+    KS_FSTAB=$d/none "$d/held" held > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 1 && ! -s $d/actions && $(wc -l < "$KS_PENDING") == 3 ]] || bad "held restarted an app without its new image"
+    touch "$d/some"; : > "$d/pulls"; rc=0
+    (KS_HOLD_RESTARTS=1; ks_stack_apply) > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 76 && $(sort -u "$d/pulls") == $'control:2\nphotos:2\ntunnel:2' && $(cat "$d/pull-pending") == $'photos:2\ntunnel:2' ]] || bad "a second partial pull"
+    touch "$d/room"; : > "$d/pulls"
+    (KS_HOLD_RESTARTS=1; ks_stack_apply; ks_stack_waits) > "$d/out" 2>&1 || bad "apply with room"
+    [[ ! -s $d/actions && ! -e $d/pull-pending && $(sort -u "$d/pulls") == $'photos:2\ntunnel:2' ]] || bad "retry with fallback tags"
+    mkdir -p "$d/kiwi/backup"; touch "$d/kiwi/backup/last-success"
+    printf '#!/bin/sh\necho "$*" >> backups\n' > "$d/kiwi/backup.sh"; chmod +x "$d/kiwi/backup.sh"
+    echo "photos kn-photos" > "$d/backup-pending"
+    mv "$d/photos:2" "$d/away"; rc=0
+    KS_FSTAB=$d/none "$d/held" held > "$d/out" 2>&1 || rc=$?
+    [[ $rc == 1 && $(cat "$KS_PENDING") == kn-photos && $(sort "$d/actions") == $'restart kn-vpn-client.service\ntry-restart kn-control.service' ]] || bad "one image went before the window"
+    [[ -s $d/backup-pending ]] || bad "the backup must wait with Photos"
+    : > "$d/backups"
+    mv "$d/away" "$d/photos:2"
+    KS_FSTAB=$d/none "$d/held" held > "$d/out" 2>&1
+    [[ ! -e $KS_PENDING && $(tail -1 "$d/actions") == "restart kn-photos.service" ]] || bad "held did not finish"
+    [[ ! -e $d/backup-pending && $(tail -1 "$d/backups") == "backup photos" ]] || bad "held lost the backup before the restart"
+}
+waiting_images

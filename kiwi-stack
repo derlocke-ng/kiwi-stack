@@ -1745,14 +1745,18 @@ vpn_endpoint_watch() {      # the timer's: another address than before, and the 
 # Apps that get a new version with the held restarts (lib.sh, ks_stack_backup_first; a line each: "APP CONTAINER..."): their
 # data as it is right before, each for itself. The containers of an app whose backup fails wait on (NOT_NOW), with their app;
 # KIWI_NO_BACKUP_FOR="APP..." leaves one's backup out, as with an apply.
-backup_held() {
-    local f=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} app list wait=()
+backup_held() { # SERVICE...   — still waiting for their images
+    local f=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} app list svc wait=()
     NOT_NOW='' NOT_BACKED=''
     [[ -s $f && -x $STACK_DIR/kiwi/backup.sh && -f $STACK_DIR/kiwi/backup/last-success && ${KIWI_UPDATE_NO_BACKUP:-} != 1 ]] || { rm -f "$f"; return 0; }
     while read -r app list <&3; do
         [[ " ${KIWI_NO_BACKUP_FOR:-} " != *" $app "* ]] || { echo "$app: without a backup, as asked"; continue; }
         echo "a backup of $app first"
-        "$STACK_DIR/kiwi/backup.sh" backup "$app" </dev/null && continue
+        if "$STACK_DIR/kiwi/backup.sh" backup "$app" </dev/null; then
+            # One that did not restart needs a fresh backup when it does.
+            for svc; do if [[ " $list " == *" $svc "* ]]; then wait+=("$app $list"); break; fi; done
+            continue
+        fi
         echo "the backup before the new version of $app failed: it is not restarted, and waits for a backup of it that works" >&2
         wait+=("$app $list"); NOT_NOW+=" $list" NOT_BACKED+=" $app"
     done 3< "$f"
@@ -1761,28 +1765,37 @@ backup_held() {
 # What a change left for the update window (lib.sh, ks_stack_hold): restarted now. The agent runs this in the
 # machine's update window, and when a person says so on the control page.
 held() {
-    local f=/etc/kiwi-server/restart-pending svc failed=0 n=0 left=()
+    local f=${KS_PENDING:-/etc/kiwi-server/restart-pending} svc img failed=0 n=0 ready=() left=()
     [[ -s $f ]] || { echo "nothing is held"; return 0; }
-    backup_held
+    if [[ $STACK_RUNTIME == podman ]]; then
+        while read -r svc; do
+            [[ -n $svc && " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
+            img=$(starts_as "$svc" "")
+            # The old image can carry the new name, or the working quadlet can be back in place.
+            if grep -qsxF -- "$svc" "${f%/*}/images-pending" || grep -qsxF -- "$img" "${f%/*}/pull-pending" || ! podman image exists "$img" 2>/dev/null; then
+                echo "$svc still waits for its image. Apply again to fetch it." >&2
+                left+=("$svc")
+            else ready+=("$svc"); fi
+        done < "$f"
+    fi
+    backup_held "${left[@]}"
     # (docker starts the whole stack anew: not without that app)
     [[ $STACK_RUNTIME == podman ]] || { [[ -z $NOT_NOW ]] && systemctl restart kiwi-stack.service && rm -f "$f"; return; }
-    while read -r svc; do
-        if leans "$svc"; then "$0" leave </dev/null || true; break; fi
-    done < "$f"
-    while read -r svc; do
-        [[ -n $svc ]] || continue
-        [[ " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
+    for svc in "${ready[@]}"; do
+        if [[ " $NOT_NOW " != *" $svc "* ]] && leans "$svc"; then "$0" leave </dev/null || true; break; fi
+    done
+    for svc in "${ready[@]}"; do
         if [[ " $NOT_NOW " == *" $svc "* ]]; then left+=("$svc"); continue; fi
         if [[ " ${STACK_LEASED:-} " == *" $svc "* ]]; then systemctl try-restart "$svc.service" || failed=1
         else systemctl restart "$svc.service" || failed=1; fi
         n=$((n + 1))
-    done < "$f"
+    done
     if (( n )); then mesh_route; fi      # a VPN server restarted alone takes the host's route of the mesh with it
     "$0" stay || true
     if (( failed )); then echo "not all of them restarted: kiwi-stack status"; return 1; fi
     if (( ${#left[@]} )); then
         printf '%s\n' "${left[@]}" > "$f"
-        echo "restarted what was held: $n service(s). Still held:$NOT_BACKED, until a backup of it works (KIWI_NO_BACKUP_FOR=APP kiwi-stack held: without one)" >&2
+        echo "restarted what was held: $n service(s).${NOT_BACKED:+ Still held:$NOT_BACKED, until a backup of it works (KIWI_NO_BACKUP_FOR=APP kiwi-stack held: without one)}" >&2
         return 1
     fi
     rm -f "$f"

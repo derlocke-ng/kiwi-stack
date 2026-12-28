@@ -14,15 +14,18 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 [[ ! -e /usr/local/bin/kiwi-stack ]] || { echo "this machine has a kiwi-stack: not here"; exit 2; }
 docker compose version >/dev/null 2>&1 && docker image inspect alpine:3.25 >/dev/null 2>&1 || { echo "needs docker, its compose plugin and alpine:3.25"; exit 2; }
-work=$(mktemp -d)
-trap 'docker compose --file "$work/s/docker-compose.yml" down -t 1 >/dev/null 2>&1; docker image rm drill-app:1 drill-app:2 >/dev/null 2>&1; rm -rf "$work" /usr/local/bin/kiwi-stack' EXIT
+# Compose would take down an earlier project of the same name, and a tag would replace somebody else's image.
+export COMPOSE_PROJECT_NAME=drill
+used=$(docker ps -a --format '{{.Names}} {{.Label "com.docker.compose.project"}}' && docker image ls --format '{{.Repository}}:{{.Tag}}' && docker network ls --format '{{.Name}}') || exit 2
+if grep -Eq '^kn-(net|in|web|app|lease) | drill$|^drill-app:[12]$|^drill_drill$' <<<"$used"; then echo "the names of this test are in use: not here"; exit 2; fi
+work=$(mktemp -d) || exit 2
+trap 'docker compose --file "$work/s/docker-compose.yml" down -t 1 >/dev/null 2>&1; docker image rm drill-app:1 drill-app:2 >/dev/null 2>&1; rm -rf "$work"' EXIT
 . "$here/lib.sh"
 set +e; trap - ERR
 KS_STACK_RUNTIME=docker KS_STACK_DIR=$work/s KS_STACK_PREFIX=kn KS_PENDING=$work/etc/restart-pending KS_STACK_UNITS=() KS_STACK_QUADLETS=()
 KS_STACK_SERVICES=(kn-net kn-in kn-web kn-app) KS_STACK_LEASED=() KS_STACK_FILES=(docker-compose.yml:0644 kn-net/f:0644 kn-web/f:0644) KS_STACK_LIVE=() KS_PULL_MISSING=()
 mkdir -p "$KS_STACK_DIR"/kn-net "$KS_STACK_DIR"/kn-web "$KS_STACK_DIR"/kiwi/backup; echo 1 > "$KS_STACK_DIR/kn-net/g"
-printf '#!/bin/bash\n[[ ! -e %s/refuse ]] || exit 1\nexec docker compose --file %s/docker-compose.yml up --detach --remove-orphans >/dev/null 2>&1\n' "$work" "$KS_STACK_DIR" > /usr/local/bin/kiwi-stack
-chmod +x /usr/local/bin/kiwi-stack
+/usr/local/bin/kiwi-stack() { [[ ! -e $work/refuse ]] && docker compose --file "$KS_STACK_DIR/docker-compose.yml" up --detach --remove-orphans >/dev/null 2>&1; }
 systemctl() { case "$*" in *is-active*) return 0 ;; esac; }
 docker tag alpine:3.25 drill-app:1
 V=1 I=1 NET=172.31.8 W=1 N=1 A=1 APP=drill-app:1 bundle=''
