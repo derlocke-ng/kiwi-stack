@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.2 — searches read to the end
+
+- What a program prints is read to its end before it is searched. On a busy machine an address, a package or a container that was there could count as missing now and then.
+
 ## 0.11.1 — An update is taken back only when every container could be looked at
 
 - An update is taken back only when every container of the machine could be looked at. When the container engine gave no answer, that counted as nobody else using the image, and its name went back to the old one.
