@@ -11,14 +11,22 @@ here reaches every machine of a fleet.
 bash tests/check.sh
 ```
 
-It needs `shellcheck`. It checks what can be checked without a machine: both
+It needs `shellcheck` and Python 3. It checks what can be checked without a machine: both
 scripts parse, `shellcheck` finds nothing, and the command answers sensibly
 when it is called without a bundle or without root.
 
 Where it can make a network namespace (as root, in a user namespace, or with
 `sudo`) and finds `nft`, it also loads the firewall table for the LAN groups
 into this kernel and tries a machine's ports from a device beside it, over
-IPv4 and IPv6 (`tests/lan-netns.sh`). Elsewhere it says that it left this out.
+IPv4 and IPv6 (`tests/lan-netns.sh`). It also tries the rule for IPv6 router
+advertisements (`tests/ra-netns.sh`). It says which checks it left out.
+
+The checks above include the stack, ufw, usage and reference tests. They use
+temporary files and stand-ins for system tools. You can run them on their own.
+
+```bash
+cd tests && python3 -m unittest test_stack test_ufw test_usage
+```
 
 `tests/docker-only-changed.sh` tries with docker itself which containers an
 apply replaces, restarts or leaves running. It runs by hand, as root, on a

@@ -7,6 +7,7 @@ shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh te
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
+(cd tests && python3 -m unittest test_stack test_ufw test_usage)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -846,6 +847,7 @@ docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Healt
 # fails stays as it is on the machine, and the rest of the apply goes on (a review, 22 Dec 2026).
 cat > "$tmp/ab.sh" <<'EOF'
 set -euo pipefail
+umask 022       # the files of the earlier version kept after a failed backup have mode 0644
 . ./lib.sh
 W=$1 KS_STACK_RUNTIME=$2; shift 2
 rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
@@ -2410,7 +2412,7 @@ printf "%s\n" KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_VERSION=1 KS_
 role() ( # SEED ks_main|ks_stack_standalone ARGUMENT...: what it does, in its order
     set +eu
     . "$t/stack.sh"
-    KS_STACK_ENV=$t/stack.env KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+    KS_STACK_ENV=$t/stack.env KS_APPLY_LOCK=$t/lock KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
     echo "STACK_SEED_ID=$1" > "$KS_STACK_ENV"; shift
     for f in ks_silence ks_wait_dns ks_base ks_trust_ca ks_stack_apply ks_stack_parts ks_post_script ks_stack_waits; do eval "$f() { echo \"did $f\"; }"; done
     ks_role_apply() { echo "did the data disks"; ks_stack_apply; }
@@ -2880,7 +2882,7 @@ F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets KS_STARTS_LOCK=$F/starts.lock
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
-eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
