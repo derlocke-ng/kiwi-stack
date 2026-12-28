@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.0 — An update says which images wait, and a full disk no longer stops the VPN
+
+- An update that has to wait for an image names each one (`not updated yet: IMAGE`) and ends with exit code 75. It tries again in six hours. An apply says the same and ends with 76. The running app keeps its image meanwhile.
+- The last line of an update and of an apply lists each image with its result: `images: db:1=current dns:2=network web:1=new`.
+- On a nearly full disk the VPN, the name services, the control page and the reverse proxy keep running and keep their image. An ordinary app makes room only when the registry's sizes say that the new image fits once the old one is gone.
+- With docker, no container starts on a new image until the whole pull went through.
+- `kiwi-stack update --go-back NAME` checks the image the container runs. If the earlier image is gone, it ends with 1 and leaves the note in place.
+- An image that came late restarts its app, also while others still wait.
+
 ## 0.10.0 — Applies wait for each other; ufw rules carry a mark
 
 - `kiwi-stack apply DIR` by hand waits for an apply or update that runs, says so, and gives up after 15 minutes with exit code 75. It also works where `flock` is missing.
