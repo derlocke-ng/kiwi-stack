@@ -1,0 +1,247 @@
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Stack(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = d = Path(tmp.name)
+        self.lock = d / "apply.lock"
+        self.calls = d / "calls"
+        self.cli = d / "kiwi-stack"
+        self.lib = d / "lib.sh"
+        self.env = dict(PATH=os.environ["PATH"], D=d, KIWI_STACK_LIB=self.lib, KS_APPLY_LOCK=self.lock,
+                        KS_APPLY_LOCK_WAIT="0", KS_APPLIED=d / "run/applied", KS_STARTS_LOCK=d / "starts.lock",
+                        KS_FSTAB=d / "fstab", KS_CONF_BEFORE=d / "before", KS_IMAGES_STATE=d / "images",
+                        KS_POSTPONED=d / "postponed", KS_NOT_UPDATED=d / "not-updated", KS_WENT_BACK=d / "went-back")
+        # As in check.sh, run without root and keep the installed files in the test's own folder.
+        self.cli.write_text((ROOT / "kiwi-stack").read_text().replace("/etc/kiwi-server/stack.env", str(d / "stack.env")))
+        self.cli.chmod(0o755)
+        self.lib.write_text((ROOT / "lib.sh").read_text().replace("[[ $EUID -eq 0 ]]", "true")
+                            .replace("/usr/local/bin/kiwi-stack", str(self.cli)))
+        (d / "stack.sh").write_text("""
+KS_VERSION=1 KS_HOSTNAME=test KS_STATE_DIR=$D KS_STACK_ENV=$D/stack.env KS_LOG=$D/log KS_FAILED=$D/failed
+ks_silence() { :; }
+ks_trust_ca() { :; }
+ks_stack_waits() { :; }
+ks_stack_apply() {
+    echo apply >> "$D/calls"
+    if flock -n "$KS_APPLY_LOCK" true; then echo unlocked >> "$D/calls"; fi
+}
+""")
+
+    def command(self, *args, **kwargs):
+        return subprocess.run(args, env=self.env, cwd=self.d, text=True, capture_output=True, timeout=5, **kwargs)
+
+    def test_manual_apply(self):
+        # A sibling holds the lock. Having the same file open does not make it ours.
+        with self.lock.open("a") as other, subprocess.Popen(
+            ["flock", self.lock, "sh", "-c", "echo ready; read done"], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as holder:
+            self.assertEqual(holder.stdout.readline(), b"ready\n")
+            result = self.command(self.cli, "apply", self.d, pass_fds=(other.fileno(),))
+            self.assertFalse(self.calls.exists(), result.stdout)
+            self.assertEqual(result.returncode, 75)
+            self.assertIn("wait", result.stderr)
+            with subprocess.Popen([self.cli, "apply", self.d], env=dict(self.env, KS_APPLY_LOCK_WAIT="3"),
+                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                self.assertIn("waiting", waiting.stderr.readline())
+                self.assertFalse(self.calls.exists())
+                holder.communicate(timeout=5)
+                out, err = waiting.communicate(timeout=5)
+                self.assertEqual(waiting.returncode, 0, out + err)
+        self.assertEqual(self.calls.read_text().splitlines(), ["apply"])
+        self.command("flock", "-n", self.lock, "true", check=True)
+
+    def check_apply(self, *args):
+        self.calls.write_text("")
+        result = self.command(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), ["apply"])
+
+    def test_agent_fd(self):
+        # With the file open but unlocked, apply must take the lock itself. With it locked, it must not wait.
+        for take in (":", "flock 9"):
+            self.check_apply("bash", "-c", f'exec 9>>"$KS_APPLY_LOCK"; {take} && exec "$@"', "agent", self.cli, "apply", self.d)
+
+    def test_agent_parent(self):
+        self.check_apply("flock", "--close", self.lock, self.cli, "apply", self.d)
+        with self.lock.open("a") as parent:
+            self.check_apply(self.cli, "apply", self.d)
+            fcntl.flock(parent, fcntl.LOCK_EX)
+            self.check_apply(self.cli, "apply", self.d)
+            self.assertNotEqual(self.command("flock", "-n", self.lock, "true").returncode, 0)
+
+    def test_apply_child(self):
+        # The second apply sees its ancestor's lock. The sleep keeps tee's pipe open past both applies.
+        with (self.d / "stack.sh").open("a") as bundle:
+            bundle.write("""
+ks_stack_apply() {
+    if flock -n "$KS_APPLY_LOCK" true; then echo unlocked >> "$D/calls"; fi
+    echo "${INNER:-outer}" >> "$D/calls"
+    if [[ -z ${INNER:-} ]]; then
+        INNER=inner "$D/kiwi-stack" apply "$D"
+        sleep 60 &
+        echo $! > "$D/child"
+    fi
+}
+""")
+        # Waiting for EOF on captured output would also wait for the sleep and hide a leaked lock.
+        with subprocess.Popen([self.cli, "apply", self.d], env=self.env, stdout=subprocess.DEVNULL,
+                              start_new_session=True) as apply:
+            try:
+                self.assertEqual(apply.wait(timeout=5), 0)
+                self.assertEqual(self.calls.read_text().splitlines(), ["outer", "inner"])
+                child = int((self.d / "child").read_text())
+                os.kill(child, 0)
+                self.command("flock", "-n", self.lock, "true", check=True)
+                self.assertFalse(any(fd.resolve() == self.lock for fd in Path(f"/proc/{child}/fd").iterdir()))
+            finally:
+                if (self.d / "child").exists() or apply.poll() is None:
+                    os.killpg(apply.pid, signal.SIGTERM)
+
+    def test_apply_failure(self):
+        self.env["KS_APPLY_LOCK"] = self.d / "run/lock/apply"
+        with (self.d / "stack.sh").open("a") as bundle:
+            bundle.write('ks_stack_apply() { ks_say "trying"; bash -c "exit 42"; echo continued; }\n')
+        result = self.command(self.cli, "apply", self.d)
+        self.assertEqual(result.returncode, 42, result.stderr)
+        self.assertNotIn("continued", result.stdout)
+        self.assertIn("exit 42", (self.d / "log").read_text())
+        self.assertIn("function: ks_stack_apply", (self.d / "failed").read_text())
+        self.assertFalse((self.d / "stack.applied").exists())
+        with (self.d / "stack.sh").open("a") as bundle:
+            bundle.write('ks_stack_apply() { :; }; ks_stack_waits() { ks_not_up "waiting"; }\n')
+        result = self.command(self.cli, "apply", self.d)
+        self.assertEqual(result.returncode, 76)
+        self.assertFalse((self.d / "failed").exists())
+        self.assertTrue((self.d / "stack.applied").exists())
+
+    def test_large_files(self):
+        # More than a pipe can hold after the first match. Make a short read visible in base64's stderr too.
+        script = r"""
+set -eEuo pipefail
+trap '' PIPE
+. "$KIWI_STACK_LIB"
+KS_STACK_DIR=$D/stack KS_STACK_USER=root KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=docker
+KS_STACK_UNITS=(app.timer) KS_STACK_FILES=()
+many() { awk 'BEGIN {for (i=0; i<50000; i++) print "Image=another-image"}'; }
+KS_FILES[quadlet/app.container]=$({ echo Image=app; many; } | base64 -w0)
+KS_FILES[kiwi-stack]=$({ cat "$D/kiwi-stack"; many; } | base64 -w0)
+KS_FILES[unit/app.timer]=$({ echo OnCalendar=daily; many; } | base64 -w0)
+ks_content quadlet/app.container | ks_unit_image
+for f in chown ks_stack_preflight ks_stack_backup_first ks_stack_remember ks_stack_folders ks_stack_names ks_stack_drop_old; do
+    eval "$f() { :; }"
+done
+ks_timer() { cat >/dev/null; echo "timer $1"; }
+ks_file() { exit 2; }
+ks_stack_compare() { exit 0; }
+ks_stack_unpack
+"""
+        result = self.command("bash", "-c", script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["app", "timer app.timer"])
+        self.assertEqual(result.stderr, "")
+        (self.d / "fstab").write_text(f"/dev/missing {self.d} ext4 defaults 0 0\n")
+        result = self.command("bash", "-c", script)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is not mounted", result.stderr)
+        self.assertNotIn("base64", result.stderr)
+
+    def stack(self, runtime):
+        self.calls.write_text("")
+        (self.d / "docker-compose.yml").touch()
+        (self.d / "stack.env").write_text("STACK_RUNTIME=" + runtime + """
+STACK_DIR=$D STACK_PREFIX=kn STACK_SERVICES= STACK_UNITS="kn-late.service kn-mesh.service"
+STACK_IMAGES=app:new STACK_AUTO_UPDATE=off
+systemctl() {
+    case $1 in
+        show) if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; fi ;;
+        is-active) echo inactive ;;
+        start|restart) echo "$*" >> "$D/calls"; [[ $* != "start ${FAIL_START:-}" ]] ;;
+    esac
+}
+docker() {
+    case $1 in
+        compose) echo "$4" >> "$D/calls" ;;
+        images) echo "a app old"; echo "b app new" ;;
+        image) echo a ;;
+        inspect) [[ $4 != kn-gone ]] && echo exited ;;
+        rmi) echo "$*" >> "$D/calls" ;;
+    esac
+}
+podman() { docker "$@"; }
+logger() { :; }
+""")
+
+    def test_start(self):
+        for runtime, start in (("podman", "start kiwi-stack.target"), ("docker", "up")):
+            with self.subTest(runtime=runtime):
+                self.stack(runtime)
+                self.command(self.cli, "start", check=True)
+                self.assertEqual(self.calls.read_text().splitlines(), ["start kn-mesh.service", start, "restart --no-block kn-late.service"])
+                self.calls.write_text("")
+                self.env["FAIL_START"] = "kn-mesh.service"
+                result = self.command(self.cli, "start", check=True)
+                del self.env["FAIL_START"]
+                self.assertIn("kn-mesh.service did not start", result.stderr)
+                self.assertEqual(self.calls.read_text().splitlines(), ["start kn-mesh.service", start,
+                                 "restart --no-block kn-late.service", "restart --no-block kn-mesh.service"])
+
+    def test_ready_and_lease_list_with_states(self):
+        """With docker both said `docker_state: command not found` and no state."""
+        for runtime, states in (("podman", ("inactive", "inactive")), ("docker", ("exited", "missing"))):
+            for verb, name in (("ready", "STACK_READY"), ("lease", "STACK_LEASED")):
+                with self.subTest(runtime=runtime, verb=verb):
+                    self.stack(runtime)
+                    with open(self.d / "stack.env", "a") as fh:
+                        fh.write(f'{name}="kn-app kn-gone"\n')
+                    result = self.command(self.cli, verb, "list")
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    self.assertEqual(result.stdout.split(), ["kn-app", states[0], "kn-gone", states[1]])
+
+    def test_old_images(self):
+        for runtime in ("podman", "docker"):
+            for args in (("--help",), ("--dry-run",), ("typo",), ("quiet", "extra"), (), ("quiet",), ("room",)):
+                with self.subTest(runtime=runtime, args=args):
+                    self.stack(runtime)
+                    result = self.command(self.cli, "old-images", *args)
+                    if args in ((), ("quiet",), ("room",)):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.calls.read_text(), "rmi app:old\n")
+                    else:
+                        self.assertEqual(result.returncode, 1)
+                        self.assertEqual(self.calls.read_text(), "")
+                        self.assertIn("usage:", result.stderr)
+
+    def test_stack_only_during_backup(self):
+        self.stack("docker")
+        (self.d / "kiwi").mkdir()
+        backup = self.d / "kiwi/backup.sh"
+        backup.write_text("""#!/bin/bash
+set -euo pipefail
+exec 8>"$KS_APPLY_LOCK"
+if ! flock -n 8; then echo "$1 under lock" >> "$D/calls"; exit 0; fi
+echo "$1" >> "$D/calls"
+. "$KIWI_STACK_LIB"
+KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=docker KS_STACK_DIR=$D
+for f in ks_stack_snapshot ks_stack_hosts ks_stack_unpack ks_reload ks_stack_units_before ks_docker_runs ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after ks_stack_old_images; do
+    eval "$f() { :; }"
+done
+ks_docker_up() { KS_TOUCHED=(kn-app); }
+ks_stack_verified() { echo applied >> "$D/calls"; }
+ks_stack_parts
+""")
+        backup.chmod(0o755)
+        result = self.command(self.cli, "update", check=True)
+        self.assertIn("an apply ran during the backup", result.stdout)
+        self.assertEqual(self.calls.read_text().splitlines()[:4], ["backup", "applied", "backup under lock", "up"])

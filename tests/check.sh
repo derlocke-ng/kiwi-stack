@@ -7,6 +7,7 @@ shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh te
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
+(cd tests && python3 -m unittest test_stack test_ufw test_usage)
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -147,6 +148,69 @@ has=nft; os=ostree; [[ -z $(said) ]]
 os=debian; KS_STACK_MODULES=(vpn-client dns); has=""; [[ -z $(said) ]]
 KS_STACK_MODULES=(mesh); has=nft; got=1; [[ $(said) == *"warn: wireguard-tools could not be installed"* ]]
 '
+# a machine that had podman before: what podman only recommends is installed there too, aardvark-dns (the containers' DNS) as
+# catatonit; where it cannot be, one sentence says so and the apply goes on
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+source ./lib.sh; T=$(mktemp -d "$KS_TMP/podman.XXXXXX"); H=$T/helpers; mkdir "$H"; KS_PODMAN_HELPERS=("$T/none" "$H")
+KS_CONTAINERS_DIR=$T/etc         # (never the settings of the machine this runs on)
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+command() { return 0; }; ls() { return 0; }; install() { :; }; ks_enable() { :; }; ks_warn() { echo "warn: $*"; }
+podman() { [[ $1 != --version ]] || echo "podman version 5.4.2"; }
+ks_apt() { echo "apt $*" >> "$T/log"; [[ -e $T/noapt ]] && ks_die "no Internet"; [[ $1 != aardvark-dns ]] || { : > "$H/$1"; chmod +x "$H/$1"; }; }
+said() { : > "$T/log"; ks_ensure_podman 2>/dev/null; cat "$T/log"; }
+KS_OS=debian; [[ $(said) == "apt aardvark-dns" ]] || { echo "podman without aardvark-dns: it is not installed"; exit 1; }
+[[ -z $(said) ]] || { echo "aardvark-dns is there: nothing to install"; exit 1; }
+chmod -x "$H/aardvark-dns"; [[ $(said) == "apt aardvark-dns" ]] || { echo "an aardvark-dns that cannot run counts as there"; exit 1; }
+rm "$H/aardvark-dns"; touch "$T/noapt"; [[ $(said) == "warn: containers have no DNS on this machine: "*"apt aardvark-dns" ]] || { said; exit 1; }
+ks_ensure_podman >/dev/null 2>&1          # (plainly: the error trap counts)
+KS_OS=ostree; ks_ensure_podman >/dev/null 2>&1; [[ $(said) == "warn: containers have no DNS on this machine: podman"*"Install the package aardvark-dns, then apply again" ]] || { said; exit 1; }
+'
+# container storage that cannot be written (a storage.conf from before that points at a disk no longer there): the apply stops
+# before anything is pulled, with the file and the place in one sentence. Only then: a podman that works otherwise, an error
+# about another place and a folder to unpack in that is away are said, and the apply goes on
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+export KS_CONTAINERS_DIR=$KS_TMP/etc-containers; source ./lib.sh; C=$KS_CONTAINERS_DIR; mkdir -p "$C/containers.conf.d" "$KS_TMP/unpack"
+trap '\''echo "ERR trap: $BASH_COMMAND" >&2; exit 9'\'' ERR; set -E      # as the role script runs it
+sleep() { :; }; broken=""; ps=1; after=""
+podman() {
+    if [[ $1 == ps ]]; then echo x >> "$KS_TMP/ps"; return "$ps"; fi
+    [[ -n $broken ]] || return 0
+    printf "%s\n" "level=warning msg=another" "Error: $broken" >&2; [[ -z $after ]] || printf "%s\n\n" "$after" >&2; return 125
+}
+says() {    # (one that goes on is called plainly: left of || the error trap would not count)
+    local out rc=0
+    if [[ $1 == 0 ]]; then out=$(ks_podman_storage 2>&1); else out=$(ks_podman_storage 2>&1) || rc=$?; fi
+    [[ $rc == "$1" && $out == $2 ]] || { echo "podman storage, expected $1 $2: exit $rc: $out"; exit 1; }
+}
+stops="error: podman cannot use its container storage: $C/storage.conf puts it at"; goes="warning: podman info does not work on this machine:"
+says 0 ""
+broken="mkdir /srv/disk: read-only file system"; says 0 "$goes mkdir /srv/disk: read-only file system"          # no storage.conf
+printf "[storage]\n# graphroot = \"/other\"\n  graphroot = \"/srv/disk/containers/root\"\n" > "$C/storage.conf"
+broken="creating runtime static files directory \"/srv/disk/containers/root/libpod\": mkdir /srv/disk/containers: operation not permitted"
+says 1 "$stops /srv/disk/containers/root (creating*operation not permitted). Correct graphroot*"
+after="level=warning msg=later"; says 1 "$stops /srv/disk/containers/root (creating*"; after=""
+: > "$KS_TMP/ps"; broken="mkdir /srv/disk/containers: read-only file system"; says 1 "$stops /srv/disk/containers/root (mkdir*"
+[[ $(wc -l < "$KS_TMP/ps") == 3 ]]
+ps=0; says 0 "$goes mkdir /srv/disk/containers*"; ps=1            # podman works otherwise: the apply goes on
+broken="something else"; says 0 "$goes something else"
+printf "[storage]\ngraphroot = '\''/var/lib/containers/storage'\''\n" > "$C/storage.conf"
+for broken in "mkdir /var/run/x: permission denied" "stat /var/tmp: no such file" "open /mnt/var: x" "open /var/lib/containers/storage2: x"; do says 0 "$goes $broken"; done
+broken="mkdir /var/lib/containers/storage/overlay: permission denied"; says 1 "$stops /var/lib/containers/storage (mkdir*"
+broken=""; says 0 ""
+unpack="warning: podman cannot unpack new images: $C/containers.conf puts them at"
+printf "[engine]\nimage_copy_tmp_dir = \"%s\"\n" "$KS_TMP/gone" > "$C/containers.conf"
+says 0 "$unpack $KS_TMP/gone (image_copy_tmp_dir), which cannot be written.*"
+F=$C/containers.conf.d
+echo "image_copy_tmp_dir = \"\"" > "$F/50-x.conf"; says 0 ""                               # back to its own place
+echo "image_copy_tmp_dir = '\''$KS_TMP/unpack'\''" > "$F/50-x.conf"; says 0 ""
+[[ -z $(ls "$KS_TMP/unpack") ]]
+echo "image_copy_tmp_dir = \"storage\"" > "$F/60-x.conf"; says 0 ""
+rm "$F"/*; mkdir "$KS_TMP/slow"; printf "#!/bin/sh\nexec sleep 60\n" > "$KS_TMP/slow/mktemp"; chmod +x "$KS_TMP/slow/mktemp"; SECONDS=0
+PATH="$KS_TMP/slow:$PATH" KS_TMP_LOOK=1 says 0 "$unpack*"; (( SECONDS < 20 )) || { echo "a dead disk holds the apply up"; exit 1; }
+'
+[[ $(sed -n "/^ks_ensure_podman() {/,/^}/p" lib.sh | grep -c "^    ks_podman_storage$") == 1 ]] || { echo "the container storage must be looked at before the first pull"; exit 1; }
 # known noise in the log (the owner, 18 Dec 2026: "silence both, but make that visible"): silenced only while the program
 # itself still says it, listed with its message and since when; once it no longer says it, the silence and the line go.
 # What someone else silenced is left alone and not listed. Under the role's error trap, inherited by subshells
@@ -807,6 +871,7 @@ docker() { echo "$4"; }; STACK_RUNTIME=docker; look kn-x') == *'(eq .State.Healt
 # fails stays as it is on the machine, and the rest of the apply goes on (a review, 22 Dec 2026).
 cat > "$tmp/ab.sh" <<'EOF'
 set -euo pipefail
+umask 022       # the files of the earlier version kept after a failed backup have mode 0644
 . ./lib.sh
 W=$1 KS_STACK_RUNTIME=$2; shift 2
 rm -rf "$W"; mkdir -p "$W"/{here/kiwi/backup,here/kn-immich,units,quadlets,bundle/kiwi,bundle/kn-immich,bundle/quadlets,bundle/host-units,img,state,etc}
@@ -2371,7 +2436,7 @@ printf "%s\n" KS_SEED_ID=bbbb11112222 KS_SEED_FROM=aaaa11112222 KS_VERSION=1 KS_
 role() ( # SEED ks_main|ks_stack_standalone ARGUMENT...: what it does, in its order
     set +eu
     . "$t/stack.sh"
-    KS_STACK_ENV=$t/stack.env KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
+    KS_STACK_ENV=$t/stack.env KS_APPLY_LOCK=$t/lock KS_STATE_DIR=$t/state KS_LOG=$t/log KS_FAILED=$t/failed KS_MARKER=$t/marker KS_STACK_DIR=$t/stack KS_STACK_USER=root KS_STACK_RUNTIME=podman
     echo "STACK_SEED_ID=$1" > "$KS_STACK_ENV"; shift
     for f in ks_silence ks_wait_dns ks_base ks_trust_ca ks_stack_apply ks_stack_parts ks_post_script ks_stack_waits; do eval "$f() { echo \"did $f\"; }"; done
     ks_role_apply() { echo "did the data disks"; ks_stack_apply; }
@@ -2841,7 +2906,7 @@ F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets KS_STARTS_LOCK=$F/starts.lock
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
-eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
