@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.99 — A machine that had podman before: its containers get DNS
+
+- A machine that had podman before kiwi-server gets the containers' DNS (aardvark-dns) on Debian: without it a fresh Pi-hole found no name and restarted for ever. Where it cannot be installed, the apply says so and goes on.
+- An apply looks once, before the first pull, whether podman can use its image storage: a storage.conf that points at a place that is gone is named with its file, and the apply stops only when podman cannot work at all. An unpack folder that cannot be written is a warning.
+
 ## 0.9.98 — 0.9.98: an install over the VPN keeps its tunnel's routing rule
 
 - **A machine installed over the VPN keeps its one-time tunnel's routing rule** when systemd-networkd starts for the first time in its first apply: the control node no longer loses it in the middle of the setup. A restart of systemd-networkd that fails is said and tried again by the next apply.
