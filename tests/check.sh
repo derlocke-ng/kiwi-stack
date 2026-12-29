@@ -2998,6 +2998,7 @@ key() { printf '%s' "$1" | tr '/:@' '___'; }
 tagged() { cat "$F/tag/$(key "$1")" 2>/dev/null || true; }
 # ID SAYS...: what its check says at each look (the last one stays): starting, healthy, unhealthy; - no check; again: it
 # restarts (and what is in its network with it); dead: it does not start; lazy: starting until its check is asked;
+# shy: until it is asked a second time;
 # crash: it starts, and stops a moment later (podman removes such a container; docker keeps it, exited)
 image() { local id=$1; shift; echo "$*" > "$F/health/$id"; }
 registry() { echo "$2" > "$F/remote/$(key "$1")"; }              # REF ID: what the registry has now
@@ -3051,6 +3052,7 @@ fake() {
                         dead) st=exited w=- err="OCI runtime error: exec format error" started=0001-01-01T00:00:00Z ;;
                         crash) st=exited w=- ;;
                         lazy) if [[ -e $d/asked ]]; then w=healthy; else w=starting; fi ;;
+                        shy) if (( $(wc -l < "$d/asked") > 1 )); then w=healthy; else w=starting; fi 2>/dev/null ;;
                     esac
                     if dead "$5"; then st=exited w='' err="OCI runtime error: exec format error" started=0001-01-01T00:00:00Z; fi
                     if [[ $w == - ]]; then w=''; fi
@@ -3064,7 +3066,7 @@ fake() {
         "tag "*) here "$3" "${2#sha256:}" ;;
         "rmi "*) rm -f "$F/tag/$(key "$2")" ;;
         "pull -q") here "$3" "$(cat "$F/remote/$(key "$3")")" ;;
-        "healthcheck run") touch "$F/c/$3/asked" ;;
+        "healthcheck run") echo >> "$F/c/$3/asked" ;;
         "auto-update --dry-run")      # (a name the registry no longer has: "failed" for that one, the others as they are, and 125)
             n=0
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
@@ -3233,6 +3235,14 @@ update 2>&1; echo "kn-vpn runs $(runs kn-vpn), kn-dl runs $(runs kn-dl), exit $U
 echo "-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for"
 STACK_SERVICES=kn-tang; rm -rf "$F/c"/*; image t1 lazy; echo "0 300000000000 3" > "$F/cfg/t1"; here tang:1 t1; create kn-tang tang:1
 KS_HEALTH_WAIT=60 verify 2>&1; echo "waited $(slept)s"
+if [[ $STACK_RUNTIME == podman ]]; then     # the first ask came before the program listened: asked again in its start period
+    image t2 shy; echo "60000000000 300000000000 3" > "$F/cfg/t2"; here tang:1 t2
+    for since in 0 3600; do
+        create kn-tang tang:1; echo $(( $(date +%s) - since )) > "$F/c/kn-tang/started"; slept >/dev/null
+        KS_HEALTH_WAIT=60 verify >/dev/null 2>&1; w=$(slept)
+        [[ $since:$w == 0:5 || ( $since == 3600 && $w -ge 55 ) ]] || { echo "asked again: started $since s ago, waited $w s"; exit 1; }
+    done
+fi
 echo "-- an apply holds the lock: the update waits and is tried again later"
 exec 9>"$KS_APPLY_LOCK"; flock 9; backup_first() { echo "(a backup)"; }
 ( KS_APPLY_LOCK_WAIT=0; update ) 2>&1 || echo "exit $?"

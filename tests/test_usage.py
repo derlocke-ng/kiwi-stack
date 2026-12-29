@@ -267,6 +267,26 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertFalse(pending.exists())
         self.assertEqual((self.home / 'calls').read_text().splitlines(), ['up', 'restart kn-app'] * 2)
 
+    def test_docker_up_during_a_backup(self):
+        """compose cannot start a container a backup has paused: waited for, and a start that met one is tried again."""
+        self.stack('docker', 'STACK_SERVICES="kn-app kn-db"\n')
+        self.stub('systemctl', '')
+        self.stub('pgrep', '[[ -e backup && $* == *kiwi/backup.sh ]]')
+        self.stub('docker', '''
+            case "$*" in
+                "ps --filter status=paused "*) echo look >> calls; echo other; [[ ! -s paused ]] || { echo kn-db; sed -i 1d paused; } ;;
+                "compose "*" up "*) echo up >> calls; [[ ! -s refuse ]] || { sed -i 1d refuse; exit 1; } ;;
+            esac
+        ''')
+        def calls(before, rc=0):
+            out = self.shell(f'touch docker-compose.yml; rm -f calls backup paused refuse; {before}; KS_THAW_POLL=0 ./kiwi-stack up', rc)
+            self.assertEqual('until it is done' in out, 'paused' in before)
+            return (self.home / 'calls').read_text().split()
+        self.assertEqual(calls('touch backup; printf "1\n2\n" > paused'), ['look', 'look', 'look', 'up'])
+        self.assertEqual(calls('touch backup; echo 1 > refuse'), ['look', 'up', 'look', 'up'])
+        self.assertEqual(calls('touch backup; seq 9 > refuse', 1), ['look', 'up'] * 3)
+        self.assertEqual(calls('echo 1 > refuse', 1), ['up'])       # (no backup: as before, once)
+
     def test_install(self):
         self.env.update(KIWI_PREFIX=str(self.home / 'prefix'), INSTALLER=str(ROOT / 'install.sh'))
         uninstall = (ROOT / 'docs/install.md').read_text().split('## Uninstall')[1]
