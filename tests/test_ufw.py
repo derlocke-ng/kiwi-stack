@@ -438,8 +438,11 @@ fi
                 expected.append(Rule("allow", "udp", "7000:7002", dst=subnet, forward=True))
             else:
                 expected.append(Rule("allow", "tcp", "443", dst=subnet, forward=True, v6=v6))
+                # (published at one address of the machine: as open as at all of them, unlike 127.0.0.1)
+                expected.append(Rule("allow", "udp", "123", dst=subnet, forward=True, v6=True) if v6 else
+                                Rule("allow", "tcp", "22", dst=subnet, forward=True))
         hosts = [Rule("allow", "tcp", p, v6=v6) for p in ("8443", "42") for v6 in (False, True)]
-        hosts.append(Rule("allow", "udp", "9000:9002"))
+        hosts += [Rule("allow", "udp", "9000:9002"), Rule("allow", "tcp", "2222"), Rule("allow", "udp", "8123", v6=True)]
         self.assertCountEqual(self.managed(), expected + hosts)
         self.assertEqual(len(self.read()), len(expected + hosts))
         (self.d / "writes").unlink()
@@ -744,7 +747,7 @@ fi
 
     def test_private_publish_without_a_target(self):
         self.network()
-        self.publish("[::1]:8000:80", "10.9.9.1:2222:22")
+        self.publish("[::1]:8000:80", "127.0.0.2:2222:22")
         self.publish("127.0.0.1:9000:90", unit="api", network="podman")
         ports = ("8000/tcp", "2222/tcp", "9000/tcp")
         for failure in ("unmatched", "inspect", "mapping", "read"):

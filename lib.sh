@@ -681,7 +681,8 @@ for file in files:
             failed(file.name + " PublishPort=" + spec, e)
             unknown_bindings = True
             continue
-        public = not bind or bind.is_unspecified
+        # (an address the machine has, vpn-server.public_ip for one, is as open as every address: only DNAT leads there)
+        public = not bind or not bind.is_loopback
         targets = [net for net in nets if not bind or bind.version == net.version]
         if not targets:
             if any((proto or "tcp") in protocols and outer.start < numbers.stop and numbers.start < outer.stop
@@ -913,7 +914,7 @@ if networks and previous:
                 continue
             nets = {n for name in app.get("Networks") or [] for n in networks.get(name, ())}
             for port in app.get("Ports") or []:
-                if port["host_ip"] and not ip_address(port["host_ip"]).is_unspecified:
+                if port["host_ip"] and ip_address(port["host_ip"]).is_loopback:
                     continue
                 proto = port["protocol"]
                 for offset in range(port["range"]):
@@ -1181,7 +1182,8 @@ ks_lan_nft() { # the nftables ruleset on stdout: replaces the table kiwi_lan in 
         done
         for subnet in "${subnets[@]}"; do
             [[ $subnet == *.*/* ]] || continue
-            printf '    ct state new ct status != dnat ip daddr %s jump groups\n' "$subnet"
+            # (a test of the bit: a connection to a published port has more of them set)
+            printf '    ct state new ct status and dnat == 0 ip daddr %s jump groups\n' "$subnet"
         done
         echo '  }'
     fi
@@ -2644,6 +2646,11 @@ ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked;
         # nginx -t opens its logs for writing. Docker cannot give it a writable overlay of the host's logs.
         if [[ $KS_STACK_RUNTIME == docker && $dst == /var/log/nginx ]]; then
             args+=(--tmpfs "$dst")
+        elif [[ $KS_STACK_RUNTIME == docker && $dst == /etc/nginx/acme ]]; then
+            # start.sh puts a stand-in there for a public name without a certificate: in a copy
+            mkdir -p "$tmp/acme" || return 1
+            if [[ -d $src ]]; then cp -a "$src/." "$tmp/acme/" || return 1; fi
+            args+=(-v "$tmp/acme:$dst")
         elif [[ $src == "$dd"/* ]] && ks_has_file "stack/$rel"; then
             mkdir -p "$tmp/new/$(dirname "$rel")"
             ks_fetch "stack/$rel" "$tmp/new/$rel"

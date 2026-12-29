@@ -45,6 +45,12 @@ class Usage(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def cut(self, script):
+        # (a process group of its own: kill -9 0 ends the run and nothing else)
+        p = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=self.home, env=self.env, capture_output=True,
+                           timeout=10, start_new_session=True)
+        self.assertEqual(p.returncode, -9, p.stdout + p.stderr)
+
     def stack(self, runtime, extra=''):
         self.settings.write_text(f'STACK_RUNTIME={runtime}\nSTACK_DIR={self.home}\nSTACK_PREFIX=kn\n'
                                  'STACK_SERVICES="kn-app"\nSTACK_UNITS=""\n' + extra)
@@ -318,7 +324,7 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
 
     def test_docker_mirrors(self):
         self.stack('docker')
-        self.stub('systemctl', 'echo "$*" >> calls; [[ ! -e refuse ]]')
+        self.stub('systemctl', 'echo "$*" >> calls; [[ ! -e cut ]] || kill -9 0; [[ ! -e refuse ]]')
         self.stub('dockerd', '[[ $1 == --validate && ! -e invalid ]]')
         self.stub('ip', 'echo "default via 192.168.1.1 dev eth0"')
         self.stub('curl', '''
@@ -382,10 +388,26 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertEqual(daemon.read_text(), '{"debug":false}\n')
         self.assertEqual(calls.read_text().splitlines(), ['reload docker.service'] * 3)
 
+        # A power cut between our file and the note that it is ours: the next runs still take it for ours.
+        daemon.unlink()
+        (self.home / 'refuse').unlink()
+        for near, mirrors in (('touch near', ['https://cache.home', 'https://mirror.home:5000']), ('rm near', ['https://mirror.home:5000'])):
+            self.cut('touch cut; %s; %s' % (near, apply))
+            self.assertEqual(json.loads(daemon.read_text()), {'registry-mirrors': mirrors})
+        (self.home / 'cut').unlink()
+        self.shell('touch near; ' + apply)
+        self.assertIn('cache.home', daemon.read_text())
+        self.shell(apply.replace('cache.home mirror.home:5000', ''))
+        self.assertFalse(daemon.exists())
+        self.assertEqual([p.name for p in self.home.rglob('*docker-daemon.json*')], [])
+
     def test_docker_preflight(self):
         self.stub('docker', '''
             if [[ $1 == image ]]; then [[ $* == "image inspect nginx:1" && ! -e missing ]]; exit; fi
             echo "$*" >> calls
+            for arg; do
+                if [[ $arg == *:*/etc/nginx/acme ]]; then ls "${arg%%:*}" >> calls; touch "${arg%%:*}/stand-in"; fi
+            done
             for arg; do
                 if [[ $arg == */new/kn-nginx/nginx.conf:*/nginx.conf:ro ]]; then
                     cat "${arg%%:*}" >> calls
@@ -394,7 +416,7 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
             done
         ''')
         self.shell('''
-            mkdir -p stack/kn-nginx/acme bundle/kn-nginx run
+            mkdir -p stack/kn-nginx/{acme,certs/a.example} bundle/kn-nginx run
             echo good > stack/kn-nginx/nginx.conf
             echo bad > bundle/kn-nginx/nginx.conf
             cat > bundle/docker-compose.yml <<EOF
@@ -404,6 +426,7 @@ services:
     volumes:
     - "./kn-nginx/nginx.conf:/etc/nginx/nginx.conf:ro"
     - $PWD/stack/kn-nginx/acme:/acme:z
+    - $PWD/stack/kn-nginx/certs:$PWD/etc/nginx/acme:z
     - $PWD/stack/kn-nginx/log:/var/log/nginx:z
     - data:/data
     extra_hosts:
@@ -429,8 +452,10 @@ EOF
         self.assertIn('--rm --network none', calls.read_text())
         self.assertIn('/acme:/acme:ro', calls.read_text())
         self.assertIn('--tmpfs /var/log/nginx', calls.read_text())
+        # start.sh's stand-in for a name without a certificate goes into a copy
+        self.assertEqual([p.name for p in (self.home / 'stack/kn-nginx/certs').iterdir()], ['a.example'])
         self.assertNotIn('data:/data', calls.read_text())
-        self.assertIn('--add-host app.home:10.1.0.5 --entrypoint sh nginx:1 -c nginx -t\nbad', calls.read_text())
+        self.assertIn('--add-host app.home:10.1.0.5 --entrypoint sh nginx:1 -c nginx -t\na.example\nbad', calls.read_text())
         self.assertEqual((self.home / 'stack/kn-nginx/nginx.conf').read_text(), 'good\n')
         self.assertFalse(list((self.home / 'run').iterdir()))
         self.shell('echo good > bundle/kn-nginx/nginx.conf; rm calls; ' + check)
@@ -443,7 +468,7 @@ EOF
             KS_BUNDLE_DIR= KS_STACK_CHECKS=("kn-nginx|exec nginx -t")
             ks_stack_preflight
         '''))
-        self.assertIn('--entrypoint nginx nginx:1 -t\nembedded', calls.read_text())
+        self.assertIn('--entrypoint nginx nginx:1 -t\na.example\nembedded', calls.read_text())
 
     def test_update(self):
         self.stack('docker')
@@ -701,7 +726,7 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             KS_STACK_RUNTIME=podman KS_STACK_LAN_RULES=("192.168.10.0/24 none" "192.168.20.0/24 tcp:70000,tcp:80,udp:8-2" "10.0.0.0/33 all" "256.0.0.0/16 all")
             ks_stack_subnets() { echo 172.20.0.0/24; }
             ks_lan_nft > lan
-            grep -q 'ct state new ct status != dnat ip daddr 172.20.0.0/24 jump groups' lan
+            grep -q 'ct state new ct status and dnat == 0 ip daddr 172.20.0.0/24 jump groups' lan
             grep -q 'hook forward' lan; grep -q 'tcp dport 80' lan
             if grep -Eq '70000|8-2|/33|256' lan; then exit 1; fi
             KS_LAN_FILE=$PWD/old

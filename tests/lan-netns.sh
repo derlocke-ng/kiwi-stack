@@ -212,6 +212,18 @@ for source in 10.9.0.4 192.168.88.5 172.20.1.2; do
 done
 check "a container on the second subnet reaches the first" reaches "$peer" 172.20.2.2 172.20.1.2
 check "the VPN mesh reaches the first subnet" reaches "$peer" 10.8.0.4 172.20.1.2
+# a published port: the device's connection has DNAT's bit and others set by the time it is forwarded
+"${C[@]}" python3 -c "$listen" 8080 &
+nft -f - <<'EOF'
+table ip published {
+    chain pre { type nat hook prerouting priority -100; fib daddr type local tcp dport { 443, 8444 } dnat to 172.20.2.2:8080; }
+}
+EOF
+for _ in $(seq 30); do python3 -c "$probe" 172.20.2.2 8080 && break; sleep 0.1; done
+check "a limited group opens the published port it may use" device 192.168.20.1 443 192.168.20.5
+check "and no other published port" no device 192.168.20.1 8444 192.168.20.5
+check "nor the container behind it" no device 172.20.2.2 8080 192.168.20.5
+nft delete table ip published
 check "a limited device answers a container's TCP connection" "${C[@]}" python3 -c "$probe" 192.168.20.5 8000
 echo "$fails wrong"
 [[ $fails == 0 ]]
