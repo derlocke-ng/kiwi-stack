@@ -190,6 +190,10 @@ class UfwPorts(unittest.TestCase):
         for name, script in {
             "ss": 'if [[ -f listeners ]]; then cat listeners; fi',
             "podman": '''
+if [[ $* == "ps --format json" ]]; then
+    if [[ -f running ]]; then cat running; else echo '[]'; fi
+    exit 0
+fi
 [[ $LC_ALL == C && $1 == network && $2 == inspect ]] || exit 1
 echo "$3" >> inspected
 cat "$3.json"
@@ -227,7 +231,11 @@ for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_ensure_
     eval "$step() { :; }"
 done
 ks_reload() { : > reloaded; }
-ks_stack_units_before() { exit 0; }
+ks_stack_units_before() { [[ $apply != ks_stack_parts ]] || exit 0; }
+ks_stack_pull() { :; }
+ks_pull_waits() { if [[ -e restore ]]; then mv restore web.container; fi; }
+KS_STACK_MODULES=()
+ks_stack_units() { exit 0; }
 systemctl() { [[ $firewalld == yes ]]; }
 busctl() { echo "$*" >> firewall; return 1; }
 firewall-cmd() { echo "$*" >> firewall; }
@@ -484,11 +492,25 @@ fi
                 self.write([ban])
                 self.apply("443/tcp")
                 self.assertEqual(self.read()[0], ban)
-                self.assertEqual(self.managed(), [Rule("allow", "tcp", "443")])
+                self.assertEqual(self.managed(), [Rule("allow", "tcp", "443", v6=v) for v in (False, True)])
                 self.write(self.read()[1:] + [ban])
                 (self.d / "writes").unlink()
                 self.assertIn("put your ban before", self.apply("443/tcp"))
                 self.assertFalse((self.d / "writes").exists())
+
+    def test_ban_before_ssh_and_publish(self):
+        self.network(dual=True)
+        self.publish("8443:443")
+        for v6, src in ((False, "192.0.2.7"), (True, "2001:db8::7")):
+            with self.subTest(src=src):
+                ban = Rule("deny", "any", "any", v6=v6, src=src)
+                self.write([ban])
+                self.apply("ssh", "8443/tcp")
+                self.assertEqual(next(r for r in self.read() if r.v6 == v6), ban)
+                for port in ("22", "8443", "443"):
+                    self.assertCountEqual([r.v6 for r in self.managed() if r.dport == port and r.action == "allow"],
+                                          [False, True])
+                self.assertEqual([(r.src, r.dport) for r in self.managed() if r.action == "deny"], [(src, "443")])
 
     def test_route_bans(self):
         self.network(dual=True)
@@ -519,7 +541,8 @@ fi
         self.assertTrue(all(r.action == "allow" for r in self.read()))
         self.write(own + self.read())
         self.apply()
-        self.assertEqual([r for r in self.read() if not r.comment], own)
+        for v6 in (False, True):
+            self.assertEqual([r for r in self.read() if r.v6 == v6 and not r.comment], [r for r in own if r.v6 == v6])
         self.assertFalse(any(r.action != "allow" for r in self.managed()))
 
     def test_global_bans_and_owners_route(self):
@@ -533,6 +556,25 @@ fi
         self.assertEqual(len(self.managed()), 4)   # DNS, the way out and just 446 on the host
         self.assertFalse(any(r.forward and r.dport != "any" for r in self.managed()))
 
+    def test_changed_and_doubled_ban(self):
+        self.network()
+        self.publish("8443:443")
+        first = Rule("deny", "any", "any", src="192.0.2.7")
+        second = Rule("reject", "tcp", "8443", src=first.src)
+        self.apply("8080/tcp")
+        for own in ([first, second], [second], [first]):
+            self.write(own + [r for r in self.read() if r.comment])
+            output = self.apply("8443/tcp")
+            self.assertNotIn("warning:", output)
+            self.assertEqual([r for r in self.read() if not r.comment], own)
+            self.assertNotIn("8080", [r.dport for r in self.read()])
+            self.assertEqual([r.action for r in self.managed() if r.forward and r.dport == "443"],
+                             [own[0].action, "allow"])
+            (self.d / "writes").unlink()
+            self.apply("8443/tcp")
+            self.assertFalse((self.d / "writes").exists())
+            self.apply("8443/tcp", "8080/tcp")
+
     def test_cannot_match_original_destination(self):
         self.network(dual=True)
         self.publish("443:80")
@@ -542,6 +584,64 @@ fi
         self.assertEqual(output.count("warning:"), 1, output)
         self.assertFalse(any(r.action == "deny" for r in self.managed()))
         self.assertFalse(any(r.forward and not r.v6 and r.dport == "80" for r in self.managed()))
+
+    def test_route_on_another_network(self):
+        self.network(dual=True)
+        self.publish("8443:443")
+        for dst in ("2001:db8:1::/64", "fd54::/64", "::/0"):
+            own = Rule("allow", "tcp", "443", forward=True, v6=True, dst=dst, src="2001:db8::7")
+            self.write([own])
+            output = self.apply("8443/tcp")
+            self.assertEqual(next(r for r in self.read() if r.v6), own)
+            self.assertEqual(output.count("warning:"), int(dst != "2001:db8:1::/64"))
+            if "warning:" in output:
+                self.assertIn("8443", output)
+                self.assertIn("443/tcp", output)
+            self.assertCountEqual([r.v6 for r in self.managed() if r.forward and r.dport == "443"],
+                                  [False, True] if dst == "2001:db8:1::/64" else [])
+
+    def test_running_publish_until_restart(self):
+        self.network()
+        self.publish("8443:8080")
+        self.apply("8443/tcp")
+        before = self.read()
+        (self.d / "web.container").rename(self.d / "restore")
+        self.publish("8443:443")
+        (self.d / "writes").unlink()
+        self.apply("8443/tcp")  # missing image, working quadlet restored
+        self.assertEqual(self.read(), before)
+        self.assertFalse((self.d / "writes").exists())
+
+        self.publish("8443:443")
+        running = self.d / "running"
+        web = dict(Names=["web"], Networks=["knet-web"],
+                   Ports=[dict(host_ip="", host_port=8443, container_port=8080, protocol="tcp", range=1)])
+        running.write_text(json.dumps([web]))
+        for parts in (True, False):
+            self.apply("8443/tcp", parts=parts)  # held, also on the next apply
+            self.assertCountEqual([r.dport for r in self.managed() if r.forward], ["any", "8080", "443"])
+            if parts:
+                (self.d / "writes").unlink()
+        self.assertFalse((self.d / "writes").exists())
+        running.write_text(json.dumps([dict(web, Names=["someone-else"])]))
+        self.apply("8443/tcp")
+        self.assertCountEqual([r.dport for r in self.managed() if r.forward], ["any", "443"])
+
+    def test_exception_before_ban(self):
+        self.network()
+        self.publish("8443:443")
+        allow = Rule("allow", "any", "any", src="192.0.2.5")
+        ban = Rule("deny", "tcp", "8443", src="192.0.2.0/24")
+        self.write([allow, ban])
+        output = self.apply("8443/tcp")
+        self.assertEqual(output.count("warning:"), 1, output)
+        self.assertIn("8443", output)
+        self.assertIn("443/tcp", output)
+        self.assertEqual(self.read()[:2], [allow, ban])
+        self.assertFalse(any(r.dport == "443" for r in self.managed()))
+        self.write([ban, allow])
+        self.apply("8443/tcp")
+        self.assertEqual([r.action for r in self.managed() if r.dport == "443"], ["deny", "allow"])
 
     def test_role_without_stack(self):
         self.network()
@@ -642,6 +742,25 @@ fi
         self.assertTrue(all(r in self.read() for r in before))
         self.assertTrue(any(r.dport == "90" and r.forward for r in self.read()))
 
+    def test_private_publish_without_a_target(self):
+        self.network()
+        self.publish("[::1]:8000:80", "10.9.9.1:2222:22")
+        self.publish("127.0.0.1:9000:90", unit="api", network="podman")
+        ports = ("8000/tcp", "2222/tcp", "9000/tcp")
+        for failure in ("unmatched", "inspect", "mapping", "read"):
+            with self.subTest(failure=failure):
+                self.write([])
+                if failure == "inspect":
+                    (self.d / "knet-web.json").unlink()
+                if failure == "mapping":
+                    self.network()
+                    self.publish("127.0.0.1:8000:bad")
+                if failure == "read":
+                    (self.d / "web.container").write_bytes(b"\xff")
+                output = self.apply(*ports)
+                self.assertEqual(output.count("warning:"), 1, output)
+                self.assertFalse(any(r.dport in ("8000", "2222", "9000") for r in self.read()))
+
     def test_dns_port_follows_listener(self):
         self.network()
         (self.d / "containers.conf.d").mkdir()
@@ -668,6 +787,17 @@ fi
         (self.d / "writes").unlink()
         self.apply("2222/tcp")
         self.assertFalse((self.d / "writes").exists())
+
+    def test_device_bound_dns(self):
+        self.network(dual=True)
+        config = self.d / "containers.conf.d/50-kiwi-dns.conf"
+        config.parent.mkdir()
+        config.touch()
+        self.apply()
+        config.unlink()
+        (self.d / "listeners").write_text('UNCONN 0 0 [fd54::3]%knet-web:53 [::]:* users:(("aardvark-dns",pid=1,fd=3))\n')
+        self.apply()
+        self.assertEqual([r.v6 for r in self.managed() if r.dport == "5533"], [False, False])
 
     def test_tagged_edits_are_the_owners(self):
         self.network()
@@ -741,6 +871,23 @@ fi
         output = self.apply()
         self.assertEqual(output.count("warning:"), 1, output)
         self.assertEqual(self.read(), before[:2])
+
+    def test_edited_legacy_dns_source(self):
+        self.apply("8080/tcp")
+        tag = hex_encode("kiwi-stack " + (self.d / "state/ufw-id").read_text().strip())
+        edited = Rule("allow", "udp", "53", tag, True, src="fd54::5/64", dst="fd54::3")
+        self.write([edited] + self.read())
+        self.apply("ssh")
+        self.assertCountEqual([r.dport for r in self.read()], ["53", "22", "22"])
+        self.assertIn(edited, self.read())
+
+    @unittest.skipIf(UFWRule is StandIn, "ufw accepts non-contiguous IPv4 masks")
+    def test_unreadable_source(self):
+        own = Rule("deny", "any", "any", src="10.0.0.0/255.0.255.0", forward=True)
+        self.write([own])
+        self.assertIn("cannot read a rule", self.apply("ssh"))
+        self.assertEqual(self.read(), [own])
+        self.assertFalse((self.d / "writes").exists())
 
     def test_ufw_skipped_a_malformed_rule(self):
         # _read_rules ignores bad tuples. A write would drop them from the file.

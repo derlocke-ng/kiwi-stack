@@ -692,7 +692,7 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             ufw() { if [[ $1 == status ]]; then echo "Status: active"; else echo "$*" >> policy; fi; }
             iptables() { echo "$*" >> policy; }
             ks_retire_docker
-            [[ ! -e policy ]]
+            [[ $(cat policy) == reload ]]
             KS_STACK_MESH_SUBNET=10.1.0.0/16
             ks_fw_list() { if [[ $3 == runtime ]]; then echo "$KS_STACK_MESH_SUBNET"; fi; }
             firewall-cmd() { echo "$*" >> rules; }

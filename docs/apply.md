@@ -48,15 +48,15 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
 6. **Itself.** It writes `/etc/kiwi-server/stack.env`, which the command
    reads later, then installs `kiwi-stack` and its library.
 7. **The network and clock.** It sets up LAN rules, router advertisement
-   rules, VLANs and time servers as requested. It opens the stack's ports
-   in firewalld or [ufw](#ufw) if active.
+   rules, VLANs and time servers as requested.
 8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
    first when due. With `KS_STACK_AUTO_UPDATE=registry` (the default), the
    apply fetches missing images. With `KS_STACK_AUTO_UPDATE=off` it asks for
    every image. If it gets an image an update [went back](usage.md#when-a-new-image-does-not-work)
    from, it tries to put the old tag back. If a pull fails after retries,
    the apply uses a local copy where it can. With podman it can also use an
-   earlier image from the same repository.
+   earlier image from the same repository. After checking the images, it
+   opens the stack's ports in firewalld or [ufw](#ufw) if active.
    On a first apply it starts the stack. On a machine whose stack already runs under podman,
    it starts what is new and restarts only the containers whose files changed,
    and with automatic updates off also those that run an earlier image than
@@ -90,16 +90,20 @@ If you edit the rule, it becomes yours even if you keep the comment.
 
 ufw keeps the rules across reloads and reboots. An apply removes rules
 the stack no longer needs, including Podman's network rules when you
-switch to Docker. A stop is temporary. If an apply cannot read a network,
-a container or a rule, it warns and leaves the old rules in place.
+switch to Docker. When kiwi-stack turns off an unused Docker service,
+it reloads ufw if active to restore your forwarding policy.
+A stop is temporary. If an apply cannot read a network, a container
+or a rule, it warns and leaves the old rules in place.
 An unchanged apply writes nothing to ufw.
 
 If you allow a port only from one address or in one address family,
 kiwi-stack leaves that port to you in both families. It keeps existing
 allows unless you deny or reject the exact port from anywhere. A deny on
 one interface, for one address or for all ports leaves those allows in
-place. Put a ban before the allow it should override. If you add a ban
-after an existing host allow, the apply warns and leaves the order alone.
+place. A ban on one address does not stop kiwi-stack from opening a new
+port for everyone else in either address family. Put a ban before the
+allow it should override. If you add a ban after an existing host allow,
+the apply warns and leaves the order alone.
 
 On Podman, containers on each stack network can ask their gateway for
 DNS and make connections out. The DNS rules use TCP and UDP port 53,
@@ -114,6 +118,11 @@ route rule allows TCP port 443 on that subnet. It covers that port on
 the whole subnet, including direct routes to other containers there.
 There are IPv6 rules only when ufw uses IPv6.
 
+If a container keeps running on its old port while it waits for an image
+or a restart, the route to that port stays open. An apply removes the old
+route once no running container in the stack publishes that port on that
+network and the quadlets no longer need it.
+
 Run apply again after adding or lifting a ban. When the same ban can
 apply to the forwarded port, kiwi-stack copies a deny or reject from
 an address or subnet and removes the copy when the ban goes. It does
@@ -124,10 +133,11 @@ on the same subnet.
 If kiwi-stack cannot carry your restriction over exactly, it warns
 and adds no new allow for that forwarded port in that address family.
 Check existing rules with `sudo ufw show added`. Set any limits and
-allow only the traffic you want by hand. A port bound to localhost
-or a VPN address does not open that port on every host address.
-If a publication has no matching stack network, the apply warns and
-leaves the host port in `KS_STACK_PORTS` to the usual host rules.
+allow only the traffic you want by hand. If you bind a port to localhost
+or a VPN address, kiwi-stack leaves it private even when it cannot find
+a matching stack network.
+If it cannot read a container file or understand a port mapping, it warns
+and opens only host ports it can confirm are public.
 
 Docker sets its own forwarding rules. A ufw rule for incoming traffic on
 the host may leave a published Docker port reachable. Use Docker's

@@ -358,10 +358,13 @@ ks_retire_docker() {
     fi
     ks_say "docker runs nothing here: switching it off, its firewall policy would hide the published ports"
     systemctl disable --now docker.socket docker.service 2>/dev/null || true
-    # Where ufw is in charge, leave its forwarding policy alone. The stack gets its own route rules below.
-    if ! command -v ufw >/dev/null || LC_ALL=C ufw status 2>/dev/null | LC_ALL=C grep -E '^Status:[[:space:]]+inactive[[:space:]]*$' >/dev/null; then
-        iptables -P FORWARD ACCEPT 2>/dev/null || true
-    fi
+    # Restore the owner's forwarding policy after Docker's DROP.
+    local status='Status: inactive'
+    if command -v ufw >/dev/null; then status=$(LC_ALL=C ufw status 2>/dev/null) || return 0; fi
+    case ${status%%$'\n'*} in
+        'Status: active') ufw reload || ks_warn "ufw could not restore its forwarding policy" ;;
+        'Status: inactive') iptables -P FORWARD ACCEPT 2>/dev/null || true ;;
+    esac
 }
 ks_docker_ce() {
     ks_say "installing Docker CE from download.docker.com"
@@ -654,14 +657,16 @@ for p in entries.split():
     requested[p] = span(port), (proto,) if proto else ("tcp", "udp")
 bare = {int(p) for p in requested if "/" not in p}
 published = defaultdict(set)
+unknown_bindings = False
 for file in files:
-    if file.suffix != ".container" or not networks:
+    if file.suffix != ".container":
         continue
     try:
         nets = {n for ref in values(file, "Network") for n in networks.get(ref.split(":")[0], [])}
         specs = values(file, "PublishPort")
     except Exception as e:
         failed(file.name, e)
+        unknown_bindings = True
         continue
     for spec in specs:
         try:
@@ -674,16 +679,19 @@ for file in files:
                 raise ValueError("unsupported port mapping")
         except Exception as e:
             failed(file.name + " PublishPort=" + spec, e)
+            unknown_bindings = True
             continue
+        public = not bind or bind.is_unspecified
         targets = [net for net in nets if not bind or bind.version == net.version]
         if not targets:
             if any((proto or "tcp") in protocols and outer.start < numbers.stop and numbers.start < outer.stop
                    for numbers, protocols in requested.values()):
                 warnings.add("cannot match PublishPort=" + spec + " to a stack network")
-            continue
+            if public:
+                continue
+        # An empty set still records a private bind without a matching network.
         for src, dst in zip(outer, inner):
-            for net in targets:
-                published[src, proto or "tcp"].add((net, dst, not bind or bind.is_unspecified))
+            published[src, proto or "tcp"].update((net, dst, public) for net in targets)
 
 try:
     lock = create_lock()
@@ -713,7 +721,7 @@ def managed(r):
                 or r.dst in anywhere and "/" in r.src and r.src not in anywhere and r.dport == "any")
     return (r.src in anywhere and r.dst in anywhere and r.dport != "any"
             or r.dport in ("53", "5533") and "/" in r.src and r.src not in anywhere
-            and "/" not in r.dst and ip_address(r.dst) in ip_network(r.src))
+            and "/" not in r.dst and r.src == str(sources[id(r)]) and ip_address(r.dst) in sources[id(r)])
 
 ours, other = [], []
 ranges = {}
@@ -736,11 +744,11 @@ for r in rules:
         # A family unsafe to rewrite can still contain the owner's policy for the other one.
         if r.v6 in enabled:
             ranges[id(r)] = [] if r.dport == "any" else list(map(span, r.dport.split(",")))
-            if r.forward and r.dport == "any":
-                sources[id(r)] = ip_network(r.src, strict=False)
+            sources[id(r)] = ip_network(r.src, strict=False)
             (ours if managed(r) else other).append(r)
     except Exception as e:
         failed("cannot read a rule", e)
+        families = ()
 
 def covers(r, number, proto):
     return r.protocol in ("any", proto) and (r.dport == "any" or any(number in s for s in ranges[id(r)]))
@@ -789,12 +797,15 @@ def ensure(v6, proto, port, action="allow", interface="", **kwargs):
         current = [r for r in backend.get_rules() if r.v6 == v6]
         for r in current:
             if rule.match(r) <= 0:
-                if action != "allow" and action != r.action:
+                if action == "allow" or action == r.action:
+                    return True
+                if not managed(r):
                     raise ValueError("conflicting route rule")
-                return True
-        if action != "allow":
-            rule.position = next((i for i, r in enumerate(current, 1)
-                                  if r.forward and r.action == "allow" and managed(r)), 0)
+                break  # With no position ufw replaces our old ban in place.
+        else:
+            if action != "allow":
+                rule.position = next((i for i, r in enumerate(current, 1)
+                                      if r.forward and r.action == "allow" and managed(r)), 0)
         change(rule)
         if not any(rule.match(r) == 0 for r in backend.get_rules()):
             raise ValueError("ufw skipped the rule")
@@ -812,7 +823,7 @@ if gateways:
             if "aardvark-dns" in line:
                 address, _, port = line.split()[3].rpartition(":")
                 if port in ("53", "5533"):
-                    listeners[address.strip("[]").split("%")[0]].add(port)
+                    listeners[address.split("%")[0].strip("[]")].add(port)
     except Exception as e:
         failed("cannot check aardvark-dns", e)
 
@@ -856,7 +867,7 @@ for p, (numbers, protocols) in requested.items():
         owned |= private
         for proto in protocols:
             key = n, proto
-            bindings = published.get(key)
+            bindings = published.get(key, () if unknown_bindings else None)
             if bindings:
                 opened.add(key)
                 if any(not public for _, _, public in bindings):
@@ -864,11 +875,11 @@ for p, (numbers, protocols) in requested.items():
             policy = policies[proto]
             for v6 in families:
                 old = [r for r in ours if not r.forward and r.v6 == v6 and r.src in anywhere and covers(r, n, proto)]
-                if private or policy and not any(r.v6 == v6 for r in policy):
+                if private:
                     if not any(closes(r, n, v6) for r in policy):
                         keep.update(map(id, old))
                     continue
-                if bindings and not any(public and (net.version == 6) == v6 for net, _, public in bindings):
+                if bindings is not None and not any(public and (net.version == 6) == v6 for net, _, public in bindings):
                     continue
                 if old and any(r.v6 == v6 and rules.index(r) > rules.index(old[0]) for r in policy):
                     warnings.add(f"put your ban before the existing allow for {n}/{proto}")
@@ -891,6 +902,28 @@ for key, targets in published.items():
         if (net.version == 6) in families:
             routes[net, proto, inside].add(number if public and key in opened else None)
 
+# A held restart can leave the quadlet ahead of the running container for several applies.
+# Keep serving its old port under the same host policy, without opening anything from ps alone.
+previous = [r for r in ours if r.v6 in families and r.forward and r.action == "allow" and r.dport != "any"]
+if networks and previous:
+    try:
+        services = {f.stem for f in files if f.suffix == ".container"}
+        for app in json.loads(subprocess.check_output(["podman", "ps", "--format", "json"], stderr=subprocess.PIPE)):
+            if services.isdisjoint(app["Names"]):
+                continue
+            nets = {n for name in app.get("Networks") or [] for n in networks.get(name, ())}
+            for port in app.get("Ports") or []:
+                if port["host_ip"] and not ip_address(port["host_ip"]).is_unspecified:
+                    continue
+                proto = port["protocol"]
+                for offset in range(port["range"]):
+                    inside = port["container_port"] + offset
+                    for net in nets:
+                        if any(r.dst == str(net) and covers(r, inside, proto) for r in previous):
+                            routes[net, proto, inside].add(port["host_port"] + offset)
+    except Exception as e:
+        failed("cannot check running ports", e)
+
 def route_policy(net, proto, inside, hosts):
     if None in hosts:
         return "private and public ports share a destination"
@@ -898,26 +931,31 @@ def route_policy(net, proto, inside, hosts):
     for r in other:
         if not r.forward or not covers(r, inside, proto):
             continue
-        if r.v6 != v6 and r.dport != "any":
+        dst = ip_network(r.dst, strict=False)
+        if r.v6 != v6 and r.dport != "any" and (r.dst in anywhere or any(
+                dst.overlaps(peer) for subnets in networks.values() if net in subnets for peer in subnets)):
             return "your route rule is for the other address family"
-        if r.v6 == v6 and ip_network(r.dst, strict=False).overlaps(net):
+        if dst.overlaps(net):
             return "your route rule already covers it"
-    bans = set()
+    bans = {}
     for n in hosts:
         policy = owners(n, proto)
         if any(r.action == "limit" for r in policy):
             return "set the rate limit by hand"
         local = [r for r in policy if r.v6 == v6]
-        if policy and not local or (any(not ban(r) for r in policy) and all(ban(r) for r in local)):
+        if any(not ban(r) for r in policy) and all(ban(r) for r in local):
             return "your rule is for the other address family"
         for r in local:
             if r.dst not in anywhere or not all(covers(r, h, proto) for h in hosts):
                 return "cannot distinguish original destinations"
             if ban(r):
-                bans.add((r.action, r.src, r.sport, r.interface_in))
+                if any(a.action == "allow" and a.dport == "any" and covers(a, n, proto)
+                       and sources[id(a)].overlaps(sources[id(r)]) for a in incoming[:incoming.index(r)]):
+                    return "an earlier allow may override your ban"
+                bans.setdefault((r.src, r.sport, r.interface_in), r.action)
             elif r.action != "allow" or r.src not in anywhere or r.interface_in or r.sport != "any":
                 return "your incoming rule restricts it"
-    return bans
+    return {(action, *key) for key, action in bans.items()}
 
 groups = defaultdict(set)
 for (net, proto, inside), hosts in routes.items():
@@ -929,7 +967,8 @@ for (net, proto, inside), hosts in routes.items():
             continue
         policy = route_policy(net, proto, inside, hosts)
         if isinstance(policy, str):
-            warnings.add(f"allow only the intended traffic to {inside}/{proto} on {net} by hand ({policy})")
+            ports = ", ".join(map(str, sorted(hosts - {None})))
+            warnings.add(f"host port {ports}: allow only the intended traffic to {inside}/{proto} on {net} by hand ({policy})")
             keep.update(id(r) for r in ours if r.forward and r.dst == str(net) and covers(r, inside, proto))
             continue
         for ban_spec in policy | {None}:
@@ -4470,9 +4509,9 @@ ks_stack_apply() {
         "$step"; ks_took "$step"
     done
     ks_reload all; ks_took "systemctl daemon-reload"
-    ks_stack_firewall; ks_took ks_firewall_open
     ks_stack_units_before; ks_took ks_stack_units_before
     ks_stack_pull; ks_pull_waits; ks_took ks_stack_pull
+    ks_stack_firewall; ks_took ks_firewall_open
     ks_say "starting the stack (${KS_STACK_MODULES[*]})"
     ks_stack_units; ks_took ks_stack_units
     ks_enable kiwi-stack.service
