@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.5 — LAN groups with Podman, public names on Docker
+
+- Podman with LAN groups: a group reaches the published ports it is allowed to open. In 0.11.4 such a connection counted as one that goes straight to a container, and it was dropped.
+- Docker: an apply that adds a public name goes through. The check of nginx before an apply could not put its stand-in for the certificate that is still missing.
+- Docker's mirror file is on the disk before it takes its place: a power cut cannot leave an empty one.
+
 ## 0.11.4 — ufw with Podman
 
 - ufw with Podman: the containers reach their DNS and the Internet, and the ports the stack opens are open. Until now a switch from Docker to Podman with ufw on left the apps without a network.
