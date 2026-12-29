@@ -458,7 +458,7 @@ in_turn() { # COMMAND...
 }
 up_all() { in_turn up_all_now; }
 up_all_now() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
-    local s no away=" " anew=" " stay=" " all=() rest=() leased=() rc=0
+    local s no away=" " anew=" " stay=" " all=() rest=() leased=() rc=0 tries=0 said='' end=$((SECONDS + 660))
     wait_for_stack_disks                # (before the look at what may start: a disk that comes between the two is waited for)
     disks_look
     no=" $(checked_no | tr '\n' ' ') "
@@ -478,15 +478,27 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         rm -f "${KIWI_LEASE_RUN:-/run/kiwi-lease}"/state-*
     fi
     anew=$(with_what_needs "$anew")
-    if [[ -z ${away// } && -z ${anew// } && -z ${stay// } ]]; then compose up --detach --remove-orphans || rc=1; return "$rc"; fi
-    # these go first, then the others by their names: with --scale NAME=0 compose starts nothing at all when another container
-    # is in that one's network, or when nothing needs it
-    # shellcheck disable=SC2086   # names, one word each
-    [[ -z ${away// }${anew// } ]] || compose rm --stop --force $away $anew || rc=1         # (one that cannot be removed: said by its exit code, the others start)
-    mapfile -t all < <(compose config --services)
-    for s in "${all[@]}"; do [[ -z $s || "$away$stay" == *" $s "* ]] || rest+=("$s"); done
-    (( ! ${#rest[@]} )) || compose up --detach --remove-orphans "${rest[@]}" || rc=1
-    return "$rc"
+    if [[ -n ${away// }${anew// }${stay// } ]]; then
+        # these go first, then the others by their names: with --scale NAME=0 compose starts nothing at all when another container
+        # is in that one's network, or when nothing needs it
+        # shellcheck disable=SC2086   # names, one word each
+        [[ -z ${away// }${anew// } ]] || compose rm --stop --force $away $anew || rc=1     # (one that cannot be removed: said by its exit code, the others start)
+        mapfile -t all < <(compose config --services)
+        for s in "${all[@]}"; do [[ -z $s || "$away$stay" == *" $s "* ]] || rest+=("$s"); done
+        (( ${#rest[@]} )) || return "$rc"
+    fi
+    # A backup keeps an app's containers paused while it reads their files (10 minutes at most), and compose fails on a paused one:
+    # waited for. An apply took that for a stack that does not start, and restarted all of it (tried on a machine, 29 Dec 2026).
+    while :; do
+        while (( SECONDS < end )) && pgrep -f "$STACK_DIR/kiwi/backup.sh" >/dev/null 2>&1 &&
+              [[ -n $(docker ps --filter status=paused --format '{{.Names}}' | grep -xF -- "${STACK_SERVICES// /$'\n'}") ]]; do
+            [[ -n $said ]] || echo "kiwi-stack: a backup reads an app's files: waiting until it is done with them"
+            said=1; sleep "${KS_THAW_POLL:-2}"
+        done
+        ! compose up --detach --remove-orphans "${rest[@]}" || return "$rc"
+        # (paused between the look and the start: once more)
+        (( ++tries < 3 )) && pgrep -f "$STACK_DIR/kiwi/backup.sh" >/dev/null 2>&1 || return 1
+    done
 }
 with_what_needs() { # " SERVICE... ": these, and what needs one of them
     local s need more=1 list=$1
