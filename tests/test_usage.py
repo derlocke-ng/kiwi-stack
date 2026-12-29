@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -26,13 +27,14 @@ class Usage(unittest.TestCase):
         (self.home / 'kiwi-stack').chmod(0o755)
         self.settings = self.home / 'etc/kiwi-server/stack.env'
         self.settings.parent.mkdir(parents=True)
+        (self.home / 'bash').symlink_to(shutil.which('bash'))
         self.env = dict(PATH=f'{self.home}:/usr/bin:/bin', KIWI_STACK_LIB=str(self.home / 'lib.sh'))
         for command in ('systemctl', 'logger', 'podman', 'docker', 'networkctl', 'nmcli', 'ping', 'ip', 'curl'):
             self.stub(command, 'exit 1')
 
     def stub(self, name, script):
         path = self.home / name
-        path.write_text('#!/bin/bash\n' + script)
+        path.write_text('#!/usr/bin/env bash\n' + script)
         path.chmod(0o755)
 
     def shell(self, script, rc=0):
@@ -452,3 +454,350 @@ EOF
         self.assertEqual((self.home / 'kn-nginx/nginx.conf').read_text(), 'listen 80;\n')
         saved = self.shell('. ./lib.sh; ks_conf_before').strip()
         self.assertIn(Path(saved).name, APPLY.split('`'))
+
+    def test_agent_held(self):
+        self.stack('podman')
+        self.stub('podman', ':')
+        self.stub('systemctl', 'echo "$*" >> calls')
+        self.shell('''mkdir run; echo kn-app > etc/kiwi-server/restart-pending
+            export KIWI_AGENT_RUN=$PWD/run KS_APPLY_LOCK_WAIT=0
+            exec 7>"$KIWI_AGENT_RUN/kiwi-apply.lock" && flock -n 7
+            ./kiwi-stack held
+            if flock -n run/kiwi-apply.lock true; then exit 1; fi
+        ''')
+        self.assertIn('restart kn-app.service', (self.home / 'calls').read_text())
+        self.stub('flock', 'echo "$*" > wait; exit 1')
+        for wait in ('', '900'):
+            self.shell(f'KS_APPLY_LOCK_WAIT={wait} ./kiwi-stack held', 75)
+            self.assertEqual((self.home / 'wait').read_text(), '-w 60 8\n')
+
+    def test_queue(self):
+        self.stack('podman', 'STACK_UNITS="kn-backup.timer kn-backup.service kn-mesh.service"\nSTACK_SERVICES="a db other kn-tang-home idle"\n')
+        directory = self.settings.parent
+        pending, backups = (directory / (name + '-pending') for name in ('restart', 'backup'))
+        pending.write_text('a\ndb\nother\nkn-tang-home\nidle\n')
+        backups.write_text('app a db\nnext other\n')
+        self.stub('systemctl', 'echo "$*" >> calls; [[ $2 != db.service ]]')
+        self.stub('podman', 'exit 0')
+        self.shell('mkdir -p etc/kiwi/rings-stopped run/kiwi-stack/sleeping kiwi/backup; '
+                   'touch etc/kiwi/rings-stopped/home run/kiwi-stack/sleeping/idle kiwi/backup/last-success')
+        with subprocess.Popen(['flock', 'run/kiwi-apply.lock', 'sh', '-c', 'echo ready; read done'],
+                              cwd=self.home, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as other:
+            self.assertEqual(other.stdout.readline(), b'ready\n')
+            self.shell('KS_APPLY_LOCK_WAIT=0 ./kiwi-stack held', 75)
+            other.communicate(timeout=5)
+        self.shell('./kiwi-stack held', 1)
+        self.assertEqual(pending.read_text(), 'a\ndb\nother\n')
+        self.assertEqual(backups.read_text(), 'app a db\nnext other\n')
+        self.assertFalse((self.home / 'calls').exists())
+        self.stub('kiwi/backup.sh', '[[ ! -e /proc/$$/fd/8 ]]')
+        self.stub('sync', 'exit 1')
+        self.shell('./kiwi-stack held', 1)
+        self.assertEqual(pending.read_text(), 'a\ndb\nother\n')
+        self.assertEqual(backups.read_text(), 'app a db\nnext other\n')
+        (self.home / 'sync').unlink()
+        self.shell('./kiwi-stack held', 1)
+        self.assertEqual(pending.read_text(), 'db\n')
+        self.assertEqual(backups.read_text(), 'app a db\n')
+        self.stub('systemctl', 'if [[ $1 == show ]]; then echo kiwi-stack.service; else echo "$*" >> calls; fi')
+        self.shell('./kiwi-stack held')
+        self.assertFalse(pending.exists() or backups.exists())
+        self.assertEqual([x for x in (self.home / 'calls').read_text().splitlines() if x.startswith('restart')][-2:], ['restart db.service', 'restart --no-block kn-backup.timer'])
+
+    def test_missing_backup_apply(self):
+        self.stack('docker', 'STACK_UNITS="kn-backup.timer"\n')
+        setup = '. ./lib.sh; KS_STACK_DIR=$PWD KS_STACK_RUNTIME=docker; '
+        self.assertIn('no backup before the new versions', self.shell(setup + 'ks_stack_backup_first'))
+        self.shell(setup + 'KIWI_UPDATE_NO_BACKUP=1 ks_stack_backup_first')
+        self.settings.unlink()
+        self.shell(setup + 'KS_STACK_UNITS=(kn-backup.timer); ks_stack_backup_first')
+
+    def test_sync(self):
+        self.shell('''. ./lib.sh
+            sync() { echo "sync: $2: $failure" >&2; return 1; }
+            echo old > live; echo new > tmp
+            for failure in "No space left on device" "Input/output error"; do
+                if ks_replace tmp live; then exit 1; fi
+                [[ $(cat live) == old ]]
+            done
+            failure="Invalid argument"
+            ks_replace tmp live
+            [[ $(cat live) == new ]]
+            if ks_replace absent live; then exit 1; fi
+        ''')
+
+    def test_rollback_notes(self):
+        self.stack('podman')
+        self.stub('awk', '''if [[ $* == *'!= n'* ]]; then echo partial; exit 1; fi
+exec /usr/bin/awk "$@"''')
+        notes = 'a ref new old date back\nb ref2 new old date kept\n'
+        self.shell('mkdir -p var/lib/kiwi-server; echo -n "' + notes + '" > var/lib/kiwi-server/update-went-back')
+        for command in ('went_back_drop a', 'note_write a r x y kept why'):
+            self.shell("""eval "$(sed -n '/^replace_file() {/,/^}/p; /^WENT_BACK=/,/^remember_images() {/p' kiwi-stack | sed '$d')"
+""" + command, 1)
+            self.assertEqual((self.home / 'var/lib/kiwi-server/update-went-back').read_text(), notes)
+
+    def test_backup_changes_settings(self):
+        self.stack('podman')
+        (self.home / 'kiwi').mkdir()
+        self.stub('kiwi/backup.sh', '''echo backup >> calls
+echo STACK_AUTO_UPDATE=off >> etc/kiwi-server/stack.env
+touch -d "1 minute ago" etc/kiwi-server/stack.env''')
+        self.stub('podman', 'if [[ $* == *--dry-run* ]]; then echo "kn-app.service app:1 pending"; else echo "$*" >> calls; fi')
+        self.shell('./kiwi-stack update')
+        self.assertEqual((self.home / 'calls').read_text(), 'backup\n')
+
+    def test_renamed_profile(self):
+        profile = self.home / '10-kiwi-static.nmconnection'
+        profile.write_text('good\n')
+        self.stub('nmcli', f'''echo "$*" >> calls
+case $* in
+    *GENERAL.CONNECTION*) echo kiwi-static ;;
+    *NAME,FILENAME*) echo kiwi-static:{profile} ;;
+    *modify*) echo bad > "{profile}" ;;
+esac''')
+        self.stub('ip', '''case $* in
+    *route*) echo "default via 192.168.1.1 dev eth0" ;;
+    *addr*) echo "2: eth0 inet 192.168.1.30/24" ;;
+    "neigh del"*) touch flushed ;;
+    "neigh show"*) [[ -e flushed ]] || echo "192.168.1.1 lladdr aa:bb:cc:dd:ee:ff STALE" ;;
+esac''')
+        self.stub('sleep', ':')
+        self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1', 4)
+        self.assertEqual(profile.read_text(), 'good\n')
+        self.assertNotIn('delete', (self.home / 'calls').read_text())
+
+    def test_missing_admin(self):
+        self.assertEqual(self.shell(""". ./lib.sh
+            KS_STACK=1 KS_STACK_USER=app KS_STACK_RUNTIME=docker
+            ks_stack_snapshot() { :; }; ks_took() { :; }; ks_ensure_user() { :; }; ks_ensure_docker() { :; }
+            ks_add_to_group() { echo "$*"; }; ks_app_tools() { exit 0; }
+            ks_stack_apply
+        """).strip(), "app docker")
+
+    def test_timer_services(self):
+        self.stub('systemctl', 'echo "$*" >> calls; if [[ $1 == show ]]; then echo kiwi-stack.service; fi')
+        self.stub('podman', ':')
+        self.stub('systemd-run', ':')
+        self.stack('podman', 'STACK_SERVICES=\nSTACK_UNITS="backup.timer backup.service"\n')
+        self.shell('./kiwi-stack stop')
+        self.assertNotIn('stop', (self.home / 'calls').read_text().splitlines())
+        self.assertTrue((self.home / 'run/kiwi-stack/stopped').exists())
+        self.shell('''. ./lib.sh
+            KS_STACK_MODULES=(vpn) KS_STACK_VPN_CONTAINER=vpn KS_ROLE=node KS_STACK_RUNTIME=podman
+            KS_ROLE_DAILY_VPN_RESTART=03:00 KS_ROLE_WEEKLY_UPDATE=Sun KS_STACK_DIR=$PWD KS_STACK_PREFIX=kn
+            ks_unit() { cat > "$1"; }; ks_timer() { cat >/dev/null; }; ks_enable() { :; }
+            ks_stack_units
+            for u in kiwi-stack-{vpn-restart,update}.service; do
+                if grep -qx Requisite=kiwi-stack.service "$u"; then exit 1; fi
+                grep -q '^ConditionPathExists=!.*stopped$' "$u"
+            done
+        ''')
+        self.shell('./kiwi-stack start')
+        self.assertFalse((self.home / 'run/kiwi-stack/stopped').exists())
+        self.assertNotIn('start backup.service', (self.home / 'calls').read_text())
+        self.assertNotIn('restart --no-block backup.service', (self.home / 'calls').read_text())
+
+    def test_preflight_directory(self):
+        self.shell('''. ./lib.sh
+            KS_STACK_DIR=$PWD/stack KS_BUNDLE_DIR=$PWD KS_PREFLIGHT_DIR=$PWD KS_QUADLET_DIR=$PWD/installed
+            KS_STACK_FILES=(app/conf/site:0644)
+            mkdir -p app/conf quadlets stack/app/conf installed
+            echo old > stack/app/conf/site; echo new > app/conf/site
+            echo "Image=web
+Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
+            cp quadlets/web.container installed
+            podman() { :; }
+            timeout() { for arg; do case $arg in *:/etc/app/conf/site:ro) cat "${arg%%:*}" > checked ;; esac; done; }
+            ks_preflight_one web check
+            [[ $(cat checked) == new && $(cat stack/app/conf/site) == old ]]
+        ''')
+
+    def test_names_and_dns(self):
+        self.shell(r'''. ./lib.sh
+            mkdir -p etc/systemd/resolved.conf.d run/systemd/resolve
+            ln -s "$PWD/run/systemd/resolve/resolv.conf" "$KS_RESOLV_CONF"
+            if ks_names_in_path; then exit 1; fi
+            KS_OS=debian KS_STACK_NO_RESOLVED_STUB=1
+            systemctl() { [[ $1 != restart ]]; }
+            ks_apt() { [[ $1 == libnss-resolve ]]; echo 'hosts: files resolve dns' > "$KS_NSSWITCH"; }
+            ks_names_resolved; grep -q resolve "$KS_NSSWITCH"
+            echo before > "$KS_NAMES_CONF"; KS_STACK_NAMES_ASK='home - 10.1.1.1'
+            chown() { :; }
+            if ks_names_ask; then exit 1; fi
+            [[ $(cat "$KS_NAMES_CONF") == before ]]
+            sync() { echo "Input/output error" >&2; return 1; }
+            if ks_write "$KS_NAMES_CONF" <<<after; then exit 1; fi
+            [[ $(cat "$KS_NAMES_CONF") == before ]]
+            unset -f sync
+            printf 'AddHost=one:fd00::1\n' > a.container; echo localhost > hosts
+            podman() { echo hosts; }
+            [[ $(ks_names_of a.container) == 'one ' ]]
+            ks_stack_names_live a.container; grep -qx $'fd00::1\tone' hosts
+        ''')
+
+    def test_proxy_workers(self):
+        for runtime in ('docker', 'podman'):
+            self.stack(runtime, 'STACK_READY=spare\n')
+            self.stub(runtime, '[[ $* != *" sh -c "* ]] || echo 123')
+            self.stub('systemctl', ':')
+            self.shell('mkdir -p kn-nginx; echo old > kn-nginx/nginx.conf; echo new > kn-nginx/nginx-ready.conf; '
+                       'KS_PROXY_WAIT=0 ./kiwi-stack ready start')
+            self.assertEqual((self.home / 'kn-nginx/nginx.conf').read_text(), 'old\n')
+
+    def test_firewalls(self):
+        self.shell('''. ./lib.sh
+            systemctl() { :; }; docker() { :; }
+            ufw() { if [[ $1 == status ]]; then echo "Status: active"; else echo "$*" >> policy; fi; }
+            iptables() { echo "$*" >> policy; }
+            ks_retire_docker
+            [[ $(cat policy) == reload ]]
+            KS_STACK_MESH_SUBNET=10.1.0.0/16
+            ks_fw_list() { if [[ $3 == runtime ]]; then echo "$KS_STACK_MESH_SUBNET"; fi; }
+            firewall-cmd() { echo "$*" >> rules; }
+            ks_fw_trust_mesh_source
+            [[ $(cat rules) == "-q --permanent --zone=trusted --add-source=10.1.0.0/16" ]]
+            KS_STACK_RUNTIME=podman KS_STACK_LAN_RULES=("192.168.10.0/24 none" "192.168.20.0/24 tcp:70000,tcp:80,udp:8-2" "10.0.0.0/33 all" "256.0.0.0/16 all")
+            ks_stack_subnets() { echo 172.20.0.0/24; }
+            ks_lan_nft > lan
+            grep -q 'ct state new ct status != dnat ip daddr 172.20.0.0/24 jump groups' lan
+            grep -q 'hook forward' lan; grep -q 'tcp dport 80' lan
+            if grep -Eq '70000|8-2|/33|256' lan; then exit 1; fi
+            KS_LAN_FILE=$PWD/old
+            echo old > old; echo sum > old.loaded
+            nft() { [[ $1 != "$refuse" ]]; }
+            for refuse in -c -f; do
+                ks_firewall_lan 2> warning
+                grep -q 'warning:.*previous rules' warning
+                [[ $(cat old) == old && $(cat old.loaded) == sum && ! -e old.new ]]
+            done
+        ''')
+
+    def test_directory_permissions(self):
+        self.shell('''. ./lib.sh
+            mkdir -p app target; ln -s "$PWD/target" app/files
+            KS_STACK_DIRS=(app/files) KS_STACK_FILES=(app/files/key:0600)
+            chown() { touch changed; }; chmod() { touch changed; }
+            stat() { [[ $* == "-c %u -- $PWD/app/files" ]] || exit 1; echo "$owner"; }
+            owner=1000
+            if (ks_stack_folders "$PWD" kiwi); then exit 1; fi
+            [[ ! -e changed ]]
+            owner=0
+            ks_stack_folders "$PWD" kiwi
+            [[ -e changed ]]
+            unset -f stat
+            mkdir names; echo old > names/a; echo other > names/b; touch names/.b.kiwi-new
+            sync() { echo "$*" >> synced; }
+            ks_names_reread "$PWD/names/a"
+            [[ -f names/.b.kiwi-new && $(cat names/b) == other ]]
+            grep -q '/names/.b[.]' synced
+        ''')
+
+    def test_cache(self):
+        self.stack('docker')
+        self.shell('''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_ROLE_APT_PROXY=http://cache.site:3142 KS_ROLE_CACHE_AT=("cache.site 192.168.1.3" "cache.other 192.168.1.4")
+            chown() { :; }; ks_apt_proxy() { :; }
+            ks_local_cache
+            grep -qx "# cache cache.site 192.168.1.3" "$KS_MIRRORS_FULL"
+            if grep -q cache.other "$KS_MIRRORS_FULL"; then exit 1; fi
+            grep -q cache-near etc/systemd/system/apt-daily.service.d/60-kiwi-cache.conf
+            mkdir -p usr/local/bin; cp kiwi-stack usr/local/bin/
+            ks_cache_near
+            grep -q "cache.site" var/lib/kiwi-stack/cache-near
+        ''')
+        self.stub('sync', 'exit 1')
+        self.shell('echo old > var/lib/kiwi-stack/cache-near; ./kiwi-stack cache-near', 1)
+        self.assertEqual((self.home / 'var/lib/kiwi-stack/cache-near').read_text(), 'old\n')
+
+    def test_update_cache_order(self):
+        self.stack('podman')
+        (self.home / 'usr/local/bin').mkdir(parents=True)
+        self.stub('usr/local/bin/kiwi-stack', 'echo "$1" >> calls')
+        self.stub('podman', 'echo "$1" >> calls')
+        self.shell('mkdir run; ./kiwi-stack update')
+        self.assertEqual((self.home / 'calls').read_text().splitlines()[0], 'cache-near')
+        self.stub('podman', """if [[ $* == *--dry-run* ]]; then
+    echo STACK_AUTO_UPDATE=off >> etc/kiwi-server/stack.env
+    echo 'kn-app.service app:1 pending'
+else touch updated; fi""")
+        self.shell('./kiwi-stack update')
+        self.assertFalse((self.home / 'updated').exists())
+
+    def test_mesh_clock_and_routes(self):
+        self.shell('''. ./lib.sh
+            KS_STACK_MODULES=(mesh) KS_STACK_RUNTIME=docker KS_STACK_KMODS=() KS_STACK_SYSCTL=()
+            ks_resolved_setup() { :; }; chown() { :; }
+            systemctl() { [[ $* == "is-enabled -q chrony.service" || $1 == cat ]]; }
+            ks_unit() { cat > waiter; }; ks_enable() { echo "$1" > enabled; }
+            ks_stack_host_prep
+            grep -q 'ManageForeignRoutes=no' etc/systemd/networkd.conf.d/50-kiwi-stack.conf
+            ks_time_sync_at_boot
+            [[ $(cat enabled) == chrony-wait.service ]]
+            KS_STACK_VPN_CONTAINER=vpn KS_STACK_MODULES=()
+            ks_time_sync_at_boot
+            grep -q waitsync waiter
+            KS_STACK_NTP=(10.1.1.1)
+            systemctl() { [[ $* == "cat systemd-timesyncd.service" ]]; }
+            sync() { echo "$*" >> synced; }
+            ks_time_servers
+            grep -q 50-kiwi.conf synced
+        ''')
+
+    def test_stack_env(self):
+        self.shell(r'''. ./lib.sh
+            KS_STACK_DIR="$PWD/stack files" KS_STACK_USER=app KS_STACK_PREFIX=kn KS_STACK_RUNTIME=docker KS_VERSION="kiwi-modules 1"
+            KS_STACK_VPN_CONTAINER= KS_STACK_MESH_SUBNET=fd00::/64 KS_STACK_MESH_VIA=fd00::1 KS_STACK_DNS_IP="10.1.1.1 fd00::2"
+            KS_STACK_NAMES_VIEW="master one" KS_STACK_NAMES_ASK="home - 10.1.1.1 fd00::2" KS_STACK_AUTO_UPDATE=
+            KS_STACK_FILES=("app/a b:0644") KS_STACK_UNITS=() KS_STACK_DIRS=() KS_STACK_SERVICES=(a b) KS_STACK_MODULES=(app)
+            KS_STACK_VPN_DEPENDENTS=(a b) KS_STACK_LEASED=() KS_STACK_READY=()
+            for f in chown ks_stack_remember ks_stack_compare ks_stack_note_pending ks_stack_names ks_stack_preflight ks_file; do eval "$f() { :; }"; done
+            ks_stack_unpack
+            . "$KS_STACK_ENV"
+            [[ $STACK_DIR == "$KS_STACK_DIR" && $STACK_DNS_IP == "$KS_STACK_DNS_IP" && $STACK_MESH_VIA == fd00::1 ]]
+            [[ $STACK_NAMES_VIEW == "master one" && $STACK_NAMES_ASK == "$KS_STACK_NAMES_ASK" && $STACK_FILES == "app/a b" ]]
+            [[ $STACK_AUTO_UPDATE == registry && -z $STACK_VPN_CONTAINER && $STACK_VPN_DEPENDENTS == "a b" ]]
+            cp "$KS_STACK_ENV" before
+            KS_STACK_DNS_IP='$(touch unsafe)'
+            if (ks_stack_unpack); then exit 1; fi
+            cmp before "$KS_STACK_ENV"
+        ''')
+
+    def test_switch_and_remove_dns(self):
+        self.stack('podman', 'STACK_UNITS="old.service"\n')
+        self.shell(r'''. ./lib.sh
+            KS_STACK_DIR=$PWD KS_STACK_USER=app KS_STACK_PREFIX=kn KS_STACK_RUNTIME=docker KS_VERSION=1
+            KS_STACK_VPN_CONTAINER= KS_STACK_MESH_SUBNET= KS_STACK_MESH_VIA= KS_STACK_FILES=() KS_STACK_UNITS=()
+            KS_STACK_DIRS=() KS_STACK_SERVICES=(new) KS_STACK_MODULES=(app)
+            mkdir -p "$KS_SYSTEMD_DIR" "$KS_QUADLET_DIR" etc/systemd/resolved.conf.d run/systemd/{resolved.conf.d,resolve} etc/containers/containers.conf.d
+            touch "$KS_RESOLVED_OWN" "$KS_RESOLVED_STUB" run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf etc/containers/containers.conf.d/50-kiwi-dns.conf
+            ln -s "$PWD/run/systemd/resolve/resolv.conf" "$KS_RESOLV_CONF"
+            printf 'ExecStopPost=cat\nExecStopPost=touch done\n' > "$KS_SYSTEMD_DIR/old.service"
+            touch "$KS_SYSTEMD_DIR/kiwi-stack.target" "$KS_QUADLET_DIR/foreign.network"
+            echo '# kiwi-server stack' | tee "$KS_QUADLET_DIR"/old.{network,container}
+            systemctl() { [[ $1 != is-active ]]; }; chown() { :; }
+            for f in ks_stack_remember ks_stack_compare ks_stack_note_pending ks_stack_names ks_stack_preflight; do eval "$f() { :; }"; done
+            ks_stack_unpack
+            [[ -f $KS_RESOLVED_OWN ]]
+            ks_resolved_restore
+            [[ -e done && -e $KS_QUADLET_DIR/foreign.network && ! -e $KS_QUADLET_DIR/old.network && ! -e $KS_QUADLET_DIR/old.container ]]
+            [[ ! -e $KS_SYSTEMD_DIR/kiwi-stack.target && ! -e $KS_RESOLVED_OWN && $KS_RESOLV_CONF -ef $KS_RESOLVED_STUB ]]
+            [[ ! -e run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf && ! -e etc/containers/containers.conf.d/50-kiwi-dns.conf ]]
+            KS_STACK_SERVICES=('bad"name')
+            if (ks_stack_unpack); then exit 1; fi
+            grep -qx 'STACK_SERVICES="new"' "$KS_STACK_ENV"
+        ''')
+
+    def test_upstream(self):
+        self.stub('ip', 'echo "default via 10.1.1.1 dev eth0"')
+        self.stub('resolvectl', 'echo "$*" >> calls')
+        self.stub('systemctl', ':')
+        self.shell('''. ./lib.sh
+            chown() { :; }
+            ks_names_upstream 192.0.2.1
+            mkdir -p run/systemd/resolved.conf.d
+            touch run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf
+            : > calls; "$KS_NAMES_UPSTREAM"; [[ ! -s calls ]]
+            rm run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf
+            "$KS_NAMES_UPSTREAM"; grep -q 192.0.2.1 calls
+        ''')

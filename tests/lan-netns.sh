@@ -177,5 +177,41 @@ if echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null && grep -q '^[0-9
 else
     echo "LEFT OUT the subnet's router address (IPv6 forwarding cannot be turned on in this namespace)"
 fi
+# Two stack networks. A VPN or a linked site enters through a container on podman1,
+# keeping its own source address. The second bridge has a custom name.
+echo 1 > /proc/sys/net/ipv4/ip_forward
+for n in 1 2; do
+    unshare -n sleep 600 & peer=$!
+    for _ in $(seq 50); do [[ $(readlink "/proc/$peer/ns/net") != "$(readlink /proc/self/ns/net)" ]] && break; sleep 0.1; done
+    card=podman1
+    if [[ $n == 2 ]]; then card=stack2; fi
+    C=(nsenter -t "$peer" -n)
+    ip link add "$card" type veth peer name eth0 netns "$peer"
+    ip addr add "172.20.$n.1/24" dev "$card"; ip link set "$card" up
+    "${C[@]}" ip addr add "172.20.$n.2/24" dev eth0; "${C[@]}" ip link set eth0 up
+    "${C[@]}" ip route add default via "172.20.$n.1"
+    if [[ $n == 1 ]]; then first=$peer; fi
+done
+"${D[@]}" ip route add 172.20.0.0/16 via 192.168.20.1
+"${C[@]}" ip addr add 10.8.0.4/32 dev eth0
+ip route add 10.8.0.4 via 172.20.2.2
+for source in 10.9.0.4 192.168.88.5; do
+    nsenter -t "$first" -n ip addr add "$source/32" dev eth0
+    ip route add "$source" via 172.20.1.2
+done
+routed() { "${D[@]}" ping -q -c 1 -W 1 -I 192.168.20.5 "$1" >/dev/null; }
+check "before limiting the group both bridges are reachable" eval 'routed 172.20.1.2 && routed 172.20.2.2'
+# shellcheck disable=SC1090,SC2034
+( . "$lib"; KS_STACK_RUNTIME=podman KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_LAN_RULES=("0.0.0.0/0 tcp:443")
+  ks_stack_subnets() { printf '%s\n' 172.20.1.0/24 172.20.2.0/24; }
+  ks_lan_nft ) | nft -f -
+for n in 1 2; do check "a limited group cannot route directly to stack $n" no routed "172.20.$n.2"; done
+reaches() { nsenter -t "$1" -n ping -q -c 1 -W 1 -I "$2" "$3" >/dev/null; }
+for source in 10.9.0.4 192.168.88.5 172.20.1.2; do
+    check "$source through the stack bridge reaches the second subnet" reaches "$first" "$source" 172.20.2.2
+done
+check "a container on the second subnet reaches the first" reaches "$peer" 172.20.2.2 172.20.1.2
+check "the VPN mesh reaches the first subnet" reaches "$peer" 10.8.0.4 172.20.1.2
+check "a limited device answers a container's TCP connection" "${C[@]}" python3 -c "$probe" 192.168.20.5 8000
 echo "$fails wrong"
 [[ $fails == 0 ]]

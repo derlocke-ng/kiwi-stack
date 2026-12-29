@@ -239,6 +239,13 @@ ks_stack_apply
         self.apply("443/tcp")
         self.check_ports("443/tcp")
 
+    def test_later_restriction(self):
+        self.apply("8080/tcp")
+        own = [UFWRule("allow", "tcp", "8080", src="192.0.2.1")]
+        self.write(self.read() + own)
+        self.apply("8080/tcp")
+        self.assertEqual(self.read(), own)
+
     def test_one_family_replaced(self):
         self.apply("443/tcp", "53")
         a, b, c, d = self.read()
