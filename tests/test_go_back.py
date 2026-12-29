@@ -6,7 +6,7 @@ import unittest
 
 SOURCE = (Path(__file__).resolve().parents[1] / "kiwi-stack").read_text()
 CODE = "\n".join(re.search(r"^%s\(\) \{.*?^\}" % n, SOURCE, re.M | re.S)[0] for n in ("may_go_back", "looked_at", "name_held")) + """
-declare -A WAS_REF=([app]=repo) WAS_GOBACK=([app]=true) NEVER_NOW
+declare -A WAS_REF=([app]=repo) WAS_GOBACK=([app]=true) NEVER_NOW WAS_GOOD
 STACK_RUNTIME=podman GOBACK_LABEL=label
 starts_as() { echo "$2"; }
 ctr() {

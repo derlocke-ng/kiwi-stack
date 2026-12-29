@@ -39,6 +39,10 @@ start with `KS_`.
 | `KS_STACK_NAMES_VIEW` | How the machine answers the network's names from kiwi-server's zone (`ks_stack_names`, `kiwi-stack names`): `one` (a site's gateway: every name at its one address) or `master NAME` (the same; a master that is not the network's first also answers each name at its place in its own range, for phones with the plain WireGuard app; a standby names its master). Empty: not from the zone. kiwi-server sets it once the machine's agent holds a zone. |
 | `KS_SEED_ID`, `KS_SEED_FROM` | The short name of the seed, and of the seeds before it that a machine may still have, separated by spaces. |
 
+Only a full role sets the hostname and time zone. A bundle apply logs
+`KS_HOSTNAME` and leaves the machine's name and time zone alone. `KS_HOST`,
+`KS_DOMAIN`, `KS_TARGET` and `KS_ROLE_PRESET` describe the role to its generator.
+
 The files are at the paths named in `KS_STACK_FILES`, relative to the bundle.
 Host units are in `host-units/`, the unit files of the containers in
 `quadlets/`, and the CA certificate at `kiwi/ca/kiwiCA.crt`.

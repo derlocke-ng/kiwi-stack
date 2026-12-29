@@ -5,11 +5,11 @@ cd "$(dirname "$0")/.."
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 export KS_NOT_UPDATED=$d/not-updated KS_POSTPONED=$d/postponed KS_WENT_BACK=$d/went-back KS_APPLY_LOCK=$d/lock KS_UPDATE_WAITS="0 0"
-export KS_QUADLET_DIR=$d KS_PENDING=$d/restart-pending KS_APPLIED=$d/applied
+export KIWI_STACK_LIB=$PWD/lib.sh KS_QUADLET_DIR=$d KS_PENDING=$d/restart-pending KS_APPLIED=$d/applied
 {
     echo '#!/usr/bin/env bash'
     echo 'set -euo pipefail; if [[ $1 == stay ]]; then echo stay; exit; fi'
-    sed -n '/^# The health checks of the containers/,/^# (the end of the health part)/p; /^KS_UPDATE_WAITS=/,/^update_verb() {/p' kiwi-stack | sed '$d'
+    sed -n '/^APPLY_LOCK=/,/^}/p; /^[rs][ey][a-z]*_file() {/,/^}/p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^KS_UPDATE_WAITS=/,/^update_verb() {/p' kiwi-stack | sed '$d'
     sed -n '/^update_verb() {/,/^}/p' kiwi-stack
     cat <<'RUN'
 d=${KS_APPLY_LOCK%/*}
@@ -18,7 +18,7 @@ STACK_RUNTIME=podman STACK_SERVICES="a b c" STACK_DIR=$d
 backup_first() { echo backup; }
 old_images() { echo "$*" >> "$d/cleanup"; OLD_GONE=0; }
 tight() { [[ $mode != bulk && $mode != flaky ]]; }
-leave_first() { :; }; mesh_route() { :; }; logger() { :; }; sleep() { :; }
+leans() { return 1; }; leave_first() { :; }; mesh_route() { :; }; logger() { :; }; sleep() { :; }
 systemd-run() { echo retry >> "$d/retry"; }
 systemctl() { if [[ $1 == restart ]]; then echo "$2" >> "$d/actions"; cp "$d/${2%.service}:1" "$d/${2%.service}"; fi; }
 wait_well() { :; }

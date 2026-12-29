@@ -59,7 +59,7 @@ want() { # WHAT SERVICES...: these have another container or start time than bef
 write() { ks_stack_remember; files; ks_stack_compare; ks_stack_note_pending; }
 apply() {   # what ks_stack_apply does with a docker stack
     was=$(now); write
-    if ks_docker_runs && ks_docker_up; then how=changed
+    if ks_docker_runs && ks_docker_up && (( ! KS_DOCKER_WHOLE )); then how=changed
     else docker compose --file "$KS_STACK_DIR/docker-compose.yml" down -t 1 >/dev/null 2>&1; /usr/local/bin/kiwi-stack up; rm -f "$KS_PENDING" "$(ks_pending_whole)"; how=whole; fi
 }
 files; /usr/local/bin/kiwi-stack up || { echo "the stack did not start"; exit 2; }
@@ -100,6 +100,6 @@ apply; want "an app that waits for its backup, with a new version and a restart 
 backup 0; offer; apply; want "its backup works: it gets its new version" kn-app
 [[ $(docker inspect -f '{{.Config.Image}}' kn-app) == drill-app:2 && ! -e $KS_PENDING ]] && echo "ok: the new version, nothing noted" || { echo "WRONG: not its new version, or still noted"; bad=1; }
 bundle=''
-touch "$work/refuse"; W=5; was=$(now); write; if ks_docker_up; then echo "WRONG: compose up failed and nobody said so"; bad=1; else echo "ok: compose up failed: the whole stack starts"; fi
+touch "$work/refuse"; W=5; was=$(now); write; ks_docker_up; if (( ! KS_DOCKER_WHOLE )); then echo "WRONG: compose up failed and nobody said so"; bad=1; else echo "ok: compose up failed: the whole stack starts"; fi
 (( ! bad )) && echo "docker-only-changed: passed"
 exit "$bad"

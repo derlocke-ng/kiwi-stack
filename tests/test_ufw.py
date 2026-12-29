@@ -239,6 +239,26 @@ ks_stack_apply
         self.apply("443/tcp")
         self.check_ports("443/tcp")
 
+    def test_later_restriction(self):
+        self.apply("8080/tcp")
+        own = [UFWRule("allow", "tcp", "8080", src="192.0.2.1")]
+        ours = self.read()
+        self.write(ours + own)
+        self.assertIn("leaving that port", self.apply("8080/tcp"))
+        self.assertEqual(self.read(), ours + own)
+        self.write(own)                         # the open one deleted by hand: it does not come back
+        self.apply("8080/tcp")
+        self.assertEqual(self.read(), own)
+
+    def test_a_ban_closes_the_port_for_nobody_else(self):
+        """fail2ban or an admin puts a rule for one address in front: the port stays open for all others."""
+        self.apply("22/tcp", "51820/udp")
+        ours = self.read()
+        ban = [UFWRule("deny", "any", "any", src="198.51.100.7"), UFWRule("deny", "udp", "51820", src="198.51.100.8")]
+        self.write(ban + ours)
+        self.apply("22/tcp", "51820/udp")
+        self.assertEqual(self.read(), ban + ours)
+
     def test_one_family_replaced(self):
         self.apply("443/tcp", "53")
         a, b, c, d = self.read()

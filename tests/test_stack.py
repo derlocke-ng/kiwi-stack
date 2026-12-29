@@ -28,11 +28,15 @@ class Stack(unittest.TestCase):
                             .replace("/usr/local/bin/kiwi-stack", str(d / "bin/kiwi-stack")))
         self.cli.chmod(0o755)
         self.lib.write_text((ROOT / "lib.sh").read_text().replace("[[ $EUID -eq 0 ]]", "true")
+                            .replace("/etc/containers/containers.conf.d/", str(d) + "/")
+                            .replace("/etc/systemd/resolved.conf.d/", str(d) + "/")
+                            .replace("/run/systemd/resolved.conf.d/", str(d) + "/")
                             .replace("/usr/local/bin/kiwi-stack", str(self.cli)))
         (d / "stack.sh").write_text("""
 KS_VERSION=1 KS_HOSTNAME=test KS_STATE_DIR=$D KS_STACK_ENV=$D/stack.env KS_LOG=$D/log KS_FAILED=$D/failed
 ks_silence() { :; }
 ks_trust_ca() { :; }
+ks_apt_proxy() { :; }
 ks_stack_waits() { :; }
 ks_stack_apply() {
     echo apply >> "$D/calls"
@@ -42,6 +46,12 @@ ks_stack_apply() {
 
     def command(self, *args, **kwargs):
         return subprocess.run(args, env=self.env, cwd=self.d, text=True, capture_output=True, timeout=5, **kwargs)
+
+    def test_bundle_order(self):
+        with (self.d / 'stack.sh').open('a') as bundle:
+            bundle.write('ks_apt_proxy() { echo proxy >> "$D/calls"; }\nks_trust_ca() { echo trust >> "$D/calls"; }\n')
+        self.command(self.cli, "apply", self.d, check=True)
+        self.assertEqual(self.calls.read_text().splitlines(), ["proxy", "trust", "apply"])
 
     def test_manual_apply(self):
         # A sibling holds the lock. Having the same file open does not make it ours.
@@ -232,7 +242,7 @@ set -euo pipefail
 KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=podman KS_STACK_IMAGES=(here gone)
 podman() { [[ $* == "image exists here" ]]; }
 ks_stack_snapshot() { exit 2; }
-if ks_stack_parts; then exit 3; fi
+if ks_stack_parts_ready; then exit 3; fi
 ''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("gone", result.stdout)
@@ -252,8 +262,9 @@ podman() {
 """)
         (self.d / "kiwi").mkdir()
         backup = self.d / "kiwi/backup.sh"
-        backup.write_text("""#!/bin/bash
+        backup.write_text("""#!/usr/bin/env bash
 set -euo pipefail
+[[ ! -e /proc/$$/fd/8 ]] || echo leaked >> "$D/calls"
 exec 8>"$KS_APPLY_LOCK"
 if ! flock -n 8; then echo "$1 under lock" >> "$D/calls"; exit 0; fi
 echo "$1" >> "$D/calls"
@@ -270,3 +281,64 @@ ks_stack_parts
         result = self.command(self.cli, "update", check=True)
         self.assertIn("an apply ran during the backup", result.stdout)
         self.assertEqual(self.calls.read_text().splitlines()[:4], ["backup", "applied", "backup under lock", "update"])
+
+    def test_role_failure(self):
+        self.stack('docker')
+        script = self.d / 'role.sh'
+        script.write_text('''set -euo pipefail
+. "$KIWI_STACK_LIB"
+KS_STACK=1 KS_VERSION=1 KS_ROLE=node KS_HOSTNAME=test KS_TARGET=debian KS_MARKER=$D/done
+KS_STACK_ENV=$D/stack.env KS_STACK_DIR=$D KS_STACK_RUNTIME=docker KS_LOG=$D/log KS_STATE_DIR=$D KS_FAILED=$D/failed
+KS_PENDING=$D/restart-pending KS_STACK_IMAGES=()
+for f in ks_silence ks_stack_snapshot ks_stack_hosts ks_stack_unpack ks_reload ks_stack_units_before ks_docker_runs; do
+    eval "$f() { :; }"
+done
+ks_docker_up() { false; echo continued > "$D/wrong"; }
+chmod() {
+    if [[ $2 == "$KS_LOG" ]]; then stat -c %a "$2" > "$D/first-mode"; fi
+    command chmod "$@"
+}
+ks_main --force --stack-only
+''')
+        with subprocess.Popen(['flock', self.lock, 'sh', '-c', 'echo ready; read done'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+            self.assertEqual(holder.stdout.readline(), b'ready\n')
+            self.assertEqual(self.command('bash', script).returncode, 75)
+            self.assertEqual(script.stat().st_mode & 0o777, 0o600)
+            holder.communicate(timeout=5)
+        result = self.command('bash', script)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('ks_docker_up', (self.d / 'failed').read_text())
+        self.assertEqual((self.d / 'first-mode').read_text().strip(), '600')
+        self.assertFalse((self.d / 'wrong').exists() or (self.d / 'done').exists())
+
+    def test_docker_stack_only(self):
+        self.stack('docker')
+        result = self.command('bash', '-c', '''set -euo pipefail
+. "$KIWI_STACK_LIB"
+KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=docker KS_STACK_IMAGES=(here gone)
+docker() { [[ $* == "image inspect here" ]]; }
+ks_stack_parts_ready
+''')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("gone", result.stdout)
+
+    def test_stopped(self):
+        # Both Podman paths see the same three changes. Only the ordinary app starts.
+        for path in ('ks_stack_apply', 'ks_stack_parts'):
+            result = self.command('bash', '-c', '''set -euo pipefail
+. "$KIWI_STACK_LIB"
+KS_STACK=1 KS_STACK_USER=app KS_STACK_DIR=$D KS_STACK_PORTS=() KS_STACK_MODULES=(app) KS_STACK_RUNTIME=podman
+KS_SLEEPING=$D KS_RINGS_STOPPED=$D
+touch idle home
+for f in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache \
+    ks_stack_unpack ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra \
+    ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before ks_stack_pull ks_pull_waits \
+    ks_stack_units ks_enable ks_stack_names_now ks_stack_images_now ks_stack_leave ks_say; do eval "$f() { :; }"; done
+"$D/kiwi-stack"() { :; }
+ks_stack_restart_due() { echo idle; echo kn-tang-home; echo app; }
+systemctl() { if [[ $1 == restart ]]; then echo "$2"; fi; }
+ks_stack_tls_reload() { exit 0; }
+"$1"
+'''.replace('"$D/kiwi-stack"()', str(self.cli) + '()'), 'test', path)
+            self.assertEqual((result.returncode, result.stdout), (0, 'app.service\n'), result.stderr)
