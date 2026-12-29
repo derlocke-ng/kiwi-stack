@@ -36,7 +36,7 @@ case "$1 ${2:-}" in
     "volume create") : > "$T/$me.known/$last"; while (( $# > 1 )); do [[ $1 != --label ]] || echo "$2" >> "$T/$me.labels/$last"; shift; done
                      mkdir -p "$root/$last/_data"; chmod 755 "$root/$last/_data" ;;
     "volume rm") ! grep -qF "$root/$last/_data" "$T/$me.mounts" || exit 2
-                 at=$(mktemp -d "$T/removed/$last.XXXX"); mv -T "$root/$last" "$at/volume"; mv "$T/$me.known/$last" "$at/known"; mv "$T/$me.labels/$last" "$at/labels" ;;
+                 at=$(mktemp -d "$T/removed/$last.XXXX"); mv -T "$root/$last" "$at/volume"; mv "$T/$me.known/$last" "$at/known"; [[ ! -e $T/$me.labels/$last ]] || mv "$T/$me.labels/$last" "$at/labels" ;;
     "ps -aq") cut -f1 "$T/$me.mounts" | sort -u ;;
     "container inspect") sed 's|^|/|' "$T/$me.mounts" ;;
     "ps -q"|"ps --format") awk -F'\t' '$2 == "running" {print $1}' "$T/$me.mounts" | sort -u ;;
@@ -653,6 +653,28 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
         self.ok("podman", KIWI_DATA_FROM="paste:docker")
         self.whole("podman")
         self.assertEqual(([(p / "text").read_text() for p in self.left("podman")], self.copies()), (["valuable"], []))
+
+    def test_a_cut_makes_the_runtime_forget_a_copy(self):
+        """Its label, or the volume with it: the half copy is still ours, by the note that was on the disk before it"""
+        for old, new in (("docker", "podman"), ("podman", "docker")):
+            for lost in ("labels", "known"):
+                with self.subTest(old=old, lost=lost):
+                    self.setUp()
+                    self.stack(old)
+                    self.assertEqual(self.apply(new, 'cp() { command cp "$@"; kill -9 $$ $BASHPID; }'), -9)
+                    (self.t / (new + ".labels") / "kiwi-copy.paste_data").unlink()
+                    if lost == "known":
+                        (self.t / (new + ".known") / "kiwi-copy.paste_data").unlink()
+                    self.ok(new)
+                    self.whole(new)
+                    self.assertEqual((self.copies(), self.data(new, "kiwi-copy.paste_data").parent.exists()), ([], False))
+                    self.assertNotIn("begun", (self.etc / "volumes-copied").read_text())
+        self.setUp()
+        self.stack("docker")
+        self.fill("podman", "kiwi-copy.paste_data", "somebody's")
+        (self.t / "podman.known/kiwi-copy.paste_data").unlink()
+        self.refused("podman", "which is not kiwi-stack's, and the copies are made under such names")
+        self.assertEqual(self.has("podman", "kiwi-copy.paste_data"), "somebody's")
 
     def test_a_cut_does_not_leave_docker_on(self):
         self.stack("podman")

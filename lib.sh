@@ -3329,7 +3329,7 @@ ks_seed_ours() { # [WHAT IS SAID FIRST]   — are the secrets of this role those
 # copy grows in a volume of our own (kiwi-copy.NAME, with our label), so one that broke off never looks like the app's. When all
 # are whole and the new stack's files are written, they take their places by a rename, and stack.env is written. An apply
 # that ends before that puts everything back and starts the old stack again; after it, the new one (ks_change_off).
-KS_COPIED=${KS_COPIED:-${KS_PENDING%/*}/volumes-copied}      # a line (tabs) for each copy: APP RUNTIME FROM TO SINCE copied|chosen|done SUM
+KS_COPIED=${KS_COPIED:-${KS_PENDING%/*}/volumes-copied}      # a line (tabs) for each copy: APP RUNTIME FROM TO SINCE copied|chosen|done SUM, and begun with the folder of our own as TO
 KS_CHANGE='' KS_CHANGE_FILES='' KS_CHANGE_UNITS='' KS_CHANGE_STOPPED=0 KS_CHANGE_KEPT=0 KS_CHANGE_DONE=0 KS_DOCKER_WAS='' KS_FORWARD_WAS=''
 KS_READY_RAN=() KS_NEW_FILES='' KS_NEW_UNITS=''
 KS_COPIES=()            # "APP copy|aside|clear|keep FROM TO NAME KEY SIZE" (tabs; - for no FROM)
@@ -3537,15 +3537,21 @@ ks_volume_make() { # NAME LABEL...: in the new runtime
     for l in "${@:2}"; do labels+=(--label "$l"); done
     timeout 60 "$KS_STACK_RUNTIME" volume create "${labels[@]}" "$1" >/dev/null
 }
-ks_copies_drop() { # our own copies, finished or not. The runtime removes them, by our label: never one that a container has
-    local n at said rc=0
-    said=$(timeout 60 "$KS_STACK_RUNTIME" volume ls -q --filter label=kiwi-stack.copy=yes) || return 1
-    for n in $said; do
+ks_copies_drop() { # our own copies, finished or not: those with our label, and those noted before they were made (a power cut can make the runtime forget the label, or the volume). The runtime removes them: never one that a container has
+    local n at root known ours rc=0
+    root=$(ks_volumes_root) && known=$(timeout 60 "$KS_STACK_RUNTIME" volume ls -q) && ours=$(timeout 60 "$KS_STACK_RUNTIME" volume ls -q --filter label=kiwi-stack.copy=yes) || return 1
+    ours+=$'\n'$(awk -F'\t' -v rt="$KS_STACK_RUNTIME" '$2 == rt && $6 == "begun" {n = split($4, p, "/"); print p[n - 1]}' "$KS_COPIED" 2>/dev/null || true)
+    for n in $(sort -u <<<"$ours"); do
         [[ $n == kiwi-copy.* ]] || continue
+        if ! grep -qxF -- "$n" <<<"$known"; then
+            [[ -e $root/$n ]] || continue
+            timeout 60 "$KS_STACK_RUNTIME" volume create "$n" >/dev/null || true       # (it takes the folder back, and can remove it then)
+        fi
         if at=$(ks_volume_at "$KS_STACK_RUNTIME" "$n") && { [[ -d $at ]] || mkdir -p -- "$at"; } && timeout 600 "$KS_STACK_RUNTIME" volume rm "$n" >/dev/null; then continue; fi
         ks_warn "${KS_STACK_RUNTIME^} could not remove the volume $n, a copy that nothing uses. The next change of the runtime tries again"
         rc=1
     done
+    (( rc )) || ! grep -qs $'\tbegun\t' "$KS_COPIED" || awk -F'\t' '$6 != "begun"' "$KS_COPIED" | ks_write "$KS_COPIED" 0644
     return "$rc"
 }
 ks_volume_has() { # FOLDER: is there anything in it? (one that cannot be read counts as filled)
@@ -3673,6 +3679,9 @@ ks_volumes_plan() { # what is copied and how, before anything is stopped. What i
     ks_copies_drop || ks_die "copies of an earlier change are in the way (above). $same"
     nexts=$(timeout 60 "$next" volume ls -q) || ks_die "${next^} does not say which volumes it has. $same"
     ! grep '^kiwi-copy\.' <<<"$nexts" || ks_die "${next^} has volumes of that name (above) which are not kiwi-stack's, and the copies are made under such names. $same"
+    for n in "$root"/kiwi-copy.*/_data; do
+        ! ks_volume_has "$n" || ks_die "there is data in $n which is not kiwi-stack's, and the copies are made under such names. $same"
+    done
     ks_volumes_room
 }
 ks_volumes_room() { # is there room for the copies? Asked again when the new images are here
@@ -3715,6 +3724,7 @@ ks_volumes_copy() { # the old stack is stopped: each volume into one of our own 
         fi
         labels=(); if [[ $KS_STACK_RUNTIME == docker ]]; then labels=("com.docker.compose.project=$(ks_compose_project "$KS_STACK_DIR")" "com.docker.compose.volume=$key"); fi
         grep -qxF -- "$to" <<<"$nexts" || ks_volume_make "$to" "${labels[@]}" || ks_die "${KS_STACK_RUNTIME^} could not make the volume $to for $app"
+        ks_copy_note "$app" "$src" "${dst%/*/*}/kiwi-copy.$to/_data" begun -       # (on the disk before the volume is made: then it is ours, whatever the runtime still knows)
         ks_volume_make "kiwi-copy.$to" kiwi-stack.copy=yes && own=$(ks_volume_at "$KS_STACK_RUNTIME" "kiwi-copy.$to") && ! ks_volume_has "$own" \
             && [[ $(stat -c %d -- "$own") == "$(stat -c %d -- "${dst%/*}")" ]] || ks_die "${KS_STACK_RUNTIME^} could not make a volume for the copy of $to of $app beside it"
         KS_OWN[$dst]=$own
@@ -4526,7 +4536,8 @@ ks_stack_pull() {
             if ks_earlier_image "$img"; then continue; fi
             # one image that cannot be pulled does not stop the rest (a RAM master has no copy of anything at
             # every boot: the research of 13 Dec 2026, C1). What needs it waits; the apply still fails at its end
-            ks_warn "cannot pull $img, and this machine has no copy: what needs it waits, the rest starts"
+            if [[ -n ${KS_CHANGE:-} ]] && (( ! ${KS_CHANGE_DONE:-0} )); then ks_warn "cannot pull $img, and ${KS_STACK_RUNTIME^} has no copy"       # (before a change of the runtime: refused)
+            else ks_warn "cannot pull $img, and this machine has no copy: what needs it waits, the rest starts"; fi
             KS_PULL_MISSING+=("$img")
             continue
         fi
