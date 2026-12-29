@@ -344,6 +344,12 @@ ks_stack_apply; exit 9""" % (after or ":")
                 self.whole("podman")
                 self.assertEqual([(p / "text").read_text() for p in self.left("docker")], kept)
         self.assertIn("paste goes on with the data Docker has, in %s, as asked" % self.data("docker"), self.said)
+        # an app's volume that is empty in both until the old stack writes at its stop: what it writes is not what was asked for
+        self.setUp()
+        self.stack("podman")
+        self.fill("docker", "db_data", "older")
+        self.ok("docker", KIWI_DATA_FROM="docs:docker")
+        self.assertEqual((self.has("podman", "cache"), self.has("docker", "cache"), self.has("docker", "db_data")), ("saved", None, "older"))
 
     def test_the_old_copy_was_written_to(self):
         self.stack("docker")
@@ -421,8 +427,18 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
                     self.assertEqual((self.runtime(), self.state("docker.on"), self.copies()), (old, old == "docker", []))
                     self.whole(old)
                     self.assertEqual((self.has(new), self.left(new)), (None, []))
+                    noted = self.t / "fs/etc/kiwi-server/volumes-copied"
+                    self.assertNotRegex(noted.read_text() if noted.exists() else "", "copied|chosen|begun")     # (or a later apply says that it went through)
                     self.ok(new)
                     self.whole(new)
+
+    def test_before_there_is_a_docker(self):
+        """The change ends before Docker is installed: nothing asks for it, and nothing is said of it"""
+        self.stack("podman")
+        self.assertEqual(self.apply("docker", "command() { [[ $* != '-v docker' ]] || return 1; builtin command \"$@\"; }; ks_ensure_docker() { false; }"), 1)
+        self.assertIn("stopped at: false", self.said)
+        self.assertNotIn("docker is switched off again", self.said)
+        self.assertEqual([c for c in self.calls() if c.startswith(("docker ", "systemctl disable"))], [])
 
     def test_what_is_refused(self):
         for old, new in (("docker", "podman"), ("podman", "docker")):
@@ -518,6 +534,8 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
                     (self.t / "stack.sh").write_text(BUNDLE.replace("(kn-paste kn-db)", "(kx-paste kn-db)").replace("|kn-paste|", "|kx-paste|"))
                 self.refused("docker", "paste has data in the volume paste_data")
                 self.assertIn("Apply once without the change of the runtime, then again with it", self.said)
+                (self.t / "podman.known/paste_data").write_text("local 3 /x")
+                self.refused("docker", "paste has the volume paste_data, with a driver or options of its own, and in the new stack it has no volume")
 
     def test_the_new_files_lack_a_container(self):
         self.stack("podman")
@@ -595,7 +613,7 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
 
     def test_old_files_come_back(self):
         """A changed compose file, a changed and a new file, a changed, a new and a dropped host unit: the old stack starts with its own"""
-        files = BUNDLE.replace("kiwi/backup.sh:0700)", "kiwi/backup.sh:0700 app/a.conf:0640%s)").replace("KS_STACK_UNITS=()", "KS_STACK_UNITS=(kn-a.service%s)")
+        files = BUNDLE.replace("kiwi/backup.sh:0700)", "kiwi/backup.sh:0700 app/a.conf:0640 app/c.conf:%s)").replace("KS_STACK_UNITS=()", "KS_STACK_UNITS=(kn-a.service%s)")
         units = self.t / "fs/etc/systemd/system"
         for old, new in (("docker", "podman"), ("podman", "docker")):
             for how in ("ks_stack_compare() { false; }", "ks_env_scalar() { false; }"):
@@ -604,21 +622,22 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
                     units = self.t / "fs/etc/systemd/system"
                     for d in ("bundle/app", "bundle/host-units"):
                         (self.t / d).mkdir()
+                    (self.t / "bundle/app/c.conf").write_text("the same, for others to read")
                     def bundle(text, more, unit):
                         (self.t / "stack.sh").write_text(files % (more, unit))
                         for f in ("app/a.conf", "app/b.conf", "host-units/kn-a.service", "host-units/kn-b.service", "host-units/kn-c.service"):
                             (self.t / "bundle" / f).write_text(text + f)
-                    bundle("old ", "", " kn-c.service")
+                    bundle("old ", "0600", " kn-c.service")
                     self.stack(old)
                     self.bash("cd $T; kiwi-stack() { fs/usr/local/bin/kiwi-stack \"$@\"; }; kiwi-stack start")
                     before = (self.t / "started").read_text()
-                    self.assertEqual(len(before.splitlines()), 5, before)
+                    self.assertEqual(len(before.splitlines()), 6, before)
                     (self.t / "calls").write_text("")
-                    bundle("new ", " app/b.conf:0640", " kn-b.service")
+                    bundle("new ", "0644 app/b.conf:0640", " kn-b.service")
                     self.compose(COMPOSE + "# another setting\n")
                     self.assertEqual(self.apply(new, how), 1)
                     self.assertEqual((self.t / "started").read_text(), before, self.said)
-                    self.assertEqual((self.t / "Docker/app/a.conf").stat().st_mode & 0o777, 0o640)
+                    self.assertEqual([(self.t / "Docker/app" / f).stat().st_mode & 0o777 for f in ("a.conf", "c.conf")], [0o640, 0o600])
                     self.assertFalse((self.t / "Docker/app/b.conf").exists() or (units / "kn-b.service").exists())
                     self.assertEqual([p.name for p in (self.t / "fs/etc/containers/systemd").iterdir()] == [], old == "docker")
                     self.whole(old)
