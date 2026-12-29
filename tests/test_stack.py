@@ -238,7 +238,18 @@ if ks_stack_parts; then exit 3; fi
         self.assertIn("gone", result.stdout)
 
     def test_stack_only_during_backup(self):
-        self.stack("docker")
+        # Podman backs up before taking the lock. Docker already holds it when it pulls.
+        self.stack("podman")
+        with (self.d / "stack.env").open("a") as settings:
+            settings.write("""
+STACK_AUTO_UPDATE=registry STACK_IMAGES=
+podman() {
+    case "$1 ${2:-}" in
+        "auto-update --dry-run") echo "kn-app.service app:new pending" ;;
+        "auto-update --format") echo update >> "$D/calls" ;;
+    esac
+}
+""")
         (self.d / "kiwi").mkdir()
         backup = self.d / "kiwi/backup.sh"
         backup.write_text("""#!/bin/bash
@@ -247,15 +258,15 @@ exec 8>"$KS_APPLY_LOCK"
 if ! flock -n 8; then echo "$1 under lock" >> "$D/calls"; exit 0; fi
 echo "$1" >> "$D/calls"
 . "$KIWI_STACK_LIB"
-KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=docker KS_STACK_DIR=$D
-for f in ks_stack_snapshot ks_stack_hosts ks_stack_unpack ks_reload ks_stack_units_before ks_docker_runs ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after ks_stack_old_images; do
+KS_STACK_ENV=$D/stack.env KS_STACK_RUNTIME=podman KS_STACK_DIR=$D KS_PENDING=$D/restart-pending
+systemctl() { [[ $1 == restart ]]; }
+for f in ks_stack_snapshot ks_stack_hosts ks_stack_unpack ks_reload ks_stack_units_before ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after ks_stack_old_images; do
     eval "$f() { :; }"
 done
-ks_docker_up() { KS_TOUCHED=(kn-app); }
 ks_stack_verified() { echo applied >> "$D/calls"; }
 ks_stack_parts
 """)
         backup.chmod(0o755)
         result = self.command(self.cli, "update", check=True)
         self.assertIn("an apply ran during the backup", result.stdout)
-        self.assertEqual(self.calls.read_text().splitlines()[:4], ["backup", "applied", "backup under lock", "up"])
+        self.assertEqual(self.calls.read_text().splitlines()[:4], ["backup", "applied", "backup under lock", "update"])

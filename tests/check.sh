@@ -842,7 +842,7 @@ plan "kn-web.service web:1 false"; due "its unit names its image otherwise"; rm 
 : > "$P/plan"; due "no container that updates by itself"
 echo "kn-web web:1 w2 w1 2026-12-01T00:00:00Z back unhealthy" > "$WENT_BACK"; plan "kn-web.service web:1 false"; due "a note of an earlier update"; : > "$WENT_BACK"
 STACK_AUTO_UPDATE=off; plan "kn-db.service db:1 pending"; due "auto_update off"; STACK_AUTO_UPDATE=registry
-STACK_RUNTIME=docker; due "docker (it has no plan)"; STACK_RUNTIME=podman
+STACK_RUNTIME=docker; STACK_AUTO_UPDATE=off due "docker, auto_update off"; STACK_RUNTIME=podman
 # and the update itself: nothing newer, so no backup, no lock and no update; the old images are still looked at
 UPDATE_RC=0 UPDATE_USAGE=x POSTPONED=$P/postponed NOT_UPDATED=$P/not-updated; touch "$NOT_UPDATED" "$POSTPONED"; APPLY_LOCK=$P/lock
 marks() { echo "exit $UPDATE_RC, the marks of an unfinished update: $(ls "$P" | grep -c "^postponed$\|^not-updated$" || true)"; }
@@ -860,7 +860,7 @@ its unit names its image otherwise: a backup, and the update
 no container that updates by itself: neither
 a note of an earlier update: a backup, and the update
 auto_update off: neither
-docker (it has no plan): a backup, and the update
+docker, auto_update off: neither
 no newer image: nothing to update, and no backup made for it
 (old images quiet)
 exit 0, the marks of an unfinished update: 0
@@ -2733,7 +2733,7 @@ kn-vpn runs v1, kn-dl runs l2, exit 0
 -- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for
 all kn-tang running
 waited 0s
--- an apply holds the lock: the update makes its backup, waits, and is tried again later; by hand, nothing is
+-- an apply holds the lock: the update waits and is tried again later
 (a backup)
 kiwi-stack: something has applied on this machine for 15 minutes: the update is tried again later
 (tried again later)
@@ -2958,8 +2958,7 @@ kn-vpn runs v1, kn-dl runs l2, exit 0
 still starting: kn-tang (its health check has not said healthy yet)
 all kn-tang running
 waited 60s
--- an apply holds the lock: the update makes its backup, waits, and is tried again later; by hand, nothing is
-(a backup)
+-- an apply holds the lock: the update waits and is tried again later
 kiwi-stack: something has applied on this machine for 15 minutes: the update is tried again later
 (tried again later)
 exit 75
@@ -3224,13 +3223,30 @@ update 2>&1; echo "kn-vpn runs $(runs kn-vpn), kn-dl runs $(runs kn-dl), exit $U
 echo "-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for"
 STACK_SERVICES=kn-tang; rm -rf "$F/c"/*; image t1 lazy; echo "0 300000000000 3" > "$F/cfg/t1"; here tang:1 t1; create kn-tang tang:1
 KS_HEALTH_WAIT=60 verify 2>&1; echo "waited $(slept)s"
-echo "-- an apply holds the lock: the update makes its backup, waits, and is tried again later; by hand, nothing is"
+echo "-- an apply holds the lock: the update waits and is tried again later"
 exec 9>"$KS_APPLY_LOCK"; flock 9; backup_first() { echo "(a backup)"; }
 ( KS_APPLY_LOCK_WAIT=0; update ) 2>&1 || echo "exit $?"
 ( KS_APPLY_LOCK_WAIT=0; update --go-back kn-tang ) 2>&1 || echo "exit $?"
 ( KS_APPLY_LOCK_WAIT=0; update --forget kn-tang ) 2>&1 || echo "exit $?"
 exec 9>&-; backup_first() { :; }
-[[ $STACK_RUNTIME == podman ]] || exit 0
+if [[ $STACK_RUNTIME == docker ]]; then
+    # A tag can move before the pull (an interrupted update), or move back to the image that runs.
+    STACK_SERVICES=kn-db; rm -rf "$F/c/kn-tang"; here db:1 d1; registry db:1 d3; create kn-db db:1
+    backup_first() { echo backup >> "$F/log"; [[ ! -e $F/refuse ]]; }
+    actions() { sed -n -e '/^backup$/p' -e 's/^docker compose --file [^ ]* \(pull\|up\).*/\1/p' "$F/log" | paste -sd' '; }
+    expect() { [[ $(actions) == "$1" ]] || { echo "$2: expected [$1], got [$(actions)]"; exit 1; }; : > "$F/log"; }
+    : > "$F/log"; STACK_AUTO_UPDATE=off update >/dev/null; expect "" "updates off"
+    here db:1 d3; registry db:1 d1; update >/dev/null; expect pull "the image it runs"
+    registry db:1 d3; touch "$F/refuse"
+    if (update >/dev/null); then echo "a failed backup must stop the update"; exit 1; fi
+    expect "pull backup" "backup failed"; rm "$F/refuse"
+    [[ $(tagged db:1) == d1 ]] || { echo "a later start would take the new image without a backup"; exit 1; }
+    here db:1 d3; update >/dev/null; expect "pull backup up" "already fetched, not running"
+    [[ $(runs kn-db) == d3 && ${PULL_RESULT[db:1]} == new ]]
+    update >/dev/null; expect pull "nothing changed"
+    image d3 dead; registry db:1 d1; update >/dev/null; expect pull "a stopped container"
+    exit 0
+fi
 echo "-- an apply gave a unit another name of the image its container runs, and restarted nothing: the update asks by the unit's name"
 STACK_SERVICES="kn-web kn-db"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w11 healthy; image w12 healthy; image w13 starting unhealthy; image d1 -
 here web:1 w11; here web:1.2 w11; registry web:1.2 w11; here db:1 d1; registry db:1 d1; create kn-web web:1; create kn-db db:1; label kn-web

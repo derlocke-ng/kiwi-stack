@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -209,11 +210,39 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         for runtime, unit in [('docker', 'kiwi-stack.service'), ('podman', 'kn-app.service')]:
             self.stack(runtime)
             self.stub('systemctl', 'echo "$*" >> calls')
+            if runtime == 'docker':
+                self.shell('touch etc/kiwi-server/whole-pending')
             self.shell('echo kn-app > etc/kiwi-server/restart-pending; ./kiwi-stack held')
+            self.assertFalse((self.settings.parent / 'whole-pending').exists())
+            self.assertFalse((self.settings.parent / 'restart-pending').exists())
             self.assertIn('restart ' + unit, (self.home / 'calls').read_text())
         restarted = (self.home / 'calls').read_text().splitlines()
         row = next(line for line in USAGE.splitlines() if line.startswith('| `kiwi-stack held'))
         self.assertIn(restarted[0].split()[-1], row.split('`'))
+
+    def test_docker_held(self):
+        self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web"\n')
+        self.stub('systemctl', 'if [[ $1 == restart ]]; then echo "$*" >> calls; fi')
+        self.stub('docker', '''
+            case "$*" in
+                *HostConfig.NetworkMode*) echo "${!#}$(cat "${!#}" 2>/dev/null) bridge true" ;;
+                "compose "*" up "*) echo up >> calls; echo new > kn-db ;;
+                "restart "*) echo "$*" >> calls; [[ ! -f refuse ]] ;;
+            esac
+        ''')
+        self.shell('''
+            mkdir -p usr/local/bin
+            ln -s "$PWD/kiwi-stack" usr/local/bin/kiwi-stack
+            touch docker-compose.yml refuse
+            printf '%s\n' kn-app kn-db > etc/kiwi-server/restart-pending
+            ./kiwi-stack held
+        ''', 1)
+        pending = self.settings.parent / 'restart-pending'
+        self.assertTrue(pending.exists())
+        self.assertEqual((self.home / 'calls').read_text().splitlines(), ['up', 'restart kn-app'])
+        self.shell('rm refuse kn-db; ./kiwi-stack held')
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.home / 'calls').read_text().splitlines(), ['up', 'restart kn-app'] * 2)
 
     def test_install(self):
         self.env.update(KIWI_PREFIX=str(self.home / 'prefix'), INSTALLER=str(ROOT / 'install.sh'))
@@ -243,6 +272,135 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         row = next(line for line in REFERENCE.splitlines() if line.startswith('| `KS_STACK_CHECKS`'))
         self.assertEqual(re.findall(r'(\d+) to (\d+)', row), [(str(min(warned)), str(max(warned)))])
         self.assertEqual(warned, list(range(min(warned), max(warned) + 1)))
+
+    def test_docker_mirrors(self):
+        self.stack('docker')
+        self.stub('systemctl', 'echo "$*" >> calls; [[ ! -e refuse ]]')
+        self.stub('dockerd', '[[ $1 == --validate && ! -e invalid ]]')
+        self.stub('ip', 'echo "default via 192.168.1.1 dev eth0"')
+        self.stub('curl', '''
+            [[ -f near ]] || exit 7
+            case "$*" in
+                */lan) echo 192.168.1.2 ;;
+                *"cache.home:443:192.168.1.2"*) echo 200 ;;
+            esac
+        ''')
+        self.shell('''
+            mkdir -p usr/local/bin run
+            ln -s "$PWD/kiwi-stack" usr/local/bin/kiwi-stack
+            touch etc/hosts near
+        ''')
+        apply = '''
+            . ./lib.sh
+            chown() { :; }
+            KS_STACK_RUNTIME=docker
+            declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]="cache.home mirror.home:5000" [quay.io]=other.home)
+            ks_local_cache
+            ks_cache_near
+        '''
+        daemon = self.home / 'etc/docker/daemon.json'
+        calls = self.home / 'calls'
+        self.shell(apply)
+        self.assertEqual(json.loads(daemon.read_text()), {'registry-mirrors': ['https://cache.home', 'https://mirror.home:5000']})
+        self.shell(apply)
+        self.assertEqual(calls.read_text().splitlines(), ['reload docker.service'])
+        self.stub('docker', 'if [[ $1 == compose && $4 == pull ]]; then echo pull >> calls; fi')
+        self.shell('rm near; ./kiwi-stack update')
+        self.assertEqual(json.loads(daemon.read_text()), {'registry-mirrors': ['https://mirror.home:5000']})
+        self.assertEqual(calls.read_text().splitlines(), ['reload docker.service'] * 2 + ['pull'])
+        self.shell(apply.replace('cache.home mirror.home:5000', ''))
+        self.assertFalse(daemon.exists())
+        self.assertEqual(calls.read_text().splitlines()[-1], 'reload docker.service')
+        result = self.shell(apply.replace('cache.home mirror.home:5000', 'cache.home/docker.io'))
+        self.assertIn('cache.home/docker.io', result)
+        self.assertFalse(daemon.exists())
+
+        # No marker, a link, and an edit after we wrote the file are all someone else's.
+        calls.write_text('')
+        daemon.write_text('{"debug":true}\n')
+        self.assertIn('daemon.json', self.shell(apply))
+        self.assertEqual(daemon.read_text(), '{"debug":true}\n')
+        daemon.unlink()
+        daemon.symlink_to('absent')
+        self.assertIn('daemon.json', self.shell(apply))
+        self.assertTrue(daemon.is_symlink())
+        daemon.unlink()
+        self.assertIn('daemon.json', self.shell('touch invalid; ' + apply))
+        self.assertFalse(daemon.exists())
+        self.assertEqual(calls.read_text(), '')
+        self.assertIn('reload', self.shell('rm invalid; touch refuse; ' + apply))
+        self.assertFalse(daemon.exists())
+        self.shell('rm refuse; ' + apply)
+        previous = daemon.read_bytes()
+        self.assertIn('reload', self.shell('touch refuse near; ./kiwi-stack cache-near'))
+        self.assertEqual(daemon.read_bytes(), previous)
+        daemon.write_text('{"debug":false}\n')
+        self.assertIn('daemon.json', self.shell('touch near; ./kiwi-stack cache-near'))
+        self.assertEqual(daemon.read_text(), '{"debug":false}\n')
+        self.assertEqual(calls.read_text().splitlines(), ['reload docker.service'] * 3)
+
+    def test_docker_preflight(self):
+        self.stub('docker', '''
+            if [[ $1 == image ]]; then [[ $* == "image inspect nginx:1" && ! -e missing ]]; exit; fi
+            echo "$*" >> calls
+            for arg; do
+                if [[ $arg == */new/kn-nginx/nginx.conf:*/nginx.conf:ro ]]; then
+                    cat "${arg%%:*}" >> calls
+                    grep -q bad "${arg%%:*}" && { echo "nginx: unknown directive"; exit 1; }
+                fi
+            done
+        ''')
+        self.shell('''
+            mkdir -p stack/kn-nginx/acme bundle/kn-nginx run
+            echo good > stack/kn-nginx/nginx.conf
+            echo bad > bundle/kn-nginx/nginx.conf
+            cat > bundle/docker-compose.yml <<EOF
+services:
+  kn-nginx:
+    image: "nginx:1"
+    volumes:
+    - "./kn-nginx/nginx.conf:/etc/nginx/nginx.conf:ro"
+    - $PWD/stack/kn-nginx/acme:/acme:z
+    - $PWD/stack/kn-nginx/log:/var/log/nginx:z
+    - data:/data
+    extra_hosts:
+    - "app.home:10.1.0.5"
+  kn-app:
+    image: other
+EOF
+            cp bundle/docker-compose.yml stack/
+        ''')
+        check = '''
+            . ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD/stack KS_BUNDLE_DIR=$PWD/bundle KS_PREFLIGHT_DIR=$PWD/run
+            KS_STACK_CHECKS=("kn-nginx|nginx -t")
+            ks_stack_preflight
+        '''
+        calls = self.home / 'calls'
+        self.shell('KS_NO_PREFLIGHT=1; ' + check)
+        self.shell('touch missing; ' + check)
+        self.assertFalse(calls.exists())
+        result = self.shell('rm missing; ' + check, 1)
+        self.assertIn('nginx: unknown directive', result)
+        self.assertIn('kn-nginx would not start', result)
+        self.assertIn('--rm --network none', calls.read_text())
+        self.assertIn('/acme:/acme:ro', calls.read_text())
+        self.assertIn('--tmpfs /var/log/nginx', calls.read_text())
+        self.assertNotIn('data:/data', calls.read_text())
+        self.assertIn('--add-host app.home:10.1.0.5 --entrypoint sh nginx:1 -c nginx -t\nbad', calls.read_text())
+        self.assertEqual((self.home / 'stack/kn-nginx/nginx.conf').read_text(), 'good\n')
+        self.assertFalse(list((self.home / 'run').iterdir()))
+        self.shell('echo good > bundle/kn-nginx/nginx.conf; rm calls; ' + check)
+        self.assertFalse(calls.exists())
+        self.shell('echo better > bundle/kn-nginx/nginx.conf; ' + check)
+        self.assertIn('better', calls.read_text())
+        self.shell(check.replace('ks_stack_preflight', '''
+            KS_FILES[stack/docker-compose.yml]=$(base64 -w0 < bundle/docker-compose.yml)
+            KS_FILES[stack/kn-nginx/nginx.conf]=$(echo embedded | base64)
+            KS_BUNDLE_DIR= KS_STACK_CHECKS=("kn-nginx|exec nginx -t")
+            ks_stack_preflight
+        '''))
+        self.assertIn('--entrypoint nginx nginx:1 -t\nembedded', calls.read_text())
 
     def test_update(self):
         self.stack('docker')
