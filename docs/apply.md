@@ -225,8 +225,8 @@ stay where they are.
 
 The backup before a new version is made first. If a copy fails, or a container that is not the
 stack's uses one of the volumes, the old stack starts again with its data. After a power cut in the
-middle, `kiwi-stack start` puts every volume back to the old runtime before the stack starts, and the
-next apply begins again.
+middle, `kiwi-stack start` puts the old stack's files and every volume back before the stack starts,
+and the next apply begins again.
 
 A volume with a driver or options of its own, such as an NFS folder, or with a disk mounted on its
 folder is not taken along: the apply ends before it stops anything.

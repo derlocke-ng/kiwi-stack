@@ -104,7 +104,7 @@ machine applied by hand end up the same.
 | `/etc/kiwi-server/reload-pending`, `/etc/kiwi-server/nginx.conf-before` | A proxy still to reload and the configuration to put back if it refuses the new one. |
 | `/etc/kiwi-server/whole-pending` | A change of docker network needs a restart of the whole stack. |
 | `/etc/kiwi-server/backup-waits`, `/etc/kiwi-server/backup-pending` | Apps waiting for a backup (`APP SINCE WHY`) and backups due before held restarts (`APP CONTAINER...`). |
-| `/etc/kiwi-server/volumes-moving` | The renames of a [change of the runtime](apply.md#a-change-of-the-container-runtime) while they are made. |
+| `/etc/kiwi-server/volumes-moving`, `.kiwi-before.tar` in the stack's folder | While a [change of the runtime](apply.md#a-change-of-the-container-runtime) runs: its renames, and the old stack's files. |
 | `/run/kiwi-apply.lock`, `/run/kiwi-stack/applied` | The lock shared with kiwi-server and the time an apply reached the end of the stack steps. |
 | `/run/kiwi-stack/update-postponed`, `/run/kiwi-stack/update-not-done` | When a registry did not answer and which images a one-at-a-time update missed. |
 | `/run/kiwi-stack/units-read`, `/run/kiwi-stack/networkd-restart` | When systemd last read the units and whether networkd still needs a restart. |

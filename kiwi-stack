@@ -442,9 +442,9 @@ fi
 if [[ -e ${KS_VOLUMES_MOVING:-/etc/kiwi-server/volumes-moving} ]]; then
     case ${1:-} in start|up|restart|update|held|ready|lease|restore)
         (
-            flock -n 8 || { echo "kiwi-stack: an apply is changing the container runtime: nothing was started" >&2; exit 1; }
             # shellcheck disable=SC1090
             . "${KIWI_STACK_LIB:-/usr/local/lib/kiwi-stack/lib.sh}"
+            ks_apply_locked "$APPLY_LOCK" || flock -n 8 || { echo "kiwi-stack: an apply is changing the container runtime: nothing was started" >&2; exit 1; }
             ks_volumes_back
         ) 8>>"$APPLY_LOCK" || exit 1 ;;
     esac
