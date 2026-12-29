@@ -358,9 +358,8 @@ ks_retire_docker() {
     fi
     ks_say "docker runs nothing here: switching it off, its firewall policy would hide the published ports"
     systemctl disable --now docker.socket docker.service 2>/dev/null || true
-    if LC_ALL=C ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-        ufw reload || ks_warn "ufw did not load its rules again: until it does, Docker's policy may keep the published ports from the network"
-    else
+    # Where ufw is in charge, leave its forwarding policy alone. The stack gets its own route rules below.
+    if ! command -v ufw >/dev/null || LC_ALL=C ufw status 2>/dev/null | LC_ALL=C grep -E '^Status:[[:space:]]+inactive[[:space:]]*$' >/dev/null; then
         iptables -P FORWARD ACCEPT 2>/dev/null || true
     fi
 }
@@ -566,19 +565,28 @@ ks_firewall_ports() { # ufw|firewalld PORT...: numbers, one per line
     done
 }
 ks_ufw_ports() {
-    local file=$KS_STATE_DIR/ufw-id tag ports=()
+    local file=$KS_STATE_DIR/ufw-id tag ports=() quadlets=() dns=53
     mapfile -t ports < <(ks_firewall_ports ufw "$@")
-    if [[ ! -s $file ]]; then
-        (( ${#ports[@]} )) || return 0
-        mkdir -p "$KS_STATE_DIR"
-        cat /proc/sys/kernel/random/uuid > "$file.tmp"
-        ks_replace "$file.tmp" "$file"
+    if [[ ${KS_STACK_RUNTIME:-} == podman ]]; then
+        quadlets=("${KS_STACK_QUADLETS[@]}")
+        # ks_stack_host_prep moves aardvark when the stack publishes DNS. The redirect happens before INPUT.
+        [[ ! -f $KS_CONTAINERS_DIR/containers.conf.d/50-kiwi-dns.conf ]] || dns=5533
     fi
-    read -r tag < "$file" || return 1
+    if [[ ! -s $file ]]; then
+        (( ${#ports[@]} )) || [[ " ${quadlets[*]} " == *".network "* ]] || return 0
+        mkdir -p "$KS_STATE_DIR" && cat /proc/sys/kernel/random/uuid > "$file.tmp" && ks_replace "$file.tmp" "$file" || return 1
+    fi
+    read -r tag < "$file" && [[ -n $tag ]] || return 1
     # Use ufw's own reader under its lock. It gives both families and the ports behind profiles.
     # A separate "ufw allow" after looking could replace a deny that arrived in between.
-    LC_ALL=C /usr/bin/python3 -I - "kiwi-stack $tag" "${ports[@]}" <<'KIWI_UFW'
+    LC_ALL=C /usr/bin/python3 -I - "kiwi-stack $tag" "${ports[*]}" "$dns" "$KS_QUADLET_DIR" "${quadlets[@]}" <<'KIWI_UFW'
+from collections import defaultdict
 import gettext
+from ipaddress import ip_address, ip_network
+from itertools import groupby
+import json
+from pathlib import Path
+import subprocess
 import sys
 from ufw.common import UFWRule
 from ufw.frontend import UFWFrontend
@@ -587,61 +595,199 @@ from ufw.util import create_lock, hex_encode
 gettext.install("ufw")
 sys.argv[0] = sys.executable  # ufw checks the caller's file permissions. The script here comes from stdin.
 tag = hex_encode(sys.argv[1])
-lock = create_lock()
-ufw = UFWFrontend(False)
+entries, dns, folder = sys.argv[2:5]
+warnings = set()
 
-def allow(port, proto):
-    return UFWRule("allow", proto, port, comment=tag)
+def values(file, key):
+    return [s.split("=", 1)[1].strip() for s in file.read_text().splitlines() if s.startswith(key + "=")]
 
-def spans(ports):
-    for part in ports.split(","):
-        if part != "any":
-            ends = part.split(":")
-            yield int(ends[0]), int(ends[-1])
-
-ours = {}
-other = []
-families = {False, True} if ufw.backend.use_ipv6() else {False}
-for rule in ufw.backend.get_rules():
-    if rule.direction != "in" or rule.forward:
-        continue            # what goes out or through says nothing about a port of this machine
-    key = rule.dport, rule.protocol
-    if rule.comment == tag and rule.dport != "any" and "," not in rule.dport:
-        plain = allow(*key)
-        plain.set_v6(rule.v6)
-        if plain.match(rule) == 0:
-            ours.setdefault(key, set()).add(rule.v6)
-            continue
-    other.extend((lo, hi, rule.protocol, rule.v6) for lo, hi in spans(rule.dport))
-
-seen = set()
-wanted = set()
-for p in sys.argv[2:]:
-    port, _, proto = p.partition("/")
-    key = port, proto or "any"
-    if key in seen:
+# Ask only for networks of this bundle. A new or changed network does not exist until its unit runs.
+files = [Path(folder, q) for q in sys.argv[5:]]
+networks = {}
+gateways = {}
+for file in files:
+    if file.suffix != ".network":
         continue
-    seen.add(key)
-    start, end = next(spans(port))
-    owned = {v6 for lo, hi, protocol, v6 in other
-             if start <= hi and end >= lo and (not proto or protocol in ("any", proto))}
-    wanted.add(key)     # ours stays while it is wanted: a rule that bans one address on it must not close SSH or the VPN for all
+    name = (values(file, "NetworkName") or ["systemd-" + file.stem])[-1]
+    inspect = ["podman", "network", "inspect", name]
+    result = subprocess.run(inspect, capture_output=True)
+    if result.returncode:
+        subprocess.run(["systemctl", "start", file.stem + "-network.service"], check=True)
+        result = subprocess.run(inspect, stdout=subprocess.PIPE, check=True)
+    networks[name] = networks[file.name] = []
+    for item in json.loads(result.stdout)[0]["subnets"]:
+        net = ip_network(item["subnet"])
+        gateway = ip_address(item["gateway"])
+        if not net.prefixlen or gateway not in net:
+            raise ValueError("invalid podman subnet or gateway for " + name)
+        networks[name].append(net)
+        gateways[net] = str(gateway)
+
+def span(text):
+    ends = text.replace("-", ":").split(":")
+    lo, hi = int(ends[0]), int(ends[-1])
+    if not 1 <= lo <= hi <= 65535 or len(ends) > 2:
+        raise ValueError(text)
+    return range(lo, hi + 1)
+
+# Quadlets keep the mapping even for a sleeping app. After DNAT ufw sees only the inside port.
+published = defaultdict(set)
+for file in files:
+    if file.suffix != ".container" or not networks:
+        continue
+    nets = {n for ref in values(file, "Network") for n in networks.get(ref.split(":")[0], [])}
+    for spec in values(file, "PublishPort"):
+        mapping, _, proto = spec.partition("/")
+        try:
+            outside, _, inside = mapping.rpartition(":")
+            address, _, host = outside.rpartition(":")
+            bind = ip_address(address.strip("[]")) if address else None
+            outer, inner = span(host), span(inside)
+            if len(outer) != len(inner) or proto not in ("", "tcp", "udp"):
+                raise ValueError()
+        except ValueError:
+            warnings.add("cannot match PublishPort=" + spec + " to a stack network")
+            continue
+        if not nets:
+            warnings.add("cannot match PublishPort=" + spec + " to a stack network")
+        elif bind and not bind.is_unspecified:
+            warnings.add("cannot match a specific host address after port forwarding")
+        for src, dst in zip(outer, inner):
+            targets = published[src, proto or "tcp"]
+            for net in nets:
+                if not bind or bind.version == net.version:
+                    targets.add((net, dst, not bind or bind.is_unspecified))
+
+lock = create_lock()
+backend = UFWFrontend(False).backend
+families = (False, True) if backend.use_ipv6() else (False,)
+anywhere = ("any", "0.0.0.0/0", "::/0")
+rules = [r for r in backend.get_rules() if r.v6 in families]
+ours, other = [], []
+for r in rules:
+    # A person can change an incoming allow into a deny and leave its comment in place.
+    if r.comment == tag and r.direction == "in" and (r.forward or r.action == "allow"):
+        ours.append(r)
+    else:
+        other.append(r)
+
+def restriction(r):
+    return r.action in ("deny", "reject", "limit") and r.src not in anywhere
+
+def matches(r, numbers, proto):
+    if r.forward or r.direction != "in" or proto != "any" and r.protocol not in ("any", proto):
+        return False
+    if r.dport == "any":
+        return restriction(r) or r.action in ("deny", "reject") and r.sport == "any"
+    return any(s.start < numbers.stop and numbers.start < s.stop for s in map(span, r.dport.split(",")))
+
+def marked(v6, proto, port, action="allow", **kwargs):
+    rule = UFWRule(action, proto, port, comment=tag, **kwargs)
+    rule.set_v6(v6)
+    return rule
+
+wanted = []
+for net, gateway in gateways.items():
+    v6 = net.version == 6
+    if v6 in families:
+        for proto in ("udp", "tcp"):
+            wanted.append(marked(v6, proto, dns, src=str(net), dst=gateway))
+        wanted.append(marked(v6, "any", "any", src=str(net), forward=True))
+
+opened = set()
+move = []
+for p in dict.fromkeys(entries.split()):
+    port, _, proto = p.partition("/")
+    numbers = span(port)
+    owners = [r for r in other if matches(r, numbers, proto or "any")]
+    owned = [r for r in owners if not restriction(r)]
     if owned:
         print(":: ufw already has your own rule for %s, leaving that port to you" % p)
-        continue
-    if ours.get(key, set()) != families:      # (IPv6 turned on in ufw later: only that half is missing)
-        ufw.set_rule(allow(*key), "both")
+    bindings = [key for key in published if key[0] in numbers and (not proto or key[1] == proto)]
+    opened.update(bindings)
+    for v6 in families:
+        # Never turn a private publication into an allow on every address of the host.
+        if any(not any(public and net.version == (6 if v6 else 4) for net, _, public in published[key])
+               for key in bindings):
+            continue
+        rule = marked(v6, proto or "any", port)
+        old = next((r for r in ours if rule.match(r) == 0), None)
+        if owned and (not old or any(r.v6 == v6 and r.action in ("deny", "reject") for r in owned)):
+            continue
+        wanted.append(rule)
+        # A ban appended since the last apply must win too. Only our allow can move.
+        if old and any(r.v6 == v6 and restriction(r) and rules.index(r) > rules.index(old) for r in owners):
+            move.append(old)
 
-for key in ours:
-    if key not in wanted:
-        # Debian ufw matches a nonempty comment on delete, separately for each family.
-        rule = allow(*key)
-        rule.remove = True
-        ufw.set_rule(rule, "both")
+# Several host ports can become the same port on the bridge. Only copy a decision that holds for all of them.
+routes = defaultdict(set)
+for key, targets in published.items():
+    number, proto = key
+    for net, inside, public in targets:
+        if (net.version == 6) in families:
+            routes[net, proto, inside].add(number if public and key in opened else None)
+
+groups = defaultdict(set)
+for (net, proto, inside), hosts in routes.items():
+    v6 = net.version == 6
+    if None in hosts:
+        if len(hosts) > 1:
+            warnings.add("a private and a public port share the same forwarded port")
+        continue
+    bans = []
+    for r in other:
+        if r.v6 != v6:
+            continue
+        hits = [n for n in hosts if matches(r, range(n, n + 1), proto)]
+        if not hits:
+            continue
+        if r.dst not in anywhere or len(hits) != len(hosts):
+            warnings.add("cannot distinguish original destinations after port forwarding")
+            break
+        if restriction(r):
+            bans.append((r.action, r.src, r.sport, r.interface_in))
+        elif r.action != "allow" or r.src not in anywhere or r.interface_in or r.sport != "any":
+            break
+    else:
+        for ban in bans + [("allow", "any", "any", "")]:
+            groups[net, proto, ban].add(inside)
+
+# Keep consecutive ports together, even for a ban that covers just part of a published range.
+for (net, proto, (action, src, sport, interface)), numbers in groups.items():
+    for _, run in groupby(enumerate(sorted(numbers)), lambda pair: pair[1] - pair[0]):
+        ports = [n for i, n in run]
+        port = str(ports[0]) if len(ports) == 1 else "%d:%d" % (ports[0], ports[-1])
+        rule = marked(net.version == 6, proto, port, action, forward=True, src=src, dst=str(net), sport=sport)
+        rule.interface_in = interface
+        wanted.append(rule)
+
+# ufw replaces a rule with the same match even when the action or comment differs.
+# Delete by the whole rule (including the mark), never by a number that might now mean another rule.
+for old in ours:
+    if old in move or not any(old.match(r) == 0 for r in wanted):
+        old.remove = True
+        backend.set_rule(old)
+for rule in sorted(wanted, key=lambda r: r.action == "allow"):
+    current = [r for r in backend.get_rules() if r.v6 == rule.v6]
+    collision = next((r for r in current if rule.match(r) <= 0), None)
+    if collision:
+        if rule.action != "allow" and rule.action != collision.action:
+            warnings.add("a route rule already decides a forwarded ban")
+        continue
+    if rule.action != "allow":
+        # A ban may have arrived after the last apply. Insert it before our first route allow in this family.
+        rule.position = next((i for i, r in enumerate(current, 1)
+                              if r.forward and r.action == "allow" and r.comment == tag), 0)
+    backend.set_rule(rule)
+    if rule.action == "limit" and not any(rule.match(r) == 0 for r in backend.get_rules()):
+        warnings.add("rate limiting is unavailable for forwarded traffic")
+if warnings:
+    print("warning: ufw: " + ", ".join(sorted(warnings)) + ". Check the route rules.", file=sys.stderr)
 KIWI_UFW
 }
 ks_firewall_open() { # PORT/PROTO...
     if systemctl is-active -q firewalld 2>/dev/null; then
+        (( ! ${KS_STACK_ONLY:-0} )) || return 0
         local ports=()
         mapfile -t ports < <(ks_firewall_ports firewalld "$@")
         (( ${#ports[@]} )) || return 0
@@ -660,8 +806,15 @@ ks_firewall_open() { # PORT/PROTO...
             [[ $kept == *" $p "* ]] || firewall-cmd -q --permanent --add-port="$p"
             [[ $now == *" $p "* ]] || firewall-cmd -q --add-port="$p"
         done
-    elif command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | LC_ALL=C grep '^Status: active' >/dev/null; then
-        ks_ufw_ports "$@"
+    elif command -v ufw >/dev/null 2>&1; then
+        local status
+        if ! status=$(LC_ALL=C ufw status 2>/dev/null); then
+            ks_warn "ufw did not answer: the stack's firewall rules could not be checked"
+        elif LC_ALL=C grep -Eq '^Status:[[:space:]]+active[[:space:]]*$' <<<"$status"; then
+            ks_ufw_ports "$@" || ks_warn "ufw could not set the stack's rules: check the ports and apply again"
+        elif ! LC_ALL=C grep -Eq '^Status:[[:space:]]+inactive[[:space:]]*$' <<<"$status"; then
+            ks_warn "ufw did not say whether it is active: the stack's firewall rules could not be checked"
+        fi
     fi
 }
 
@@ -4113,6 +4266,12 @@ UNIT
     ks_reload
 }
 
+ks_stack_firewall() {
+    if [[ -n ${KS_STACK_PORTS[*]:-} || -s $KS_STATE_DIR/ufw-id || " ${KS_STACK_QUADLETS[*]:-} " == *".network "* ]]; then
+        ks_firewall_open "${KS_STACK_PORTS[@]}"
+    fi
+}
+
 ks_stack_apply() {
     (( KS_STACK )) || ks_die "ks_stack_apply called for a role without modules"
     local u=$KS_STACK_USER unit url step restarted=0 touched=()
@@ -4132,10 +4291,8 @@ ks_stack_apply() {
                 ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
         "$step"; ks_took "$step"
     done
-    if [[ ${#KS_STACK_PORTS[@]} -gt 0 || -s $KS_STATE_DIR/ufw-id ]]; then
-        ks_firewall_open "${KS_STACK_PORTS[@]}"; ks_took ks_firewall_open
-    fi
     ks_reload all; ks_took "systemctl daemon-reload"
+    ks_stack_firewall; ks_took ks_firewall_open
     ks_stack_units_before; ks_took ks_stack_units_before
     ks_stack_pull; ks_pull_waits; ks_took ks_stack_pull
     ks_say "starting the stack (${KS_STACK_MODULES[*]})"
@@ -4301,8 +4458,8 @@ ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a st
 }
 
 # Only the stack changed (kiwi-server compared the rest of the role script with the one the last
-# apply sent, `--stack-only`): the fleet's names in /etc/hosts, the stack's files and quadlets, and
-# what changed restarts. The machine's own steps (packages, users, firewall, units, the pull of new
+# apply sent, `--stack-only`): the fleet's names in /etc/hosts, the stack's files and quadlets, the ufw
+# rules that follow them, and what changed restarts. The machine's own steps (packages, users, units, the pull of new
 # images) are the same as before and are left out: seconds instead of minutes.
 ks_stack_parts_ready() {
     [[ -x /usr/local/bin/kiwi-stack && -f $KS_STACK_ENV ]] || { ks_say "no stack here yet: the whole role instead"; return 1; }
@@ -4317,6 +4474,7 @@ ks_stack_parts() {
     ks_stack_hosts
     ks_stack_unpack
     ks_reload all
+    ks_stack_firewall
     ks_stack_units_before
     if [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service; then
         local changed=() svc failed=0
@@ -4518,6 +4676,7 @@ ks_role_locked() {
         ks_wait_dns
         ks_base
         ks_role_apply
+        if [[ ${KS_STACK:-0} == 0 && -s $KS_STATE_DIR/ufw-id ]]; then KS_STACK_RUNTIME=none ks_firewall_open; fi
         ks_post_script
     fi
     trap - ERR

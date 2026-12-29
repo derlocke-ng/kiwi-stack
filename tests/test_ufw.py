@@ -28,6 +28,7 @@ class UFWRule:
     interface_in: str = ""
     forward: bool = False
     remove = False
+    position = 0
 
     def set_v6(self, v6):
         self.v6 = v6
@@ -62,27 +63,37 @@ class UFWFrontend:
     def use_ipv6(self):
         return not Path("no-ipv6").exists()
 
-    def set_rule(self, rule, family):
-        assert family == "both" and not rule.v6         # (it starts with IPv4)
+    def set_rule(self, rule, family=None):
+        if family == "both":
+            for v6 in (False, True) if self.use_ipv6() else (False,):
+                rule.set_v6(v6)
+                self.set_rule(rule)
+            return
+        assert family is None and (not rule.v6 or self.use_ipv6())
+        with Path("writes").open("a") as log:
+            print(rule, file=log)
+        if Path("broken").exists():
+            raise RuntimeError("ufw write failed")
         rules = self.get_rules()
         # A new comment after the first read, just before ufw compares the rules for deletion.
         if rule.remove and Path("edit").exists():
             rules[0].comment = hex_encode("mine")
             Path("edit").unlink()
-        for v6 in (False, True) if self.use_ipv6() else (False,):
-            rule.set_v6(v6)
-            for old in rules:
-                match = rule.match(old)
-                if rule.remove:
-                    if match == 0 or (match == -2 and not rule.comment):
-                        rules.remove(old)
-                        break
-                elif match <= 0:
-                    rules[rules.index(old)] = replace(rule)
+        for old in rules:
+            match = rule.match(old)
+            if rule.remove:
+                if match == 0 or (match == -2 and not rule.comment):
+                    rules.remove(old)
                     break
-            else:
-                if not rule.remove:
-                    rules.append(replace(rule))
+            elif match <= 0:
+                if not rule.position:
+                    rules[rules.index(old)] = replace(rule)
+                break
+        else:
+            if not rule.remove:
+                indexes = [i for i, old in enumerate(rules) if old.v6 == rule.v6]
+                at = indexes[rule.position - 1] if rule.position else len(rules)
+                rules.insert(at, replace(rule))
         Path("rules").write_text(json.dumps([vars(r) for r in rules]))
 
 
@@ -100,6 +111,19 @@ class UfwPorts(unittest.TestCase):
         for name in ("common", "frontend", "util"):
             (package / (name + ".py")).write_text("from test_ufw import UFWRule, UFWFrontend, create_lock, hex_encode\n")
         (self.d / "lib.sh").write_text((ROOT / "lib.sh").read_text().replace("/usr/bin/python3 -I", "python3 -B"))
+        for name, script in {
+            "podman": '''
+[[ $LC_ALL == C && $1 == network && $2 == inspect ]] || exit 1
+echo "$3" >> inspected
+cat "$3.json"
+''',
+            "systemctl": '''
+[[ -f reloaded && $* == "start web-network.service" ]] || exit 1
+mv pending knet-web.json
+''',
+        }.items():
+            (self.d / name).write_text("#!/bin/bash\nset -eu\n" + script)
+            (self.d / name).chmod(0o755)
 
     def write(self, rules):
         self.rules.write_text(json.dumps([vars(r) for r in rules]))
@@ -107,22 +131,26 @@ class UfwPorts(unittest.TestCase):
     def read(self):
         return [UFWRule(**r) for r in json.loads(self.rules.read_text())]
 
-    def apply(self, *ports, active=True, firewalld=False):
+    def apply(self, *ports, active=True, firewalld=False, runtime="podman", parts=False):
         # A fresh shell each time. Stop at the next step so an empty list goes through the real apply too.
         result = subprocess.run(["bash", "-c", r'''
 set -eEuo pipefail
 . ./lib.sh
-KS_STACK=1 KS_STACK_RUNTIME=podman KS_STACK_USER=kiwi KS_STATE_DIR=$PWD/state KS_FAILED=$PWD/role.failed KS_LOG=$PWD/log
+KS_STACK=1 KS_STACK_RUNTIME=$3 KS_STACK_USER=kiwi KS_STATE_DIR=$PWD/state KS_FAILED=$PWD/role.failed KS_LOG=$PWD/log
+KS_QUADLET_DIR=$PWD KS_CONTAINERS_DIR=$PWD
+shopt -s nullglob
+KS_STACK_QUADLETS=(*.network *.container)
 trap 'ks_fail $? $LINENO "$BASH_COMMAND"' ERR
-active=$1 firewalld=$2
-shift 2
+active=$1 firewalld=$2 apply=$4
+shift 4
 KS_STACK_PORTS=("$@")
-for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts \
+for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_ensure_docker ks_add_to_group ks_app_tools ks_stack_host_prep ks_stack_hosts \
             ks_local_cache ks_stack_unpack ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh \
             ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
     eval "$step() { :; }"
 done
-ks_reload() { exit 0; }
+ks_reload() { : > reloaded; }
+ks_stack_units_before() { exit 0; }
 systemctl() { [[ $firewalld == yes ]]; }
 busctl() { echo "$*" >> firewall; return 1; }
 firewall-cmd() { echo "$*" >> firewall; }
@@ -144,14 +172,28 @@ getent() {
     return $rc
 }
 ufw() {
+    echo "$*" >> calls
     [[ $1 == status && $LC_ALL == C ]] || return 1
+    [[ ! -e bad-status ]] || return 1
     echo "Status: $active"
     # If grep quits on the first line the writer fails under pipefail.
     if [[ -e large ]]; then seq 100000; fi
 }
-ks_stack_apply
-''', "apply", "active" if active else "inactive", "yes" if firewalld else "no", *ports],
-                                env=dict(PATH=os.environ["PATH"], LC_ALL="C.utf8", PYTHONPATH=str(ROOT / "tests")),
+if [[ -f absent ]]; then unset -f ufw; PATH=$PWD; fi
+if [[ $KS_STACK_RUNTIME == none ]]; then
+    KS_STACK=0 KS_MARKER=$PWD/done KS_VERSION=test KS_ROLE=empty KS_HOSTNAME=here KS_TARGET=here
+    for step in ks_log_open ks_seed_ours ks_silence ks_wait_dns ks_base ks_role_apply ks_post_script ks_stack_waits; do
+        eval "$step() { :; }"
+    done
+    ks_drop_script() { exit 0; }
+    sync() { :; }
+    tee() { cat; }
+    ks_role_locked --force
+fi
+"$apply"
+''', "apply", "active" if active else "inactive", "yes" if firewalld else "no", runtime,
+                                 "ks_stack_parts" if parts else "ks_stack_apply", *ports],
+                                env=dict(PATH=str(self.d) + ":" + os.environ["PATH"], LC_ALL="C.utf8", PYTHONPATH=str(ROOT / "tests")),
                                 cwd=self.d, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse((self.d / "role.failed").exists(), result.stderr)
@@ -214,7 +256,7 @@ ks_stack_apply
     def test_owners_rules(self):
         own = [UFWRule("allow", "tcp", "80"), UFWRule("deny", "tcp", "81", logtype="log"),
                UFWRule("deny", "tcp", "443"), UFWRule("allow", "tcp", "8443", hex_encode("mine"), True),
-               UFWRule("reject", "tcp", "82", src="192.0.2.1"), UFWRule("limit", "tcp", "83", dst="192.0.2.2"),
+               UFWRule("reject", "tcp", "82", src="0.0.0.0/0"), UFWRule("limit", "tcp", "83", dst="192.0.2.2"),
                UFWRule("allow", "tcp", "22", dapp="OpenSSH"), UFWRule("allow", "udp", "51820"),
                UFWRule("deny", "tcp", "84,86:89", dapp="Some profile", v6=True),
                UFWRule("allow", "any", "53"), UFWRule("allow", "udp", "any", sport="123"),
@@ -276,3 +318,169 @@ ks_stack_apply
         (self.d / "edit").touch()
         self.apply()
         self.assertEqual(self.read(), [replace(first, comment=hex_encode("mine"))])
+
+    def network(self, unit="web", name="knet-web", subnet="10.48.0.0/20", gateway="10.48.0.9", dual=False):
+        (self.d / (unit + ".network")).write_text(f"[Network]\nNetworkName={name}\nSubnet=192.0.2.0/24\n")
+        subnets = [dict(subnet=subnet, gateway=gateway)]
+        if dual:
+            subnets.append(dict(subnet="fd54::/64", gateway="fd54::3"))
+        (self.d / (name + ".json")).write_text(json.dumps([dict(name=name, subnets=subnets)]))
+
+    def publish(self, *ports, unit="web", network="web.network"):
+        (self.d / (unit + ".container")).write_text(
+            f"[Container]\nNetwork={network}\n" + "".join(f"PublishPort={p}\n" for p in ports))
+
+    def managed(self):
+        tag = hex_encode("kiwi-stack " + (self.d / "state/ufw-id").read_text().strip())
+        return [replace(r, comment="") for r in self.read() if r.comment == tag]
+
+    def test_podman_networks(self):
+        self.network(dual=True)
+        self.network("db", "other", "10.80.0.0/24", "10.80.0.11")
+        self.publish("8443:443", "127.0.0.1:8000:80", "10.9.9.1:2222:22", "[fd00::2]:8123:123/udp")
+        self.publish("9000-9002:7000-7002/udp", "9000-9002:7000-7002/udp", unit="api", network="other:ip=10.80.0.3")
+        (self.d / "knet-web.json").rename(self.d / "pending")   # a first start, after daemon-reload
+        ports = ("8443/tcp", "8000/tcp", "2222/tcp", "8123/udp", "9000-9002/udp", "42/tcp")
+        output = self.apply(*ports)
+        self.assertEqual(output.count("warning:"), 1, output)
+        expected = []
+        for subnet, gateway, v6 in (("10.48.0.0/20", "10.48.0.9", False), ("fd54::/64", "fd54::3", True),
+                                    ("10.80.0.0/24", "10.80.0.11", False)):
+            expected.extend(UFWRule("allow", proto, "53", src=subnet, dst=gateway, v6=v6) for proto in ("udp", "tcp"))
+            expected.append(UFWRule("allow", "any", "any", src=subnet, forward=True, v6=v6))
+            if gateway == "10.80.0.11":
+                expected.append(UFWRule("allow", "udp", "7000:7002", dst=subnet, forward=True))
+            else:
+                expected.append(UFWRule("allow", "tcp", "443", dst=subnet, forward=True, v6=v6))
+        hosts = [UFWRule("allow", "tcp", p, v6=v6) for p in ("8443", "42") for v6 in (False, True)]
+        hosts.append(UFWRule("allow", "udp", "9000:9002"))
+        self.assertCountEqual(self.managed(), expected + hosts)
+        self.assertEqual(len(self.read()), len(expected + hosts))
+        (self.d / "writes").unlink()
+        self.apply(*ports)
+        self.assertFalse((self.d / "writes").exists())
+        self.assertEqual(set((self.d / "calls").read_text().splitlines()), {"status"})
+        (self.d / "inspected").unlink()
+        self.apply(*ports, runtime="docker")
+        self.assertFalse((self.d / "inspected").exists())
+        self.check_ports(*ports[:3], "8123/udp", "9000:9002/udp", "42/tcp")
+
+    def test_network_without_public_ports_and_changes(self):
+        self.network(dual=True)
+        (self.d / "no-ipv6").touch()
+        self.apply()
+        self.assertEqual(len(self.managed()), 3)
+        self.assertFalse(any(r.v6 for r in self.read()))
+        self.publish("443:80/tcp")
+        self.apply("443/tcp")
+        self.network(subnet="10.52.0.0/16", gateway="10.52.0.1")
+        self.publish("443:8000/tcp")
+        self.apply("443/tcp", parts=True)
+        self.assertEqual(len(self.managed()), 5)
+        self.assertEqual([r.dport for r in self.managed() if r.forward and r.dst != "any"], ["8000"])
+        self.assertNotIn("10.48.", str(self.read()))
+        (self.d / "web.container").unlink()
+        self.apply()
+        self.assertEqual(len(self.managed()), 3)
+        (self.d / "web.network").unlink()
+        self.apply()
+        self.assertEqual(self.read(), [])
+
+    def test_ufw_unavailable(self):
+        self.network()
+        for failure in ("absent", "bad-status", "broken"):
+            with self.subTest(failure=failure):
+                (self.d / failure).touch()
+                output = self.apply("80")
+                (self.d / failure).unlink()
+                self.assertEqual(self.read(), [])
+                if failure != "absent":
+                    self.assertIn("warning:", output)
+        self.apply("80", active=False)
+        self.assertEqual(self.read(), [])
+
+    def test_ban_before_and_after_first_apply(self):
+        for action in ("deny", "reject", "limit"):
+            with self.subTest(action=action):
+                ban = UFWRule(action, "any", "443", src="203.0.113.0/26")
+                self.write([ban])
+                self.apply("443/tcp")
+                self.assertEqual(self.read()[0], ban)
+                self.assertCountEqual(self.managed(), [UFWRule("allow", "tcp", "443", v6=v) for v in (False, True)])
+                self.write(self.read()[1:] + [ban])
+                self.apply("443/tcp")
+                self.assertEqual([r.action for r in self.read() if not r.v6], [action, "allow"])
+
+    def test_route_bans(self):
+        self.network(dual=True)
+        self.publish("8443:443", "5200-5202:6200-6202/udp")
+        ports = ("8443/tcp", "5200-5202/udp")
+        self.apply(*ports)
+        own = [UFWRule("deny", "any", "8443", src="203.0.113.7"),
+               UFWRule("reject", "any", "any", src="2001:db8::/64", v6=True),
+               UFWRule("deny", "udp", "5201,5300:5304", src="192.0.2.0/24", interface_in="eth1"),
+               UFWRule("deny", "udp", "8443", src="198.51.100.1"),
+               UFWRule("deny", "tcp", "443", src="198.51.100.2")]
+        self.write(self.read() + own)
+        self.apply(*ports)
+        mirrors = [replace(own[0], protocol="tcp", dport="443", dst="10.48.0.0/20", forward=True),
+                   replace(own[1], protocol="tcp", dport="443", dst="fd54::/64", forward=True),
+                   replace(own[1], protocol="udp", dport="6200:6202", dst="fd54::/64", forward=True),
+                   replace(own[2], dport="6201", dst="10.48.0.0/20", forward=True)]
+        managed = self.managed()
+        self.assertCountEqual([r for r in managed if r.action != "allow"], mirrors)
+        for ban in mirrors:
+            allow = next(r for r in managed if r.forward and r.action == "allow" and r.dst == ban.dst and r.protocol == ban.protocol)
+            self.assertLess(managed.index(ban), managed.index(allow))
+        (self.d / "writes").unlink()
+        self.apply(*ports)
+        self.assertFalse((self.d / "writes").exists())
+        self.write([r for r in self.read() if r not in own])
+        self.apply(*ports)
+        self.assertTrue(all(r.action == "allow" for r in self.read()))
+        self.write(own + self.read())
+        self.apply()
+        self.assertEqual([r for r in self.read() if not r.comment], own)
+        self.assertFalse(any(r.action != "allow" for r in self.managed()))
+
+    def test_global_bans_and_owners_route(self):
+        self.network()
+        self.publish("444:44", "445:45", "446:46")
+        own = [UFWRule("deny", "tcp", "444"), UFWRule("reject", "any", "445", src="0.0.0.0/0"),
+               UFWRule("deny", "tcp", "46", dst="10.48.0.0/20", forward=True)]
+        self.write(own)
+        self.apply("444/tcp", "445/tcp", "446/tcp")
+        self.assertEqual(self.read()[:3], own)
+        self.assertEqual(len(self.managed()), 4)   # DNS, the way out and just 446 on the host
+        self.assertFalse(any(r.forward and r.dport != "any" for r in self.managed()))
+
+    def test_cannot_match_original_destination(self):
+        self.network(dual=True)
+        self.publish("443:80")
+        self.write([UFWRule("deny", "any", "443", src="203.0.113.7", dst="192.0.2.3"),
+                    UFWRule("deny", "any", "443", src="203.0.113.8", dst="192.0.2.5")])
+        output = self.apply("443/tcp")
+        self.assertEqual(output.count("warning:"), 1, output)
+        self.assertFalse(any(r.action == "deny" for r in self.managed()))
+        self.assertFalse(any(r.forward and not r.v6 and r.dport == "80" for r in self.managed()))
+
+    def test_role_without_stack(self):
+        self.network()
+        self.publish("22:22")
+        own = [UFWRule("limit", "tcp", "22", src="198.51.100.1")]
+        self.write(own)
+        self.apply("22/tcp")
+        self.assertTrue(any(r.forward and r.action == "limit" for r in self.managed()))
+        self.apply(runtime="none")
+        self.assertEqual(self.read(), own)
+
+    def test_shared_destination_and_dns_redirect(self):
+        self.network()
+        (self.d / "containers.conf.d").mkdir()
+        (self.d / "containers.conf.d/50-kiwi-dns.conf").write_text("[network]\ndns_bind_port = 5533\n")
+        self.publish("127.0.0.1:8080:80", "8000:80", "8443:443", "443:443", "0.0.0.0:53:53/udp")
+        self.write([UFWRule("deny", "tcp", "8443", src="198.51.100.1")])
+        output = self.apply("8000/tcp", "8443/tcp", "443/tcp", "53/udp")
+        self.assertEqual(output.count("warning:"), 1, output)
+        self.assertEqual([r.dport for r in self.managed() if r.forward and r.dst != "any"], ["53"])
+        self.assertEqual([r.dport for r in self.managed() if not r.forward and r.dst != "any"], ["5533", "5533"])

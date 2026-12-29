@@ -49,11 +49,7 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    reads later, then installs `kiwi-stack` and its library.
 7. **The network and clock.** It sets up LAN rules, router advertisement
    rules, VLANs and time servers as requested. It opens the stack's ports
-   in firewalld or ufw if active. If you have a ufw rule for a port, even
-   for just one address or only IPv6, the apply names the port in the log
-   and leaves it to you. kiwi-stack marks each ufw rule it adds with a
-   comment. When the last app using the port goes, the next apply removes
-   only the rules that still carry that mark.
+   in firewalld or [ufw](#ufw) if active.
 8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
    first when due. With `KS_STACK_AUTO_UPDATE=registry` (the default), the
    apply fetches missing images. With `KS_STACK_AUTO_UPDATE=off` it asks for
@@ -84,6 +80,44 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
 10. **The old images.** When the checks passed, it removes the images of the
    stack's own repositories that nothing needs any more, as
    [Using kiwi-stack](usage.md#old-images) describes.
+
+## ufw
+
+kiwi-stack leaves ufw off if you have it off. It leaves your defaults and
+your rules alone. Each rule it adds carries a `kiwi-stack` comment with
+this machine's mark. ufw keeps those rules across reloads and reboots.
+An apply removes marked rules that the stack no longer needs, including
+Podman's network rules when you switch to Docker. A stop is temporary.
+
+An allow of your own for a port, even for one address or only IPv6,
+still leaves that port to you. A deny or reject from anywhere keeps it
+closed. A deny, reject or limit for one address or subnet goes before
+kiwi-stack's allow so everyone else can still use the port.
+
+On Podman, containers on each stack network can ask their gateway for
+DNS and make connections out. The DNS rules use TCP and UDP port 53,
+or 5533 when kiwi-stack moved Podman's resolver to make room for Pi-hole.
+
+For a port in `KS_STACK_PORTS` that a container publishes, ufw sees the
+port **inside** the container. For example, with `8443:443/tcp` the
+route rule allows TCP port 443 on that subnet. It covers that port on
+the whole subnet, including direct routes to other containers there.
+There are IPv6 rules only when ufw uses IPv6.
+
+Run apply again after adding or lifting a ban. It copies incoming bans
+for the published host port, including bans on all ports, to the matching
+forwarded ports. It removes the copies when the ban goes. ufw cannot
+match the original host address after forwarding, or tell two host ports
+apart when they lead to the same port on the same subnet. When that
+matters, including a port bound only to localhost or a VPN address,
+the apply warns and skips the wider allow. It also warns if it cannot
+match a publication to a stack network, if your own route rule conflicts
+with a ban, or if ufw cannot apply a rate limit. Check the rules with
+`sudo ufw show added`. If ufw fails, the apply warns and carries on.
+
+Docker sets its own forwarding rules. A ufw rule for incoming traffic on
+the host may leave a published Docker port reachable. Use Docker's
+forwarding controls for those bans.
 
 ## Applying again
 
