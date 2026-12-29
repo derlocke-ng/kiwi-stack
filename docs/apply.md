@@ -221,8 +221,8 @@ the stack's named volumes to the new one, in either direction:
 4. It writes the new stack's files, and starts the stack on the new runtime.
 
 The old runtime's volumes are only read. If a copy fails, the old stack starts again with its data.
-After a power cut before step 4 is done, the old stack starts as before, and the next apply begins the
-copies again.
+After a power cut the machine starts the old stack with its data, or the new one once step 4 has
+written all its files. Apply again to finish the change. Unfinished copies are made anew.
 
 The old copy stays where it is, and the apply says once where that is and how large. No app uses it.
 When the runtime changes back, the apply copies the newer data over again. It keeps what the volume
