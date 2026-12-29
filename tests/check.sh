@@ -17,7 +17,7 @@ for tool in podman docker systemctl systemd-run; do
     chmod +x "$tmp/bin/$tool"
 done
 export PATH="$tmp/bin:$PATH"
-(cd tests && python3 -m unittest test_stack test_ufw test_usage test_go_back)
+(cd tests && python3 -m unittest test_stack test_ufw test_usage test_go_back test_volumes)
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
 export KS_DISKS_SH=$tmp/disks.sh KS_FSTAB=$tmp/fstab-none
