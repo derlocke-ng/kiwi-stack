@@ -40,8 +40,8 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    image a container runs already.
 5. **The files.** When the container runtime or the stack's directory
    changed, it stops the old stack first. After a change of the runtime the
-   [named volumes](#a-change-of-the-container-runtime) go to the new one. Then it copies the bundle into the
-   stack's directory. New data directories belong to the service user.
+   [named volumes](#a-change-of-the-container-runtime) are copied to the new one. Then it copies the bundle
+   into the stack's directory. New data directories belong to the service user.
    Existing directories named by an absolute path keep their owner. Rendered
    files belong to root and get the modes in the bundle. It installs the
    host units and the unit files of the containers, and removes old units
@@ -211,31 +211,34 @@ of the apps with a backup first, so a newer one counts as a new version here.
 ## A change of the container runtime
 
 Docker and Podman each keep named volumes in a folder of their own, `/var/lib/docker/volumes` and
-`/var/lib/containers/storage/volumes` by default. When a bundle changes the runtime, the apply takes
-the data of the stack's named volumes along, in either direction. Volumes that are not the stack's
-stay where they are.
+`/var/lib/containers/storage/volumes` by default. When a bundle changes the runtime, the apply copies
+the stack's named volumes to the new one, in either direction:
 
-- **Both folders on one filesystem.** The data is renamed. That takes no room and hardly any time,
-  and nothing stays behind.
-- **On two filesystems.** The data is copied while the stack is stopped, then the copy is compared
-  with the original by names, kinds, modes, owners, times and sizes. The old data stays in the old
-  runtime's folder as `NAME.left-TIME`. Neither runtime uses it, and the apply says how large it is.
-  The new filesystem needs room for the volumes and 10 % more. If it has less, the apply ends before
-  it stops anything.
+1. It checks the new settings, which volumes the stack has, who else uses them, and the free room:
+   the size of the data and 10 % more. What does not fit ends the apply here, and the stack runs on.
+2. It makes the backups that are due before a new version, then stops the stack.
+3. It copies each volume and compares every file's content, owner, mode and time with the original.
+4. It writes the new stack's files, and starts the stack on the new runtime.
 
-The backup before a new version is made first. If a copy fails, or a container that is not the
-stack's uses one of the volumes, the old stack starts again with its data. After a power cut in the
-middle, `kiwi-stack start` puts the old stack's files and every volume back before the stack starts,
-and the next apply begins again.
+The old runtime's volumes are only read. If a copy fails, the old stack starts again with its data.
+After a power cut before step 4 is done, the old stack starts as before, and the next apply begins the
+copies again.
 
-A volume with a driver or options of its own, such as an NFS folder, or with a disk mounted on its
-folder is not taken along: the apply ends before it stops anything.
+The old copy stays where it is, and the apply says once where that is and how large. No app uses it.
+When the runtime changes back, the apply copies the newer data over again. It keeps what the volume
+had before as `NAME.left-TIME` beside it, and says so.
 
-kiwi-stack before 0.12.0 left the volumes behind. A machine whose runtime was changed then can have
-data of an app in both. Every apply says so, with both folders, their sizes and when they were last
-written, and changes neither. The next change of the runtime ends before it stops anything, until you
-say which data each app goes on with: `KIWI_DATA_FROM="paste:docker"` in the environment of the
-apply, or `paste:podman`. Several are separated by spaces. The other data is kept as `NAME.left-TIME`.
+The apply ends before it stops anything, and names the volume, when
+
+- a volume has a driver or options of its own, such as an NFS folder,
+- a container that is not the stack's uses it,
+- the new runtime has other data in a volume of that name. This is so on a machine whose runtime was
+  changed with kiwi-stack before 0.12.0, which left the volumes behind. The apply shows both folders,
+  their sizes and when they were last written. Say which data the app goes on with in the environment
+  of the apply: `KIWI_DATA_FROM="paste:docker"`, or `paste:podman`. Several are separated by spaces.
+  The other data is kept.
+
+Volumes of an app that left the stack are not copied. They stay with the runtime the app had.
 
 ## A new configuration or certificate of the reverse proxy
 

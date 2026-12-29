@@ -115,10 +115,10 @@ ks_has_file() { # KEY
     [[ -n ${KS_FILES[$1]+there} ]] && return 0
     [[ -n ${KS_BUNDLE_DIR:-} && -f $(ks_bundle_path "$1") ]]
 }
-ks_sync() {
+ks_sync() { # PATH [-f: its whole filesystem]
     # Some filesystems reject fsync. Only a reported write failure should stop an apply.
     local error
-    error=$(LC_ALL=C sync -- "$1" 2>&1) && return 0
+    error=$(LC_ALL=C sync "${@:2}" -- "$1" 2>&1) && return 0
     case $error in
         *"No space left"*|*"Input/output error"*|*"I/O error"*|*"Disk quota exceeded"*|*"write error"*|*ENOSPC*|*EIO*)
             echo "$error" >&2; return 1 ;;
@@ -1898,12 +1898,14 @@ ks_stack_drop_units() {
     ks_reload 2>/dev/null || true
 }
 
-ks_stack_drop_files() { # DIR
+ks_stack_drop_files() { # DIR [WHAT THE LAST APPLY RENDERED THERE]: without it stack.env says that
     # A file the last apply rendered and this one does not (its module left the stack) goes
     # as well: a backup script left behind still looked like a backup to `kiwi-server status`.
     # Data is never rendered, so nothing a container wrote is touched.
-    local dd=$1 old='' old_dir='' rel entry keep
-    if [[ -f $KS_STACK_ENV ]]; then
+    local dd=$1 old=${2:-} old_dir=$1 rel entry keep
+    if [[ -z $old ]]; then
+        old_dir=''
+        [[ -f $KS_STACK_ENV ]] || return 0
         old=$(sed -n 's/^STACK_FILES="\(.*\)"$/\1/p' "$KS_STACK_ENV")
         old_dir=$(ks_env_read STACK_DIR)
     fi
@@ -1919,6 +1921,10 @@ ks_stack_drop_files() { # DIR
     done
 }
 
+ks_stack_file() { # PATH:MODE, one of KS_STACK_FILES, from the bundle to its place
+    local rel=${1%:*} mode=${1##*:}
+    if ks_wg_config "$rel"; then ks_wg_put "$rel" "$mode"; else ks_file "stack/$rel" "$KS_STACK_DIR/$rel" "$mode" root:root; fi
+}
 ks_stack_drop_old() { # DIR: what the last apply brought and this one does not. The units first: one may run a script at its stop
     ks_stack_drop_units
     ks_stack_drop_files "$1"
@@ -3301,56 +3307,132 @@ ks_seed_ours() { # [WHAT IS SAID FIRST]   — are the secrets of this role those
            "the data directories first"
 }
 
-# ---- the named volumes when the container runtime changes --------------------------------------------------------------
-# Each runtime keeps the named volumes in a folder of its own (NAME/_data under it). Until 0.12.0 a change of the runtime left
-# them with the old one without a word: the app started empty, and after a change back on the data of before, which the next
-# backup stored as the newest (29 Dec 2026). Now the data goes along: a rename on one filesystem, a copy that is checked
-# between two. stack.env says how far it is: while it names the old runtime, everything goes back to where it was before
-# anything starts (ks_volumes_back: the next apply, and `kiwi-stack start` after a power cut). The old stack's files too: its
-# backup script speaks to its runtime, and one that spoke to the other found the volumes empty (lab, 29 Dec 2026).
-KS_VOLUMES=${KS_VOLUMES:-${KS_PENDING%/*}/volumes}      # "APP PODMAN-NAME DOCKER-NAME" of each one the stack ever had, and "@RUNTIME FOLDER"
-KS_VOLUMES_MOVING=${KS_VOLUMES_MOVING:-${KS_PENDING%/*}/volumes-moving}      # "OLD NEW ARCHIVE" (the old stack's files), then each rename (tabs): the runtime TO belongs to, FROM, TO, the runtime FROM belongs to, FROM's inode
-KS_VOLUME_MOVES=(); KS_VOLUME_COPIES=(); KS_VOLUME_SAID=(); KS_VOLUME_USED=''
+# ---- a change of the container runtime ----------------------------------------------------------------------------------
+# Docker and Podman each keep the named volumes in a folder of their own. Until 0.12.0 a change of the runtime left the data with
+# the old one without a word: the apps started empty, and after a change back on the data of before, which the next backup
+# stored as the newest (29 Dec 2026). Now it is copied while the stack is stopped. The old runtime's volumes are only read:
+# until stack.env names the new runtime, a power cut, a full disk or an error leaves the old stack on its own data, and an
+# apply that ends before that empties what it filled and starts the old stack again (ks_change_off).
+KS_COPIED=${KS_COPIED:-${KS_PENDING%/*}/volumes-copied}      # a line (tabs) for each pair of volumes: APP RUNTIME FROM TO SINCE begun|copied|chosen|done SUM
+KS_CHANGE='' KS_CHANGE_FILES='' KS_CHANGE_STOPPED=0 KS_DOCKER_WAS='' KS_COPIES=() KS_FILLED=()      # KS_COPIES: "APP copy|refill|aside|keep FROM TO NAME KEY SIZE" (tabs)
 
-ks_volumes_list() { # here|bundle: "APP PODMAN-NAME DOCKER-NAME" of each named volume in the stack's compose file (one for podman has it, too).
-    # docker's name is the volume's `name:`, without one PROJECT_KEY; podman's quadlets have the key
-    local dir=$KS_STACK_DIR apps
-    if [[ $1 == here ]]; then dir=$(ks_env_read STACK_DIR); apps=$(ks_env_read STACK_APPS | tr ';' '\n')
-    else apps=$(printf '%s\n' "${KS_STACK_APPS[@]}"); fi
-    if [[ $1 == here ]]; then cat -- "$dir/docker-compose.yml" 2>/dev/null || true; else ks_content stack/docker-compose.yml; fi |
-        awk -v project="$(ks_compose_project "$dir")" '
-            function plain(v) { return v ~ /^".*"$/ || v ~ /^\047.*\047$/ ? substr(v, 2, length(v) - 2) : v }
-            function key(v) { sub(/^ +/, "", v); sub(/:( .*)?$/, "", v); return plain(v) }
-            FNR == NR { if (split($0, f, "|") > 1) { m = split(f[2], s, " "); for (i = 1; i <= m; i++) app[s[i]] = f[1] }; next }
-            /^[^ #]/ { top = $1; next }
-            top == "services:" && /^  [^ #-]/ { svc = key($0); list = 0; next }
-            top == "services:" && /^    [^ #-]/ { list = ($1 == "volumes:"); next }
-            top == "services:" && list && /^ +- / {
-                v = $0; sub(/^ +- /, "", v); v = plain(v)
-                if (v ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*:/) { sub(/:.*/, "", v); if (!(v in of)) { of[v] = svc; order[++n] = v } }
-            }
-            top == "volumes:" && /^  [^ #]/ { vol = key($0); next }
-            top == "volumes:" && /^    name: / { name[vol] = plain($2) }
-            END { for (i = 1; i <= n; i++) { v = order[i]; print (of[v] in app ? app[of[v]] : of[v]), v, (v in name ? name[v] : project "_" v) } }
-        ' <(printf '%s\n' "$apps") -
+ks_change_on() { # does this apply change the runtime? KS_CHANGE: the old one, until stack.env names the new one
+    [[ -z $KS_CHANGE && -f $KS_STACK_ENV ]] || return 0
+    KS_CHANGE=$(ks_env_read STACK_RUNTIME)
+    if [[ $KS_CHANGE == "$KS_STACK_RUNTIME" ]]; then KS_CHANGE=''; fi
+    [[ -n $KS_CHANGE ]] || return 0
+    [[ -x /usr/local/bin/kiwi-stack ]] || ks_die "/usr/local/bin/kiwi-stack is missing: the stack on ${KS_CHANGE^} cannot be stopped for the change to ${KS_STACK_RUNTIME^}. Nothing was changed. Apply once without the change of the runtime, which installs it, then again with it"
+    KS_DOCKER_WAS=$(systemctl is-active docker.service 2>/dev/null) || true
+    if [[ $(ks_env_read STACK_DIR) == "$KS_STACK_DIR" ]]; then KS_CHANGE_FILES=$(ks_env_read STACK_FILES); fi
+    trap ks_change_off EXIT
 }
-ks_compose_project() { local p=${1%/}; p=${p##*/}; p=$(tr -cd 'a-z0-9_-' <<<"${p,,}"); printf '%s' "${p#"${p%%[!_-]*}"}"; }      # DIR, as docker compose names it
-ks_volumes_root() { # RUNTIME [ask]: the folder its named volumes lie in. ask: the program knows it best; without, or when it is gone or
-    # its service is off: as the last apply on it noted, as docker's own file says, or the usual one
-    local at=''
-    if [[ ${2:-} == ask && $1 == podman ]]; then at=$(timeout 30 podman info -f '{{.Store.VolumePath}}' 2>/dev/null) || at=''
-    elif [[ ${2:-} == ask ]] && systemctl -q is-active docker.service 2>/dev/null; then
-        at=$(timeout 30 docker info -f '{{.DockerRootDir}}' 2>/dev/null) || at=''
-        at=${at:+$at/volumes}
+ks_change_off() { # this apply ends, and stack.env still names the old runtime: the old stack goes on as it was
+    local name
+    [[ -n $KS_CHANGE ]] || return 0
+    trap - ERR EXIT; set +e
+    for name in "${KS_FILLED[@]}"; do       # (its own volumes, by their names: the runtime refuses one that a container has)
+        timeout 600 "$KS_STACK_RUNTIME" volume rm "$name" >/dev/null || ks_warn "${KS_STACK_RUNTIME^}'s volume $name keeps a copy that is not used. The next apply empties it"
+    done
+    # docker's firewall policy hides the ports of a podman stack
+    [[ $KS_CHANGE != podman || $KS_DOCKER_WAS == active ]] || ks_retire_docker
+    (( KS_CHANGE_STOPPED )) || return 0
+    ks_say "the change to ${KS_STACK_RUNTIME^} did not go through: the stack starts again on ${KS_CHANGE^}, with its data as it was"
+    /usr/local/bin/kiwi-stack start || ks_warn "the stack did not start again: journalctl -u kiwi-stack"
+}
+ks_change_done() { # stack.env names the new runtime: what only the old stack needed goes, the backup script speaks to the new one
+    local unit entry
+    trap - EXIT
+    KS_CHANGE=''
+    for entry in "${KS_STACK_FILES[@]}"; do if [[ $entry == kiwi/backup.sh:* ]]; then ks_stack_file "$entry"; fi; done
+    if [[ $KS_STACK_RUNTIME == podman ]]; then
+        # (they are written anew after the images are here. Until then a restart would bring Docker back, and its firewall policy)
+        for unit in kiwi-stack.service kiwi-stack-vpn-restart.service; do
+            if [[ -f $KS_SYSTEMD_DIR/$unit ]]; then ks_unit "$unit" < <(sed '/^Requires=docker\.service$/d' "$KS_SYSTEMD_DIR/$unit"); fi
+        done
+        ks_retire_docker
     fi
-    [[ $at == /* ]] || at=$(sed -n "s/^@$1 //p" "$KS_VOLUMES" 2>/dev/null) || true
-    [[ $at == /* || $1 == podman ]] || at=$(sed -n 's|.*"data-root" *: *"\(/[^"]*\)".*|\1/volumes|p' "${KS_DOCKER_JSON:-/etc/docker/daemon.json}" 2>/dev/null | head -n 1) || true
-    if [[ $at == /* ]]; then echo "$at"; elif [[ $1 == docker ]]; then echo /var/lib/docker/volumes; else echo /var/lib/containers/storage/volumes; fi
+    [[ -z $KS_CHANGE_FILES ]] || ks_stack_drop_files "$KS_STACK_DIR" "$KS_CHANGE_FILES"
 }
-ks_volumes_note() { # here|bundle RUNTIME: what the stack has goes into the list; what it had stays there
-    local root
-    root=$(ks_volumes_root "$2" ask)
-    { echo "@$2 $root"; ks_volumes_list "$1"; grep -v "^@$2 " "$KS_VOLUMES" 2>/dev/null || true; } | awk '!seen[$1 ~ /^@/ ? $1 : $2 " " $3]++' | ks_write "$KS_VOLUMES" 0644
+
+ks_compose_project() { local p=${1%/}; p=${p##*/}; p=$(tr -cd 'a-z0-9_-' <<<"${p,,}"); printf '%s' "${p#"${p%%[!_-]*}"}"; }      # DIR, as docker compose names it
+# Both print "service SERVICE", "volume SERVICE KEY NAME" for each named volume it has, and "unknown WHAT" for one written in
+# another way than kiwi-modules writes it: refused, not guessed
+ks_compose_volumes() { # PROJECT, the compose file on stdin. NAME: the volume's `name:`, else PROJECT_KEY
+    awk -v project="$1" '
+        function plain(v) { return v ~ /^".*"$/ || v ~ /^\047.*\047$/ ? substr(v, 2, length(v) - 2) : v }
+        function word(v) { return v ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*$/ }
+        function unknown(v) { print "unknown " (v == "" ? $1 : v) }
+        /^ *(#|$)/ { next }
+        /^[^ ]/ { top = $1; if (top ~ /^(services|volumes):$/ && NF > 1 && $2 != "{}") unknown(top); if (top == "include:") unknown(top); if (top == "name:") project = plain($2); next }
+        top == "services:" && /^  [^ ]/ {
+            svc = plain(substr($1, 1, length($1) - 1)); list = 0
+            if ($1 !~ /:$/ || NF > 1 || !word(svc)) unknown(svc); else print "service " svc
+            next
+        }
+        top == "services:" && /^    [^ -]/ {
+            list = ($1 == "volumes:")
+            if (list && NF > 1 && $2 != "[]" || $1 ~ /^(volumes_from|extends|<<):$/) unknown(svc)
+            next
+        }
+        top == "services:" && list {
+            v = $0; if (!sub(/^ +- /, "", v)) { unknown(svc); next }
+            v = plain(v)
+            if (v ~ /^[.\/~]/) next
+            if (v !~ /^[A-Za-z0-9][A-Za-z0-9_.-]*:\//) { unknown(svc); next }
+            sub(/:.*/, "", v); use[++n] = svc; key[n] = v
+        }
+        top == "volumes:" && /^  [^ ]/ { vol = plain(substr($1, 1, length($1) - 1)); there[vol] = 1; if ($1 !~ /:$/ || NF > 1 && $2 !~ /^({}|null|~)$/) odd[vol] = 1; next }
+        top == "volumes:" && /^    name: / && NF == 2 { name[vol] = plain($2); next }
+        top == "volumes:" { odd[vol] = 1 }
+        END { for (i = 1; i <= n; i++) {
+            v = key[i]; if (!(v in name)) name[v] = project "_" v
+            if (!(v in there) || v in odd || !word(name[v])) unknown(use[i] " (" v ")"); else print "volume", use[i], v, name[v]
+        } }'
+}
+ks_quadlet_volumes() { # SERVICE, its unit on stdin. NAME: the key itself
+    awk -v svc="$1" '
+        NR == 1 { print "service " svc }
+        /^Volume=[\/.~%]/ { next }
+        /^Volume=/ { v = substr($0, 8); if (v !~ /^[A-Za-z0-9][A-Za-z0-9_.-]*:\// || v ~ /^[^:]*\.volume:/) { print "unknown " svc; next } sub(/:.*/, "", v); print "volume", svc, v, v }
+        /^Mount=/ || /^PodmanArgs=.*(-v |--volume|--mount)/ { print "unknown " svc }'
+}
+ks_stack_volumes() { # here|bundle RUNTIME DIR SERVICE...: of the installed stack, or of the one that comes
+    local s
+    if [[ $2 == podman ]]; then for s in "${@:4}"; do ks_app_unit "$1" podman "$3" "$s" | ks_quadlet_volumes "$s"; done
+    elif [[ $1 == here ]]; then ks_compose_volumes "$(ks_compose_project "$3")" < "$3/docker-compose.yml"
+    else ks_content stack/docker-compose.yml | ks_compose_volumes "$(ks_compose_project "$3")"; fi
+}
+ks_mounts() { # RUNTIME: "CONTAINER STATE TYPE NAME FOLDER" (tabs) for each mount of each container, the stopped ones too. 1: no answer
+    local ids n
+    for n in 1 2 3; do      # (one that goes between the two questions makes the second fail)
+        ids=$(timeout 60 "$1" ps -aq) || return 1
+        [[ -n $ids ]] || return 0
+        # shellcheck disable=SC2086
+        ! timeout 60 "$1" container inspect -f '{{$c := .}}{{range .Mounts}}{{$c.Name}}{{"\t"}}{{$c.State.Status}}{{"\t"}}{{.Type}}{{"\t"}}{{.Name}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}' $ids 2>/dev/null | sed 's|^/||; /^$/d' || return 0
+        sleep "$n"
+    done
+    return 1
+}
+ks_used_by() { # to|from|now FOLDER, the mounts on stdin: the containers with it or something in it. to: every one, the stack's own while they run; from: a running one that is not the stack's; now: every running one
+    awk -F'\t' -v mode="$1" -v at="$2/" -v real="$(readlink -f -- "$2")/" -v own=" $(ks_env_read STACK_SERVICES) $(ks_env_read STACK_READY) ${KS_STACK_SERVICES[*]} ${KS_STACK_READY[*]} " '
+        index($5 "/", at) != 1 && index($5 "/", real) != 1 { next }
+        { runs = $2 !~ /^(exited|created|dead|configured|stopped|initialized)$/; mine = index(own, " " $1 " ") }
+        mode == "to" ? !mine || runs : mode == "from" ? !mine && runs : runs { print $1 }' | sort -u | paste -sd' '
+}
+ks_volume_at() { # RUNTIME NAME: its folder, as the runtime says. 1: no answer, or a driver or options of its own (NFS, a bind)
+    local said
+    said=$(timeout 60 "$1" volume inspect -f '{{.Driver}} {{len .Options}} {{.Mountpoint}}' "$2" 2>/dev/null) && [[ $said == "local 0 /"* ]] && printf '%s' "${said#local 0 }"
+}
+ks_volume_make() { # RUNTIME NAME KEY
+    local root labels=()
+    if [[ $1 == podman ]]; then root=$(timeout 60 podman info -f '{{.Store.VolumePath}}') || return 1
+    else
+        root=$(timeout 60 docker info -f '{{.DockerRootDir}}')/volumes || return 1
+        labels=(--label "com.docker.compose.project=$(ks_compose_project "$KS_STACK_DIR")" --label "com.docker.compose.volume=$3")
+    fi
+    # (docker would make such a folder root's, 0755, whatever is in it)
+    ! ks_volume_has "$root/$2/_data" || { echo "there is data in $root/$2, and ${1^} does not know the volume" >&2; return 1; }
+    timeout 60 "$1" volume create "${labels[@]}" "$2" >/dev/null
 }
 ks_volume_has() { # FOLDER: is there anything in it? (one that cannot be read counts as filled)
     local f
@@ -3358,242 +3440,164 @@ ks_volume_has() { # FOLDER: is there anything in it? (one that cannot be read co
     f=$(find "$1/" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) || return 0
     [[ -n $f ]]
 }
-ks_volume_bytes() { du -s -B1 -- "$1/" 2>/dev/null | awk '{print $1; exit}'; }
+ks_volume_bytes() { { du -s -B1 -- "$1/" 2>/dev/null || true; } | awk '{n = $1} END {print n + 0}'; }      # (a stack at work removes files while they are counted)
 ks_size() { awk -v b="${1:-0}" 'BEGIN { split("B KB MB GB TB", u, " "); i = 1; while (b >= 1000 && i < 5) { b /= 1000; i++ }; printf (i == 1 ? "%d %s" : "%.1f %s"), b, u[i] }'; }
 ks_volume_facts() { # FOLDER: "FOLDER, SIZE, last written TIME"
     local last
-    last=$(find "$1/" -printf '%Ts\n' 2>/dev/null | sort -n | tail -n 1) || true
+    last=$({ find "$1/" -printf '%Ts\n' 2>/dev/null || true; } | sort -n | tail -n 1)
     printf '%s, %s, last written %s' "$1" "$(ks_size "$(ks_volume_bytes "$1")")" "$(date -u -d "@${last:-0}" '+%F %H:%M UTC')"
 }
-ks_volume_own() { # RUNTIME ROOT NAME: a volume with a driver or options (NFS, a bind), or a disk mounted on its folder: its data is not the runtime's to give
-    local said
-    [[ ! -e $2/$3/opts.json ]] || return 0
-    said=$(timeout 30 "$1" volume inspect -f '{{.Driver}} {{len .Options}}' "$3" 2>/dev/null) || said=''
-    [[ -z $said || $said == 'local 0' ]] || return 0
-    [[ -e $2/$3/_data ]] || return 1
-    [[ $(stat -c %d -- "$2/$3/_data") != "$(stat -c %d -- "$2")" ]]
+ks_volume_sum() { # FOLDER: one sum over every name in it, with kind, mode, owner, time, size or target, and over what is in every file. 1: something could not be read
+    local names files
+    names=$(cd -- "$1/" && find . \( -type f -printf '%P\t%y\t%m\t%U:%G\t%Ts\t%s\0' -o -printf '%P\t%y\t%m\t%U:%G\t%Ts\t%l\0' \) | LC_ALL=C sort -z | sha256sum) || return 1
+    files=$(cd -- "$1/" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum -- | sha256sum) || return 1
+    sha256sum <<<"$names $files" | cut -d' ' -f1
 }
-ks_volume_is() { # RUNTIME FOLDER: is it the folder (NAME/_data) the runtime itself names for the volume?
-    local at name=${2%/*}
-    at=$(timeout 60 "$1" volume inspect -f '{{.Mountpoint}}' "${name##*/}" 2>/dev/null) && [[ $at == "$2" || $at -ef $2 ]]
+ks_copy_noted() { # FROM TO: "same|back STATE SUM" of the last copy between the two; back: it went the other way
+    awk -F'\t' -v a="$1" -v b="$2" '$3 == a && $4 == b {print "same", $6, $7} $3 == b && $4 == a {print "back", $6, $7}' "$KS_COPIED" 2>/dev/null | tail -n 1 || true
 }
-ks_volume_known() { # RUNTIME FOLDER: the runtime has the volume FOLDER (NAME/_data) is of, made now when it had none. Docker makes the folder of one
-    # it does not know root's, 0755, whatever is in it: so it is made first, and the data takes its place
-    local name=${2%/*}
-    name=${name##*/}
-    if [[ $1 == podman ]]; then
-        command -v podman >/dev/null 2>&1 || return 0
-        podman volume exists "$name" || podman volume create "$name" >/dev/null || return 1
-    else
-        systemctl -q is-active docker.service 2>/dev/null || return 0       # (it finds the folder when it starts, and takes it)
-        docker volume inspect "$name" >/dev/null 2>&1 || docker volume create --label "com.docker.compose.project=$(ks_compose_project "$(ks_env_read STACK_DIR)")" \
-            --label "com.docker.compose.volume=$name" "$name" >/dev/null || return 1
-    fi
-    ks_volume_is "$1" "$2" || { echo "${1^} does not keep the volume $name in $2" >&2; return 1; }
+ks_copy_note() { # APP FROM TO STATE SUM: in place of what was noted of the two
+    { awk -F'\t' -v a="$2" -v b="$3" '!($3 == a && $4 == b || $3 == b && $4 == a)' "$KS_COPIED" 2>/dev/null || true
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$KS_STACK_RUNTIME" "$2" "$3" "$(date -u +%FT%TZ)" "$4" "$5"; } | ks_write "$KS_COPIED" 0644
 }
-ks_volume_drop() { # RUNTIME VOLUME: a copy that broke off, by the name only those have. The runtime removes it
-    [[ $2 == ?*.kiwi-new ]] || return 0
-    ! "$1" volume inspect "$2" >/dev/null 2>&1 || "$1" volume rm "$2" >/dev/null
-}
-ks_volume_put() { # RUNTIME|- FROM TO: a folder takes its new place in one step; nothing when it is there already. RUNTIME: whose volume TO is
-    [[ -d $2 ]] || return 0
-    ! ks_volume_has "$3" || return 1
-    if [[ $1 != - ]]; then ks_volume_known "$1" "$3" || return 1; fi
-    if [[ -d $3 && ! -L $3 ]]; then rmdir -- "$3" || return 1; fi
-    mkdir -p -- "${3%/*}" && mv -T -- "$2" "$3"
-}
-ks_one_place() { # FOLDER FOLDER: does a rename lead from one to the other? Tried: two mounts of one disk look the same and refuse it, and mv copies then
-    local d was now
-    d=$(mktemp -d -p "$1" .kiwi-try.XXXXXX) || return 1
-    was=$(stat -c %d:%i -- "$d")
-    if ! mv -T -- "$d" "$2/${d##*/}" 2>/dev/null; then rmdir -- "$d" 2>/dev/null || true; return 1; fi
-    now=$(stat -c %d:%i -- "$2/${d##*/}")
-    rmdir -- "$2/${d##*/}"
-    [[ $was == "$now" ]]
-}
-ks_volumes_no() { # OLD MESSAGE...: refused, and the old stack goes on: without docker beside it, whose firewall policy would hide podman's ports
-    [[ $1 != podman ]] || ks_retire_docker
-    ks_die "${@:2}"
-}
-ks_volumes_plan() { # OLD NEW: which data goes along and how, before anything is stopped. Refuses what it cannot do
-    local old=$1 next=$2 from to app p d n m src dst stamp size need=0 free how='' ask=() asked=' '
-    KS_VOLUME_MOVES=(); KS_VOLUME_COPIES=(); KS_VOLUME_SAID=()
-    from=$(ks_volumes_root "$old" ask) to=$(ks_volumes_root "$next" ask) stamp=$(date -u +%FT%H%M%SZ)
-    while read -r app p d; do
-        [[ $app != @* && -n $d ]] || continue
-        if [[ $old == docker ]]; then n=$d m=$p; else n=$p m=$d; fi
-        src=$from/$n/_data dst=$to/$m/_data
-        if ks_volume_own "$old" "$from" "$n" || ks_volume_own "$next" "$to" "$m"; then
-            ks_volumes_no "$old" "the volume $n of $app has a driver, options or a mount of its own, and kiwi-stack cannot take its data from ${old^} to ${next^}." \
-                   "The stack was not touched: every service runs as before"
-        fi
-        # (one that is empty now goes too: a Redis writes its data when it stops)
-        if [[ ! -d $src ]]; then
-            if ks_volume_has "$dst"; then ks_warn "${old^} has no volume $n of $app. It goes on with what ${next^} has: $(ks_volume_facts "$dst")"
-            elif [[ " ${KS_STACK_MODULES[*]} " == *" $app "* ]]; then ks_say "$app: there is no volume $n in $from. It starts with a new one"; fi
+
+ks_volumes_plan() { # what is copied and how, before anything is stopped. What it is not sure of ends the apply
+    local old=$KS_CHANGE next=$KS_STACK_RUNTIME dir here there all svc key name to app how src dst note size at free said names=() ask='' from=" ${KIWI_DATA_FROM:-} "
+    local same="The stack was not touched: every service runs as before" oldm nextm olds nexts state kind
+    local -A to_of=() from_of=() key_of=() app_of=() stays=() need=() kept=()
+    KS_COPIES=()
+    dir=$(ks_env_read STACK_DIR) all="$(ks_env_read STACK_SERVICES) $(ks_env_read STACK_READY)"
+    # shellcheck disable=SC2086
+    here=$(ks_stack_volumes here "$old" "$dir" $all) && there=$(ks_stack_volumes bundle "$next" "$KS_STACK_DIR" "${KS_STACK_SERVICES[@]}" "${KS_STACK_READY[@]}") \
+        || ks_die "the stack's compose file could not be read: which data goes to ${next^} is not known. $same"
+    said=$(sed -n 's/^unknown //p' <<<"$here"$'\n'"$there" | sort -u | paste -sd, | sed 's/,/, /g')
+    [[ -z $said ]] || ks_die "kiwi-stack does not understand how the volumes of $said are written, and does not guess where their data is. $same"
+    for svc in $all; do
+        grep -qxF -- "service $svc" <<<"$here" || ks_die "$svc belongs to the stack on this machine, and what ${old^} runs it by is not there: where its data is is not known. $same. Apply once without the change of the runtime, then again with it"
+    done
+    while read -r _ svc key name; do
+        app=$(ks_env_read STACK_APPS | tr ';' '\n' | awk -F'|' -v s="$svc" 'index(" " $2 " ", " " s " ") {print $1; exit}')
+        to=$(awk -v s="$svc" -v k="$key" '$1 == "volume" && $2 == s && $3 == k {print $4; exit}' <<<"$there")
+        if [[ -z $to ]]; then stays[$name]=${app:-$svc}; continue; fi
+        [[ ${to_of[$name]:-$to} == "$to" && ${from_of[$to]:-$name} == "$name" ]] || ks_die "two volumes of ${app:-$svc} would become one, or one would become two ($name, $to), and kiwi-stack does not guess. $same"
+        [[ -n ${to_of[$name]:-} ]] || names+=("$name")
+        to_of[$name]=$to from_of[$to]=$name key_of[$name]=$key app_of[$name]=${app:-$svc}
+    done < <(grep '^volume ' <<<"$here" || true)
+    (( ${#names[@]} + ${#stays[@]} )) || return 0
+    oldm=$(ks_mounts "$old") && nextm=$(ks_mounts "$next") && olds=$(timeout 60 "$old" volume ls -q) && nexts=$(timeout 60 "$next" volume ls -q) \
+        || ks_die "Docker or Podman does not say which containers and volumes it has. $same"
+    while IFS=$'\t' read -r svc state kind name _; do       # what the running stack has says whether the files were read right
+        [[ $kind == volume && ! $name =~ ^[0-9a-f]{64}$ && " $all " == *" $svc "* && -z ${to_of[$name]:-}${stays[$name]:-} ]] || continue
+        ks_die "$svc has the volume $name, which is not in the stack's files on this machine: kiwi-stack does not know where it belongs. $same"
+    done <<<"$oldm"
+    for name in "${!stays[@]}"; do
+        [[ -z ${to_of[$name]:-} ]] && grep -qxF -- "$name" <<<"$olds" && src=$(ks_volume_at "$old" "$name") || continue
+        ks_say "${stays[$name]} has no volume $name in the new stack: its data stays with ${old^}, in $src ($(ks_size "$(ks_volume_bytes "$src")"))"
+    done
+    for name in "${names[@]}"; do
+        to=${to_of[$name]} app=${app_of[$name]}
+        if ! grep -qxF -- "$name" <<<"$olds"; then
+            if grep -qxF -- "$to" <<<"$nexts" && dst=$(ks_volume_at "$next" "$to") && ks_volume_has "$dst"; then ks_warn "$app has no volume $name in ${old^}. It goes on with the data ${next^} has: $(ks_volume_facts "$dst")"
+            else ks_say "$app has no volume $name in ${old^} yet: nothing to copy"; fi
             continue
         fi
-        size=$(ks_volume_bytes "$src")
-        if ks_volume_has "$dst"; then       # a machine whose runtime was changed before the data went along
-            case " ${KIWI_DATA_FROM:-} " in
-                *" $app:$old "*)
-                    KS_VOLUME_MOVES+=("-"$'\t'"$dst"$'\t'"$to/$m.left-$stamp"$'\t'"$next")
-                    KS_VOLUME_SAID+=("$app: the data ${next^} had from before is kept in $to/$m.left-$stamp ($(ks_size "$(ks_volume_bytes "$dst")")). Nothing uses it") ;;
-                *" $app:$next "*)
-                    KS_VOLUME_MOVES+=("-"$'\t'"$src"$'\t'"$from/$n.left-$stamp"$'\t'"$old")
-                    KS_VOLUME_SAID+=("$app goes on with the data ${next^} has, as asked. ${old^}'s is kept in $from/$n.left-$stamp ($(ks_size "$size")). Nothing uses it")
-                    continue ;;
-                *)
-                    ks_warn "$app has data in both runtimes. ${old^}, which it runs on now: $(ks_volume_facts "$src"). ${next^}: $(ks_volume_facts "$dst")"
-                    [[ $asked == *" $app "* ]] || { ask+=("$app"); asked+="$app "; }
-                    continue ;;
+        src=$(ks_volume_at "$old" "$name") && [[ -d $src ]] || ks_die "the volume $name of $app has a driver or options of its own, or ${old^} does not say where it is: kiwi-stack cannot copy its data. $same"
+        grep -qxF -- "$to" <<<"$nexts" || ks_volume_make "$next" "$to" "${key_of[$name]}" || ks_die "${next^} could not make the volume $to for $app (above). $same"
+        dst=$(ks_volume_at "$next" "$to") && { [[ -d $dst ]] || mkdir -- "$dst"; } || ks_die "${next^}'s volume $to for $app has a driver or options of its own, or ${next^} does not say where it is. $same"
+        at=$(readlink -f -- "$src") said=$(readlink -f -- "$dst")
+        [[ $at/ != "$said"/* && $said/ != "$at"/* && ! $at -ef $said ]] || ks_die "Docker and Podman keep the volume $name of $app in the same folder ($at, $said). $same"
+        said=$(ks_used_by to "$dst" <<<"$oldm"$'\n'"$nextm")
+        [[ -z $said ]] || ks_die "the volume $to of ${next^}, which $app is to have, is used by $said. $same"
+        said=$(ks_used_by from "$src" <<<"$oldm"$'\n'"$nextm")
+        [[ -z $said ]] || ks_die "$said, which is not the stack's, runs on the volume $name of $app. $same"
+        size=$(ks_volume_bytes "$src") how=copy
+        if ks_volume_has "$dst"; then
+            how=ask note=$(ks_copy_noted "$src" "$dst")
+            case $note in
+                "same begun "*) how=refill ;;
+                "same copied "*) if [[ $(ks_volume_sum "$dst") == "${note##* }" ]]; then how=refill; fi ;;      # (whole, and no stack ever ran on it)
+                "back "*|"same done "*) if [[ $(ks_volume_sum "$dst") == "${note##* }" ]]; then how=aside; fi ;;      # as this apply's copy left it: nothing was written there since
             esac
-        elif ! ks_volume_known "$next" "$dst"; then
-            ks_volumes_no "$old" "${next^} could not make the volume $m for $app (above). The stack was not touched: every service runs as before"
+            if [[ $how == ask && $from == *" $app:$old "* ]]; then how=aside; fi
         fi
-        [[ -n $how ]] || if ks_one_place "$from" "$to"; then how=rename; else how=copy; fi
-        if [[ $how == rename ]]; then
-            KS_VOLUME_MOVES+=("$next"$'\t'"$src"$'\t'"$dst"$'\t'"$old")
-            KS_VOLUME_SAID+=("$app: the volume $n went from ${old^} to ${next^} with all its data ($(ks_size "$size"))")
-        else
-            ks_volume_drop "$next" "$m.kiwi-new" || ks_volumes_no "$old" "${next^} could not remove $m.kiwi-new, a copy that broke off (its own words above). The stack was not touched: every service runs as before"
-            need=$((need + size))
-            KS_VOLUME_COPIES+=("$app"$'\t'"$src"$'\t'"$to/$m.kiwi-new/_data"$'\t'"$next"$'\t'"$size")
-            KS_VOLUME_MOVES+=("$next"$'\t'"$to/$m.kiwi-new/_data"$'\t'"$dst"$'\t'"$next" "-"$'\t'"$src"$'\t'"$from/$n.left-$stamp"$'\t'"$old")
-            KS_VOLUME_SAID+=("$app: the volume $n was copied from ${old^} to ${next^} with all its data. ${old^}'s copy stays in $from/$n.left-$stamp ($(ks_size "$size")). Nothing uses it")
+        if [[ $from == *" $app:$next "* ]]; then       # (the whole app: its volumes belong together)
+            [[ $from != *" $app:$old "* ]] || ks_die "KIWI_DATA_FROM names both runtimes for $app. $same"
+            how=keep
+            if ks_volume_has "$dst"; then kept[$app]=1; else kept[$app]=${kept[$app]:-0}; fi
         fi
-    done < "$KS_VOLUMES"
-    (( ! ${#ask[@]} )) || ks_volumes_no "$old" "a change of the runtime before kiwi-stack 0.12.0 left data of $(printf '%s, ' "${ask[@]}" | sed 's/, $//') in both runtimes (above), and kiwi-stack does not guess which is right." \
-        "The stack was not touched: every service runs as before. Say it with this apply, for each app: KIWI_DATA_FROM=\"$(printf "%s:$old " "${ask[@]}" | sed 's/ $//')\", or :$next." \
-        "What the other runtime has is kept"
-    (( need )) || return 0
-    need=$((need + need / 10)) free=$(df -B1 --output=avail -- "$to" | tail -n 1)
-    (( free >= need )) || ks_volumes_no "$old" "the data of the named volumes has to be copied from $from to $to, which is another disk: $(ks_size "$need") are needed there, $(ks_size "$free") are free." \
-        "The stack was not touched: every service runs as before. Make room and apply again"
-}
-ks_volumes_free() { # OLD: no container runs on a volume that goes. The stack's own are stopped once more. 1: one still does, KS_VOLUME_USED says which
-    local rt a at name used
-    for a in "${KS_VOLUME_MOVES[@]}"; do
-        IFS=$'\t' read -r _ at _ rt <<<"$a"
-        [[ $rt == "$1" ]] || continue
-        name=$(basename -- "${at%/*}")
-        for used in $(timeout 60 "$rt" ps --filter "volume=$name" --format '{{.Names}}' 2>/dev/null || true); do
-            if [[ " $(ks_env_read STACK_SERVICES) $(ks_env_read STACK_READY) " == *" $used "* ]] && timeout 180 "$rt" stop "$used" >/dev/null; then continue; fi
-            KS_VOLUME_USED="$used still uses the volume $name"
-            return 1
-        done
-    done
-}
-ks_volume_sum() { # FOLDER: a sum over every name in it, with kind, mode, owner, time, size or target
-    (cd "$1/" && find . \( -type f -printf '%P\t%y\t%m\t%U:%G\t%Ts\t%s\0' -o -printf '%P\t%y\t%m\t%U:%G\t%Ts\t%l\0' \) | LC_ALL=C sort -z | sha256sum)
-}
-ks_volumes_copy() { # with the old stack stopped. 1: one is not whole, KS_VOLUME_USED says which
-    local c app src next rt size was
-    for c in "${KS_VOLUME_COPIES[@]}"; do
-        IFS=$'\t' read -r app src next rt size <<<"$c"
-        ks_say "copying the data of $app: $src to $next ($(ks_size "$size"))"
-        KS_VOLUME_USED="the copy of $src did not come out whole"
-        ks_volume_known "$rt" "$next" && cp -dR --preserve=mode,ownership,timestamps,links,xattr -T -- "$src/" "$next" || return 1
-        was=$(ks_volume_sum "$src") && [[ $was == "$(ks_volume_sum "$next")" ]] && sync -f "$next" || return 1
-    done
-}
-ks_volumes_ready() { # OLD: the old stack is stopped: nothing writes any more, and the copies are made. When that fails it starts again as it was
-    local c next rt
-    (( ${#KS_VOLUME_MOVES[@]} )) || return 0
-    if ks_volumes_free "$1" && ks_volumes_copy; then return 0; fi
-    for c in "${KS_VOLUME_COPIES[@]}"; do IFS=$'\t' read -r _ _ next rt _ <<<"$c"; ks_volume_drop "$rt" "$(basename -- "${next%/*}")" || true; done
-    [[ $1 != podman ]] || ks_retire_docker
-    ks_say "the old stack starts again"
-    /usr/local/bin/kiwi-stack start || ks_warn "the old stack did not start again: journalctl -u kiwi-stack"
-    ks_die "the named volumes did not go along: $KS_VOLUME_USED. All data is where it was, and the stack is still on ${1^}. Apply again once that is put right"
-}
-ks_volumes_begin() { # OLD NEW: before the first file of the stack changes: what leads back to the old one until stack.env names the new runtime
-    local a from dir keep
-    # a power cut from here on: `kiwi-stack start` has to know what volumes-moving is
-    ks_file kiwi-stack-lib /usr/local/lib/kiwi-stack/lib.sh 0644
-    ks_file kiwi-stack /usr/local/bin/kiwi-stack 0755
-    dir=$(ks_env_read STACK_DIR) keep=$dir/.kiwi-before.tar       # (beside the files: some hold secrets, and the folder may lie on an encrypted disk)
-    {
-        for a in $(ks_env_read STACK_FILES); do echo "$dir/$a"; done
-        for a in $(ks_env_read STACK_UNITS) kiwi-stack.target; do echo "$KS_SYSTEMD_DIR/$a"; done
-        grep -lsF '# kiwi-server stack' "$KS_QUADLET_DIR"/*.container "$KS_QUADLET_DIR"/*.network || true
-    } | while read -r a; do [[ ! -f $a ]] || printf '%s\n' "${a#/}"; done | (umask 077; tar -C / -cf "$keep.new" -T -)
-    ks_replace "$keep.new" "$keep"
-    # (a rename keeps the inode: it says for each one whether it was done)
-    { echo "$1 $2 $keep"; for a in "${KS_VOLUME_MOVES[@]}"; do IFS=$'\t' read -r _ from _ <<<"$a"; printf '%s\t%s\n' "$a" "$(stat -c %i -- "$from")"; done; } | ks_write "$KS_VOLUMES_MOVING" 0600
-}
-ks_volumes_switch() { # OLD: right before stack.env names the new runtime
-    local a rt from to
-    (( ${#KS_VOLUME_MOVES[@]} )) || return 0
-    if [[ -e ${KS_SELINUX:-/sys/fs/selinux/enforce} ]]; then       # the label both runtimes give a volume (the rename keeps the container's own)
-        for a in "${KS_VOLUME_MOVES[@]}"; do IFS=$'\t' read -r _ from _ <<<"$a"; chcon -R -h -t container_file_t -l s0 -- "$from" || ks_warn "$from: its SELinux label could not be set"; done
-    fi
-    for a in "${KS_VOLUME_MOVES[@]}"; do
-        IFS=$'\t' read -r rt from to _ <<<"$a"
-        if ks_volume_put "$rt" "$from" "$to" && { sync -f "${to%/*}" 2>/dev/null || sync; }; then continue; fi
-        ks_volumes_back || true
-        ks_die "$from could not become $to. The stack is stopped, and its data is still ${1^}'s: apply again"
-    done
-}
-ks_volumes_back() { # a change of the runtime that broke off: 0 when every volume is where the runtime in stack.env has it
-    local i old keep from to back inode moves=()
-    [[ -e $KS_VOLUMES_MOVING ]] || return 0
-    { read -r old _ keep; mapfile -t moves; } < "$KS_VOLUMES_MOVING"
-    if [[ $(ks_env_read STACK_RUNTIME) == "$old" ]]; then
-        ks_say "an apply that changed the runtime broke off: the stack and its named volumes go back to ${old^}"
-        for (( i = ${#moves[@]} - 1; i >= 0; i-- )); do
-            IFS=$'\t' read -r _ from to back inode <<<"${moves[i]}"
-            [[ $(stat -c %i -- "$from" 2>/dev/null) != "$inode" ]] || continue         # it was not renamed yet
-            [[ $(stat -c %i -- "$to" 2>/dev/null) == "$inode" ]] && ks_volume_put "$back" "$to" "$from" || { ks_warn "$to could not go back to $from: look at both. Nothing of the stack starts until one of them is moved away"; return 1; }
-            sync -f "${from%/*}" 2>/dev/null || sync
-        done
-        if [[ -f $keep ]]; then
-            tar -C / --numeric-owner -xpf "$keep" || { ks_warn "the files of the old stack could not be put back from $keep. Nothing of the stack starts until they are"; return 1; }
-            KS_RELOAD_DUE=1
-            sync -f "${keep%/*}" 2>/dev/null || sync
+        if [[ $how == ask ]]; then
+            ks_warn "$app has data in both runtimes. ${old^}, which it runs on now: $(ks_volume_facts "$src"). ${next^}: $(ks_volume_facts "$dst")"
+            [[ " $ask " == *" $app "* ]] || ask+="${ask:+ }$app"
+            continue
         fi
-        ks_volumes_done
-    else                    # all of it was done
-        KS_VOLUME_MOVES=("${moves[@]}"); KS_VOLUME_SAID=()
-        for i in "${moves[@]}"; do
-            IFS=$'\t' read -r _ _ to _ <<<"$i"
-            [[ $to != *.left-* || ! -d $to ]] || KS_VOLUME_SAID+=("$to is the data from before the runtime was changed ($(ks_size "$(ks_volume_bytes "$to")")). Nothing uses it")
-        done
-        ks_volumes_moved
-    fi
-}
-ks_volumes_done() { # nothing leads back any more
-    local keep
-    [[ -e $KS_VOLUMES_MOVING ]] || return 0
-    read -r _ _ keep < "$KS_VOLUMES_MOVING"
-    [[ $keep != */.kiwi-before.tar ]] || rm -f -- "$keep"
-    rm -f -- "$KS_VOLUMES_MOVING"
-}
-ks_volumes_moved() { # stack.env names the new runtime: a volume with nothing in its folder any more is forgotten, and it is said where all is
-    local a at rt
-    for a in "${KS_VOLUME_MOVES[@]}"; do
-        IFS=$'\t' read -r _ at _ rt _ <<<"$a"
-        at=${at%/*}
-        [[ -d $at ]] && ! ks_volume_has "$at" || continue
-        if [[ $rt == docker ]] && ! systemctl -q is-active docker.service 2>/dev/null; then rmdir -- "$at" 2>/dev/null || true; continue; fi       # (it looks what is there when it starts)
-        ! ks_volume_is "$rt" "$at/_data" || timeout 60 "$rt" volume rm "${at##*/}" >/dev/null 2>&1 || true
+        KS_COPIES+=("$app"$'\t'"$how"$'\t'"$src"$'\t'"$dst"$'\t'"$to"$'\t'"${key_of[$name]}"$'\t'"$size")
+        [[ $how != keep ]] || continue
+        at=$(df --output=target -- "$dst" | tail -n 1)
+        need[$at]=$(( ${need[$at]:-0} + size + size / 10 ))
+        [[ $how != refill ]] || need[$at]=$(( need[$at] - $(ks_volume_bytes "$dst") ))
     done
-    for a in "${KS_VOLUME_SAID[@]}"; do ks_say "$a"; done
-    ks_volumes_done
-    KS_VOLUME_MOVES=(); KS_VOLUME_COPIES=(); KS_VOLUME_SAID=()
+    for app in "${!kept[@]}"; do (( kept[$app] )) || ks_die "KIWI_DATA_FROM says $app:$next, and ${next^} has no data of $app. $same"; done
+    [[ -z $ask ]] || ks_die "${ask// /, }: there is data in both runtimes (above), and kiwi-stack does not guess which is right. $same." \
+        "Say it with this apply, for each app: KIWI_DATA_FROM=\"${ask// /:$old }:$old\", or :$next. What the other runtime has is kept"
+    for at in "${!need[@]}"; do
+        free=$(df -B1 --output=avail -- "$at" | tail -n 1)
+        (( free >= need[$at] )) || ks_die "the data of the named volumes is copied from ${old^} to ${next^}: $(ks_size "${need[$at]}") are needed on $at, $(ks_size "$free") are free. $same. Make room and apply again"
+    done
 }
-ks_volumes_elsewhere() { # the runtime was changed before 0.12.0: the other one still has data of an app. Said, not judged
-    local other=podman root here app p d n m
-    [[ $KS_STACK_RUNTIME == docker ]] || other=docker
-    root=$(ks_volumes_root "$other")
-    [[ -d $root ]] || return 0
-    here=$(ks_volumes_root "$KS_STACK_RUNTIME")
-    while read -r app p d; do
-        if [[ $other == docker ]]; then n=$d m=$p; else n=$p m=$d; fi
-        ks_volume_has "$root/$n/_data" || continue
-        ks_warn "${other^} also has data in a volume $n: $(ks_volume_facts "$root/$n/_data"). It is what $app left there if the runtime of this machine was changed before kiwi-stack 0.12.0." \
-                "$app runs on ${KS_STACK_RUNTIME^}'s$(! ks_volume_has "$here/$m/_data" || printf ': %s' "$(ks_volume_facts "$here/$m/_data")"). Nothing of either was changed"
-    done < <(ks_volumes_list bundle)
+ks_volumes_quiet() { # [stop]: nothing runs on what is copied, on either side. stop: the stack's own that still do are stopped once more (docker compose leaves the parts of a profile)
+    local c src dst mounts used s stopped=0
+    (( ${#KS_COPIES[@]} )) || return 0
+    mounts=$(ks_mounts docker && ks_mounts podman) || ks_die "Docker or Podman does not say which containers it has"
+    for c in "${KS_COPIES[@]}"; do
+        IFS=$'\t' read -r _ _ src dst _ <<<"$c"
+        used="$(ks_used_by now "$src" <<<"$mounts") $(ks_used_by to "$dst" <<<"$mounts")"
+        [[ -n ${used// } ]] || continue
+        [[ ${1:-} == stop ]] || ks_die "a container runs on a volume that is being copied: $used"
+        for s in $used; do
+            [[ " $(ks_env_read STACK_SERVICES) $(ks_env_read STACK_READY) " == *" $s "* ]] || continue
+            if [[ $KS_CHANGE == podman ]]; then systemctl stop "$s.service"; else timeout 180 docker stop "$s" >/dev/null && docker rm "$s" >/dev/null; fi || true
+        done
+        stopped=1
+    done
+    (( ! stopped )) || ks_volumes_quiet
+}
+ks_volumes_copy() { # the old stack is stopped: each volume into the new runtime's, whole, or this apply ends
+    local c app how src dst to key size sum left
+    ks_volumes_quiet stop
+    for c in "${KS_COPIES[@]}"; do
+        IFS=$'\t' read -r app how src dst to key size <<<"$c"
+        case $how in
+            keep)
+                sum=$(ks_volume_sum "$src") || ks_die "$src could not be read"
+                ks_copy_note "$app" "$src" "$dst" chosen "$sum"; continue ;;
+            refill)
+                timeout 600 "$KS_STACK_RUNTIME" volume rm "$to" >/dev/null && ks_volume_make "$KS_STACK_RUNTIME" "$to" "$key" || ks_die "a copy that broke off could not be removed from ${KS_STACK_RUNTIME^}'s volume $to" ;;
+            aside)
+                left=${dst%/*}.left-$(date -u +%FT%H%M%SZ)
+                [[ ! -e $left && $(stat -c %d -- "$dst") == "$(stat -c %d -- "${dst%/*/*}")" ]] && mv -T -- "$dst" "$left" && mkdir -- "$dst" || ks_die "$dst could not be put aside"
+                ks_say "$app: what ${KS_STACK_RUNTIME^} had in $to from before is kept in $left ($(ks_size "$(ks_volume_bytes "$left")")). Nothing uses it" ;;
+        esac
+        ! ks_volume_has "$dst" || ks_die "there is data in $dst now, which was not there before"
+        ks_say "$app: copying the volume $to from ${KS_CHANGE^} to ${KS_STACK_RUNTIME^} ($(ks_size "$(ks_volume_bytes "$src")"))"
+        ks_copy_note "$app" "$src" "$dst" begun -
+        KS_FILLED+=("$to")
+        cp -dR --preserve=mode,ownership,timestamps,links,xattr -T -- "$src/" "$dst" || ks_die "the volume $to of $app could not be copied"
+        if [[ -e ${KS_SELINUX:-/sys/fs/selinux/enforce} ]]; then chcon -R -h -t container_file_t -l s0 -- "$dst" || ks_die "$dst did not take the SELinux label of a volume"; fi       # (the one both runtimes give a volume)
+        sum=$(ks_volume_sum "$src") && [[ -n $sum && $sum == "$(ks_volume_sum "$dst")" ]] || ks_die "the copy of the volume $to of $app is not the same as the original"
+        ks_sync "$dst" -f || ks_die "the copy of the volume $to of $app could not be written to the disk"
+        ks_copy_note "$app" "$src" "$dst" copied "$sum"
+    done
+    ks_volumes_quiet
+}
+ks_volumes_said() { # stack.env names the runtime the copies are for: said once, also by the next apply after a power cut
+    local app rt from to state sum
+    grep -qsE $'\t(copied|chosen)\t' "$KS_COPIED" || return 0
+    while IFS=$'\t' read -r app rt from to _ state sum; do
+        [[ $rt == "$KS_STACK_RUNTIME" && ( $state == copied || $state == chosen ) ]] || continue
+        if [[ $state == copied ]]; then ks_say "$app: ${rt^} has all its data now, in $to. The old copy stays in $from ($(ks_size "$(ks_volume_bytes "$from")")). Nothing uses it"
+        else ks_say "$app goes on with the data ${rt^} has, in $to, as asked. The other data stays in $from ($(ks_size "$(ks_volume_bytes "$from")")). Nothing uses it"; fi
+        ks_copy_note "$app" "$from" "$to" "done" "$sum"
+    done < <(cat -- "$KS_COPIED")
 }
 
 ks_env_read() { sed -n "s/^$1=//p" "$KS_STACK_ENV" | tr -d '"'; }
@@ -3637,21 +3641,21 @@ ks_stack_unpack() {
         old_services+=" $(sed -n 's/^STACK_READY="\(.*\)"$/\1/p' "$KS_STACK_ENV")"
         KS_LEASED_BEFORE=$(sed -n 's/^STACK_LEASED="\(.*\)"$/\1/p' "$KS_STACK_ENV")
     fi
-    ks_volumes_back || ks_die "the named volumes are not where the stack looks for them (above). Nothing of the stack was changed"
-    [[ -z $old_rt || -e $KS_VOLUMES ]] || ks_volumes_note here "$old_rt"
+    ks_change_on
+    # (a change of the runtime: when the new stack is on record, ks_change_done)
+    [[ $KS_STACK_RUNTIME != podman || -n $KS_CHANGE ]] || ks_retire_docker
     ks_stack_preflight          # (before the stop: a setting that a part refuses leaves the old stack running)
     if [[ -n $old_rt && ( $old_rt != "$KS_STACK_RUNTIME" || ( -n $old_dir && $old_dir != "$dd" ) ) ]] && [[ -x /usr/local/bin/kiwi-stack ]]; then
         # the installed kiwi-stack still speaks the old runtime and directory: take that stack
         # down before stack.env describes the new one, or both fight for the same ports
-        [[ $old_rt == "$KS_STACK_RUNTIME" ]] || ks_volumes_plan "$old_rt" "$KS_STACK_RUNTIME"
+        [[ -z $KS_CHANGE ]] || ks_volumes_plan
         ks_stack_backup_first "$old_rt" "${old_dir:-$dd}"
         ks_say "the stack moves from $old_rt in $old_dir to $KS_STACK_RUNTIME in $dd — stopping the old stack first"
+        KS_CHANGE_STOPPED=1
         /usr/local/bin/kiwi-stack stop || ks_warn "the old stack did not stop cleanly — check with podman ps / docker ps"
-        [[ $old_rt == "$KS_STACK_RUNTIME" ]] || { ks_volumes_ready "$old_rt"; ks_volumes_begin "$old_rt" "$KS_STACK_RUNTIME"; }
+        [[ -z $KS_CHANGE ]] || ks_volumes_copy
         old_services='' moved=1
     fi
-    # after the block above: until then a move from docker still has its stack running there
-    [[ $KS_STACK_RUNTIME != podman ]] || ks_retire_docker
     (( moved )) || ks_stack_backup_first
     ks_stack_remember
     if [[ $KS_STACK_RUNTIME == podman && -n $old_services ]]; then
@@ -3676,10 +3680,10 @@ ks_stack_unpack() {
     ks_stack_folders "$dd" "$u"
     ks_stack_names before       # (a Pi-hole that answers from the zone: its view before its names file loses the records)
     for entry in "${KS_STACK_FILES[@]}"; do
-        rel=${entry%:*}; mode=${entry##*:}
-        if ks_wg_config "$rel"; then ks_wg_put "$rel" "$mode"; else ks_file "stack/$rel" "$dd/$rel" "$mode" root:root; fi
+        # (the old stack keeps its backup script and its files until the new one is on record: ks_change_done)
+        [[ -n $KS_CHANGE && $entry == kiwi/backup.sh:* ]] || ks_stack_file "$entry"
     done
-    ks_stack_drop_old "$dd"
+    if [[ -n $KS_CHANGE ]]; then ks_stack_drop_units; else ks_stack_drop_old "$dd"; fi
     for unit in "${KS_STACK_UNITS[@]}"; do
         # (a part's own calendar timer, the backup's or the VPN client's, does not start at once for another time either)
         if [[ $unit == *.timer ]] && ks_content "unit/$unit" | grep -i '^OnCalendar=' >/dev/null; then ks_content "unit/$unit" | ks_timer "$unit"
@@ -3737,7 +3741,7 @@ ks_stack_unpack() {
     local files=() entry
     for entry in "${KS_STACK_FILES[@]}"; do files+=("${entry%:*}"); done
     install -d -m 0755 /etc/kiwi-server
-    ks_volumes_switch "$old_rt"
+    if [[ $KS_CHANGE == podman ]]; then systemctl enable docker.socket docker.service 2>/dev/null || true; fi
     {
         echo "# written by kiwi-server $KS_VERSION — read by /usr/local/bin/kiwi-stack"
         ks_env_scalar STACK_DIR "$dd"
@@ -3762,16 +3766,15 @@ ks_stack_unpack() {
         echo "STACK_NAMES_VIEW=\"$(ks_stack_names_view)\""
         if [[ -n ${KS_STACK_NAMES_ASK:-} ]]; then echo "STACK_NAMES_ASK=\"$(ks_stack_names_ask)\""; fi
     } | ks_write "$KS_STACK_ENV" 0644
-    ks_volumes_moved
-    # (also those of an apply to podman that broke off and was not made again)
+    [[ -z $KS_CHANGE ]] || ks_change_done
+    # (also those of an apply to podman that broke off and was not made again. Only what has our mark)
     if [[ $KS_STACK_RUNTIME == docker ]]; then
         for q in "$KS_QUADLET_DIR"/*.container "$KS_QUADLET_DIR"/*.network "$KS_SYSTEMD_DIR/kiwi-stack.target"; do
-            [[ ${q##*/} == kiwi-stack.target && -f $q ]] || grep -qsF '# kiwi-server stack' "$q" || continue
+            [[ $old_rt == podman && ${q##*/} == kiwi-stack.target && -f $q ]] || grep -qsF '# kiwi-server stack' "$q" || continue
             rm -f -- "$q"; KS_RELOAD_DUE=1
         done
     fi
-    ks_volumes_note bundle "$KS_STACK_RUNTIME"
-    ks_volumes_elsewhere
+    ks_volumes_said
     ks_stack_names after
 }
 
@@ -4803,12 +4806,15 @@ ks_stack_apply() {
     (( KS_STACK )) || ks_die "ks_stack_apply called for a role without modules"
     local u=$KS_STACK_USER unit url step restarted=0 touched=()
     ks_stack_snapshot       # (the stack as it is before anything changes: what verify holds this apply to)
+    ks_change_on
     ks_took "before the stack"
     ks_ensure_user "$u" 1000
     if [[ $KS_STACK_RUNTIME == podman ]]; then
         ks_ensure_podman
     else
         ks_ensure_docker "${KS_ROLE_DOCKER_SOURCE:-ce}"
+        # (not at boot until stack.env names it: after a power cut its firewall policy would hide the ports of the stack on Podman)
+        if [[ $KS_CHANGE == podman && $KS_DOCKER_WAS != active ]]; then systemctl disable docker.socket docker.service 2>/dev/null || true; fi
         ks_add_to_group "$u" docker
         [[ -z ${KS_ADMIN_USER:-} ]] || ks_add_to_group "$KS_ADMIN_USER" docker
     fi
@@ -4990,6 +4996,7 @@ ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a st
 # images) are the same as before and are left out: seconds instead of minutes.
 ks_stack_parts_ready() {
     [[ -x /usr/local/bin/kiwi-stack && -f $KS_STACK_ENV ]] || { ks_say "no stack here yet: the whole role instead"; return 1; }
+    [[ $(ks_env_read STACK_RUNTIME) == "$KS_STACK_RUNTIME" ]] || { ks_say "the container runtime changes: the whole role instead"; return 1; }
     local img
     for img in "${KS_STACK_IMAGES[@]}"; do ks_image_here "$img" || { ks_say "$img is missing. The whole role will run."; return 1; }; done
 }
