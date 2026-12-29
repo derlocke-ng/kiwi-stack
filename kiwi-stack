@@ -39,7 +39,14 @@ if [[ ${1:-} == apply ]]; then
 fi
 # Commit only a complete file. A failed write must never truncate the live copy.
 replace_file() { # TEMP DEST
-    sync -- "$1" && mv -f -- "$1" "$2" && sync -- "${2%/*}"
+    sync_file "$1" && mv -f -- "$1" "$2" && sync_file "${2%/*}"
+}
+sync_file() { # Some filesystems reject fsync: only a failed write counts (lib.sh, ks_sync)
+    local error
+    error=$(LC_ALL=C sync -- "$1" 2>&1) && return 0
+    case $error in
+        *"No space left"*|*"nput/output error"*|*"I/O error"*|*"quota exceeded"*|*"write error"*) echo "$error" >&2; return 1 ;;
+    esac
 }
 if [[ ${1:-} == cache-near ]]; then
     # Is the site's cache (kiwi-server's cache module) on this machine's own LAN, now? Asked right before images are
@@ -83,7 +90,7 @@ if [[ ${1:-} == cache-near ]]; then
         if [[ -n $2 ]]; then printf '%s\n' "$2" > "$tmp"; fi
         chmod 0644 "$tmp"
         if [[ $1 == "$hosts_file" ]] && mountpoint -q "$1"; then
-            cat "$tmp" > "$1"; sync -- "$1"; rm -f "$tmp"
+            cat "$tmp" > "$1"; sync_file "$1"; rm -f "$tmp"
         else replace_file "$tmp" "$1"; fi
     }
     docker_mirrors() (
@@ -252,8 +259,10 @@ if [[ ${1:-} == address ]]; then
     done
     if [[ $by == nm ]]; then
         if [[ -n $old ]]; then
-            tmp=$(mktemp "$file.XXXXXX")
-            printf '%s\n' "$old" > "$tmp"; replace_file "$tmp" "$file"; nmcli connection reload
+            # (the connection from before comes up below whatever happens to this file)
+            { tmp=$(mktemp "$file.XXXXXX") && printf '%s\n' "$old" > "$tmp" && replace_file "$tmp" "$file"; } ||
+                { rm -f -- "${tmp:-}"; echo "kiwi-stack: $file could not be put back as it was" >&2; }
+            nmcli connection reload || true
         else
             nmcli connection delete "$con" >/dev/null 2>&1 || true
         fi
@@ -462,8 +471,11 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         [[ "$away$stay" != *" $s "* ]] || continue
         if [[ " ${STACK_LEASED:-} " == *" $s "* ]]; then leased+=("$s"); else anew+="$s "; fi
     done
+    # one that runs by a permission is only taken down: another machine may hold the permission by now. Without its note of
+    # what runs, kiwi-lease looks at every part anew within 20 seconds, and starts those that may run here
     if (( ${#leased[@]} )); then
-        compose --profile kiwi-leased rm --stop --force "${leased[@]}" && profile_up kiwi-leased "${leased[@]}" || rc=1
+        compose --profile kiwi-leased rm --stop --force "${leased[@]}" || rc=1
+        rm -f "${KIWI_LEASE_RUN:-/run/kiwi-lease}"/state-*
     fi
     anew=$(with_what_needs "$anew")
     if [[ -z ${away// } && -z ${anew// } && -z ${stay// } ]]; then compose up --detach --remove-orphans || rc=1; return "$rc"; fi
@@ -951,7 +963,8 @@ own_dns() { # on|off
         want=$(printf '%s\n' '[Resolve]' "DNS=$STACK_DNS_IP$(names_asked) 1.1.1.1 1.0.0.1" 'Domains=~.')
         [[ -f $f && $(cat "$f") == "$want" ]] && return 0
         mkdir -p /run/systemd/resolved.conf.d
-        printf '%s\n' "$want" > "$f.new"; replace_file "$f.new" "$f"
+        { printf '%s\n' "$want" > "$f.new" && replace_file "$f.new" "$f"; } ||
+            { rm -f "$f.new"; echo "kiwi-stack: this machine does not ask its own Pi-hole: $f could not be written" >&2; return 0; }
     else
         [[ -f $f ]] || return 0
         rm -f "$f"
@@ -1885,14 +1898,14 @@ backup_held() {
 # What a change left for the update window (lib.sh, ks_stack_hold): restarted now. The agent runs this in the
 # machine's update window, and when a person says so on the control page.
 held() {
-    local f=${KS_PENDING:-/etc/kiwi-server/restart-pending} svc img failed=0 n=0 ready=() left=()
+    local f=${KS_PENDING:-/etc/kiwi-server/restart-pending} svc img failed=0 n=0 ready=() left=() asleep=()
     local backups=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} verb
     local whole=${KS_PENDING_WHOLE:-${f%/*}/whole-pending}
     [[ -s $f || ( $STACK_RUNTIME == docker && -e $whole ) ]] || { echo "nothing is held"; return 0; }
     if [[ $STACK_RUNTIME == podman ]]; then
         while read -r svc; do
             [[ -n $svc && " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
-            [[ -e ${KS_SLEEPING:-/run/kiwi-stack/sleeping}/$svc ]] && continue
+            [[ -e ${KS_SLEEPING:-/run/kiwi-stack/sleeping}/$svc ]] && { asleep+=("$svc"); continue; }
             [[ $svc == *-tang-* && -e ${KS_RINGS_STOPPED:-/etc/kiwi/rings-stopped}/${svc#*-tang-} ]] && continue
             img=$(starts_as "$svc" "")
             # The old image can carry the new name, or the working quadlet can be back in place.
@@ -1914,6 +1927,8 @@ held() {
         rm -f "$backups"
         return
     fi
+    # an app that sleeps wakes on its new image: while its backup is owed, both notes stay
+    for svc in "${asleep[@]}"; do [[ " $NOT_NOW " != *" $svc "* ]] || left+=("$svc"); done
     for svc in "${ready[@]}"; do
         if [[ " $NOT_NOW " != *" $svc "* ]] && leans "$svc"; then "$0" leave </dev/null || true; break; fi
     done
@@ -2226,7 +2241,7 @@ rolled_back() {   # NAME
     if ! podman tag "$old" "$ref" >/dev/null 2>&1; then
         echo "The old image for $name could not be restored to $ref. Check the image before restarting." >&2
         PULL_RESULT[$ref]=unavailable
-        [[ -z $bad ]] || note_write "$name" "$ref" "$bad" "$old" back "never started"
+        [[ -z $bad ]] || note_write "$name" "$ref" "$bad" "$old" back "never started" || true
         return 0
     fi
     [[ -n $bad ]] || return 0

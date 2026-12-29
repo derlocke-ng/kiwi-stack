@@ -9,7 +9,7 @@ export KIWI_STACK_LIB=$PWD/lib.sh KS_QUADLET_DIR=$d KS_PENDING=$d/restart-pendin
 {
     echo '#!/usr/bin/env bash'
     echo 'set -euo pipefail; if [[ $1 == stay ]]; then echo stay; exit; fi'
-    sed -n '/^APPLY_LOCK=/,/^}/p; /^replace_file() {/,/^}/p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^KS_UPDATE_WAITS=/,/^update_verb() {/p' kiwi-stack | sed '$d'
+    sed -n '/^APPLY_LOCK=/,/^}/p; /^[rs][ey][a-z]*_file() {/,/^}/p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^KS_UPDATE_WAITS=/,/^update_verb() {/p' kiwi-stack | sed '$d'
     sed -n '/^update_verb() {/,/^}/p' kiwi-stack
     cat <<'RUN'
 d=${KS_APPLY_LOCK%/*}

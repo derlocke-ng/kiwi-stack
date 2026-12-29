@@ -359,7 +359,7 @@ ks_retire_docker() {
     ks_say "docker runs nothing here: switching it off, its firewall policy would hide the published ports"
     systemctl disable --now docker.socket docker.service 2>/dev/null || true
     if LC_ALL=C ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-        ufw reload
+        ufw reload || ks_warn "ufw did not load its rules again: until it does, Docker's policy may keep the published ports from the network"
     else
         iptables -P FORWARD ACCEPT 2>/dev/null || true
     fi
@@ -625,12 +625,10 @@ for p in sys.argv[2:]:
     start, end = next(spans(port))
     owned = {v6 for lo, hi, protocol, v6 in other
              if start <= hi and end >= lo and (not proto or protocol in ("any", proto))}
+    wanted.add(key)     # ours stays while it is wanted: a rule that bans one address on it must not close SSH or the VPN for all
     if owned:
-        if owned.isdisjoint(ours.get(key, set())):  # an operator changed only the other family
-            wanted.add(key)
         print(":: ufw already has your own rule for %s, leaving that port to you" % p)
         continue
-    wanted.add(key)
     if ours.get(key, set()) != families:      # (IPv6 turned on in ufw later: only that half is missing)
         ufw.set_rule(allow(*key), "both")
 
@@ -846,6 +844,8 @@ ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.servic
     if cmp -s "$f.new" "$f" && sum=$(ks_lan_loaded "$nft") && [[ $sum == "$(cat "$f.loaded" 2>/dev/null)" ]]; then
         rm -f "$f.new"
     else
+        # (on the disk first: with a full one the kernel would have rules that the next start does not)
+        if ! ks_sync "$f.new"; then rm -f "$f.new"; ks_die "The LAN rules could not be written to $f. The previous rules are unchanged."; fi
         if ! "$nft" -c -f "$f.new" || ! "$nft" -f "$f.new"; then
             rm -f "$f.new"
             ks_warn "nft rejected the LAN rules. The previous rules are unchanged."
@@ -1183,11 +1183,23 @@ ks_resolved_restore() {
     rm -f /etc/containers/containers.conf.d/50-kiwi-dns.conf
     [[ -f $KS_RESOLVED_OWN || -f /run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf ]] || return 0
     rm -f "$KS_RESOLVED_OWN" /run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf
-    if systemctl is-active -q systemd-resolved; then systemctl restart systemd-resolved; fi
-    if [[ -e $KS_RESOLVED_STUB && $(readlink "$KS_RESOLV_CONF") == */run/systemd/resolve/resolv.conf ]]; then
-        ln -sf "$KS_RESOLVED_STUB" "$KS_RESOLV_CONF"
-    fi
+    if systemctl is-active -q systemd-resolved; then systemctl restart systemd-resolved; KS_STUB_BACK=1; fi
+    ks_stub_back
 }
+# The host asks the stub listener again once it listens. A Pi-hole that moved to another machine holds port 53 until
+# ks_stack_ready stops it: until then the file with the resolvers themselves stays, and it is looked at again after that.
+KS_STUB_BACK=0
+ks_stub_back() {
+    (( KS_STUB_BACK )) || return 0
+    [[ -e $KS_RESOLVED_STUB && $(readlink "$KS_RESOLV_CONF") == */run/systemd/resolve/resolv.conf ]] || return 0
+    if ! ks_stub_listens; then
+        ss -Hlun 2>/dev/null | grep -E ':53[[:space:]]' >/dev/null && return 0      # (somebody else has the port still)
+        systemctl restart systemd-resolved
+        ks_stub_listens || return 0
+    fi
+    ln -sf "$KS_RESOLVED_STUB" "$KS_RESOLV_CONF"
+}
+ks_stub_listens() { ss -Hlun 2>/dev/null | grep -E '(^|[[:space:]])127\.0\.0\.53(%[^:[:space:]]+)?:53[[:space:]]' >/dev/null; }
 
 ks_stack_dir_is_data() { # DIR   — true when no rendered file lives under it
     local entry
@@ -1331,7 +1343,7 @@ ks_names_resolved() { # systemd-resolved runs here, and programs ask it; install
         sed '2i[ ! -f /run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf ] || exit 0' "$KS_NAMES_UPSTREAM" | ks_write "$KS_NAMES_UPSTREAM" 0755
     fi
     if ks_is_debian && (( ${KS_STACK_NO_RESOLVED_STUB:-0} )) && ! ks_names_in_path; then
-        ks_apt libnss-resolve || return 1
+        ( ks_apt libnss-resolve ) || return 1       # (its ks_die ends this subshell alone: the names stay in /etc/hosts)
     fi
     if ! ks_names_in_path; then
         if (( ! ${KS_STACK_NO_RESOLVED_STUB:-0} )) && [[ -e $KS_RESOLVED_STUB ]] && ! grep -qs '^DNSStubListener=no' /etc/systemd/resolved.conf.d/*.conf; then
@@ -4173,6 +4185,7 @@ ks_stack_apply() {
     ks_stack_stay
     ks_took "kiwi-stack verify"
     ks_stack_ready; ks_took ks_stack_ready
+    ks_stub_back
     ks_stack_leased "$restarted" "${touched[@]}"; ks_took ks_stack_leased
     # (held restarts: a part's own script waits with its container; `kiwi-stack held` runs them after it)
     ks_stack_units_after "$restarted"
@@ -4342,6 +4355,7 @@ ks_stack_parts() {
     if (( restarted )); then ks_stack_verify all; else ks_stack_verify "${touched[@]}"; fi
     ks_stack_stay
     ks_stack_ready
+    ks_stub_back
     ks_stack_leased "$restarted" "${touched[@]}"
     # a part's own script on the machine (its sign-in set-up, its shared folders, a gateway's routes)
     # runs again when something of the stack changed: until 0.9.37 this path left them, and a

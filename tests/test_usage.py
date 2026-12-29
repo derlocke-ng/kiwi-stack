@@ -222,6 +222,27 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         row = next(line for line in USAGE.splitlines() if line.startswith('| `kiwi-stack held'))
         self.assertIn(restarted[0].split()[-1], row.split('`'))
 
+    def test_held_while_the_app_sleeps(self):
+        """It wakes on its new image: while the backup before that is owed, both notes stay, and the next window tries again."""
+        self.stack('podman', 'STACK_SERVICES="kn-app"\n')
+        etc = self.settings.parent
+        self.stub('podman', 'exit 0')
+        self.stub('systemctl', 'echo "$*" >> calls')
+        self.shell('mkdir -p run/kiwi-stack/sleeping kiwi/backup; touch run/kiwi-stack/sleeping/kn-app kiwi/backup/last-success')
+        for works, rc in ((False, 1), (True, 0)):
+            (etc / 'restart-pending').write_text('kn-app\n')
+            (etc / 'backup-pending').write_text('app kn-app\n')
+            self.stub('kiwi/backup.sh', 'exit 0' if works else 'exit 1')
+            self.shell('./kiwi-stack held', rc)
+            self.assertEqual([(etc / name).exists() for name in ('restart-pending', 'backup-pending')], [not works] * 2)
+        self.assertNotIn('restart kn-app', (self.home / 'calls').read_text() if (self.home / 'calls').exists() else '')
+
+    def test_a_filesystem_without_fsync(self):
+        """Some refuse it (EINVAL): the file is written all the same."""
+        self.stack('podman')
+        self.stub('sync', 'echo "sync: error syncing: Invalid argument" >&2; exit 1')
+        self.shell("""eval "$(sed -n '/^replace_file()/,/^}/p; /^sync_file()/,/^}/p' kiwi-stack)"; echo new > a; replace_file a b; grep -qx new b""")
+
     def test_docker_held(self):
         self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web"\n')
         self.stub('systemctl', 'if [[ $1 == restart ]]; then echo "$*" >> calls; fi')
@@ -491,7 +512,7 @@ EOF
         self.assertEqual(backups.read_text(), 'app a db\nnext other\n')
         self.assertFalse((self.home / 'calls').exists())
         self.stub('kiwi/backup.sh', '[[ ! -e /proc/$$/fd/8 ]]')
-        self.stub('sync', 'exit 1')
+        self.stub('sync', 'echo "sync: error syncing: No space left on device" >&2; exit 1')
         self.shell('./kiwi-stack held', 1)
         self.assertEqual(pending.read_text(), 'a\ndb\nother\n')
         self.assertEqual(backups.read_text(), 'app a db\nnext other\n')
@@ -533,7 +554,7 @@ exec /usr/bin/awk "$@"''')
         notes = 'a ref new old date back\nb ref2 new old date kept\n'
         self.shell('mkdir -p var/lib/kiwi-server; echo -n "' + notes + '" > var/lib/kiwi-server/update-went-back')
         for command in ('went_back_drop a', 'note_write a r x y kept why'):
-            self.shell("""eval "$(sed -n '/^replace_file() {/,/^}/p; /^WENT_BACK=/,/^remember_images() {/p' kiwi-stack | sed '$d')"
+            self.shell("""eval "$(sed -n '/^[rs][ey][a-z]*_file() {/,/^}/p; /^WENT_BACK=/,/^remember_images() {/p' kiwi-stack | sed '$d')"
 """ + command, 1)
             self.assertEqual((self.home / 'var/lib/kiwi-server/update-went-back').read_text(), notes)
 
@@ -706,7 +727,7 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             ks_cache_near
             grep -q "cache.site" var/lib/kiwi-stack/cache-near
         ''')
-        self.stub('sync', 'exit 1')
+        self.stub('sync', 'echo "sync: error syncing: No space left on device" >&2; exit 1')
         self.shell('echo old > var/lib/kiwi-stack/cache-near; ./kiwi-stack cache-near', 1)
         self.assertEqual((self.home / 'var/lib/kiwi-stack/cache-near').read_text(), 'old\n')
 
@@ -775,11 +796,14 @@ else touch updated; fi""")
             printf 'ExecStopPost=cat\nExecStopPost=touch done\n' > "$KS_SYSTEMD_DIR/old.service"
             touch "$KS_SYSTEMD_DIR/kiwi-stack.target" "$KS_QUADLET_DIR/foreign.network"
             echo '# kiwi-server stack' | tee "$KS_QUADLET_DIR"/old.{network,container}
-            systemctl() { [[ $1 != is-active ]]; }; chown() { :; }
+            systemctl() { [[ $1 != is-active || $* == *systemd-resolved* ]]; }; chown() { :; }
+            ss() { cat ports; }; echo 'UNCONN 0 0 0.0.0.0:53 0.0.0.0:*' > ports     # (a Pi-hole that is made ready for another machine holds it)
             for f in ks_stack_remember ks_stack_compare ks_stack_note_pending ks_stack_names ks_stack_preflight; do eval "$f() { :; }"; done
             ks_stack_unpack
             [[ -f $KS_RESOLVED_OWN ]]
             ks_resolved_restore
+            [[ ! -e $KS_RESOLVED_OWN && ! $KS_RESOLV_CONF -ef $KS_RESOLVED_STUB ]]
+            echo 'UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*' > ports; ks_stub_back
             [[ -e done && -e $KS_QUADLET_DIR/foreign.network && ! -e $KS_QUADLET_DIR/old.network && ! -e $KS_QUADLET_DIR/old.container ]]
             [[ ! -e $KS_SYSTEMD_DIR/kiwi-stack.target && ! -e $KS_RESOLVED_OWN && $KS_RESOLV_CONF -ef $KS_RESOLVED_STUB ]]
             [[ ! -e run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf && ! -e etc/containers/containers.conf.d/50-kiwi-dns.conf ]]

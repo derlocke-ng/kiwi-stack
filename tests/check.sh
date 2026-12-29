@@ -1129,7 +1129,7 @@ on: " ]]
 [[ $(ab podman 'KS_HOLD_RESTARTS=1; bundle immich:4 "" postgres:19; go >/dev/null; cat "$W/etc/backup-pending"; bundle; go; ls "$W/etc"') == "immich kn-immich kn-immich-db
 paperless kn-paperless kn-paperless-db
 goes on" ]]
-held=$(sed -n '/^replace_file() {/,/^}/p; /^starts_as() {/,/^}$/p; /^backup_held() {/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
+held=$(sed -n '/^[rs][ey][a-z]*_file() {/,/^}/p; /^starts_as() {/,/^}$/p; /^backup_held() {/,/^}$/p; /^held() {$/,/^}$/p' kiwi-stack | sed "s#/etc/kiwi-server#$tmp/ab/etc#g")
 bh() { # RUNTIME [NAME=VALUE...]
     printf 'kn-immich\nkn-nginx\nkn-paperless-db\n' > "$tmp/ab/etc/restart-pending"; [[ -s $tmp/ab/etc/backup-pending ]] || printf 'immich kn-immich kn-immich-db\npaperless kn-paperless kn-paperless-db\n' > "$tmp/ab/etc/backup-pending"
     env "${@:2}" bash -c "set -euo pipefail; $held"'
@@ -1984,7 +1984,7 @@ echo x > "$KS_CONF_BEFORE"; RUNS=true; proxy_start; [[ -e $KS_CONF_BEFORE ]]    
 # the master by name: its address resolved into the config the VPN client reads; 10 says "another address"
 KS_TMP=$tmp bash -c '
 set -euo pipefail
-eval "$(sed -n "/^replace_file() {/,/^}/p; /^vpn_endpoint() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^[rs][ey][a-z]*_file() {/,/^}/p; /^vpn_endpoint() {/,/^}/p" kiwi-stack)"
 STACK_DIR=$KS_TMP/ep; STACK_PREFIX=kn; d=$STACK_DIR/kn-vpn-client; mkdir -p "$d"
 printf "#!/bin/sh\n[ \"\$1\" = master.example ] && echo \"192.0.2.7 STREAM x\" || exit 2\n" > "$KS_TMP/resolver"; chmod 0755 "$KS_TMP/resolver"
 KIWI_STACK_RESOLVER=$KS_TMP/resolver
@@ -2988,7 +2988,7 @@ F=$1; rm -rf "$F"; mkdir -p "$F/tag" "$F/remote" "$F/c" "$F/health" "$F/cfg" "$F
 export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not-updated KS_APPLY_LOCK=$F/apply.lock KS_QUADLET_DIR=$F/quadlets KS_STARTS_LOCK=$F/starts.lock
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
-eval "$(sed -n "/^replace_file() {/,/^}/p; /^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^[rs][ey][a-z]*_file() {/,/^}/p; /^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
 eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
 /usr/local/bin/kiwi-stack() { :; }
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
@@ -3929,8 +3929,9 @@ want="waits for:
 kiwi-stack: kn-app runs without the disk of $D/real/data (LABEL=data), which was mounted after it started: it starts again
 docker rm --stop --force kn-app kn-net
 docker up --detach --remove-orphans kn-web kn-app kn-net"
-got=$(starts STACK_LEASED=kn-app)
-[[ $got == *"--profile kiwi-leased rm --stop --force kn-app"*"--profile kiwi-leased up --detach kn-app"* ]]
+mkdir -p "$D/lease"; echo running > "$D/lease/state-app"        # (only taken down: kiwi-lease knows whether it may run here)
+got=$(starts STACK_LEASED=kn-app KIWI_LEASE_RUN="$D/lease")
+[[ $got == *"--profile kiwi-leased rm --stop --force kn-app"* && $got != *"up --detach kn-app"* && ! -e $D/lease/state-app ]] || { echo "a leased app on what lay under its disk: $got"; exit 1; }
 [[ $(starts) == "$want" ]] || { echo "an app on what lay under its disk:"; diff <(echo "$want") <(starts); exit 1; }
 printf '%s\n' "9 1 254:16 /app /data rw - xfs /dev/vdb rw" > "$D/proc/12/mountinfo"
 # its folder is a link on the disk, to another place there or on the system disk: the container has what is behind it, and runs on.
