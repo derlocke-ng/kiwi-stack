@@ -185,8 +185,13 @@ if [[ ${1:-} == address ]]; then
     # after the role.
     shift
     file=/etc/systemd/network/05-kiwi-lan.network      # sorts before netplan's files in /run: it wins for its card
-    ifc=$(ip -o -4 route show default | awk '{print $5; exit}')
-    [[ -n $ifc ]] || { echo "kiwi-stack: this machine has no default route, so no card to give the address to" >&2; exit 3; }
+    # A phone on a USB cable is a network card too, and brings a default route: it never gets this address. rndis_host and ipheth
+    # are phones alone, cdc_ether and cdc_ncm some USB network cards as well (backlog 411)
+    for ifc in $(ip -o -4 route show default | awk '{print $5}') ''; do
+        driver=$(readlink "${KS_SYS_NET:-/sys/class/net}/$ifc/device/driver") || true; driver=${driver##*/}
+        [[ $driver == rndis_host || $driver == ipheth ]] || break
+    done
+    [[ -n $ifc ]] || { echo "kiwi-stack: this machine has no default route (a phone's does not count), so no card to give the address to" >&2; exit 3; }
     state=$(networkctl status "$ifc" 2>/dev/null || true)      # not piped into grep -q: pipefail would count its early exit
     by=networkd con=kiwi-static was=''                 # (the profile the install media write for a fixed address)
     if ! systemctl is-active --quiet systemd-networkd || [[ $state != *"(configured)"* ]]; then
@@ -226,6 +231,11 @@ if [[ ${1:-} == address ]]; then
             nmcli connection add type ethernet con-name "$con" ifname "$ifc" autoconnect yes >/dev/null
         fi
         nmcli connection modify "$con" ipv4.method manual ipv4.addresses "$want" ipv4.gateway "$gw" ipv4.dns "$*"
+        # The profile of the install media names no card, so that a replaced one gets the address too: any card but a phone's.
+        # In a step of its own: NetworkManager before 1.26 does not know this setting, and has to take the address all the same
+        phones='!rndis_host,!ipheth'
+        for d in cdc_ether cdc_ncm; do [[ $d == "$driver" ]] || phones+=",!$d"; done
+        nmcli connection modify "$con" match.driver "$phones" 2>/dev/null || true
     else
         if [[ -f $file ]]; then old=$(cat "$file"); fi
         {

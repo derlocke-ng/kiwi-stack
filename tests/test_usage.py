@@ -112,6 +112,43 @@ class Usage(unittest.TestCase):
         self.assertEqual(set(managers), set(re.findall(r'systemd-networkd|NetworkManager', row)))
         self.assertIn('address [ADDRESS/PREFIX GATEWAY [DNS...]]', self.shell('./kiwi-stack address bad', 1))
 
+    def test_address_and_a_phone(self):
+        """A phone on a USB cable is a network card with a default route: it never gets the machine's address (backlog 411)"""
+        self.env['KS_SYS_NET'] = str(self.home / 'sys')
+        self.stub('ip', '''case "$*" in
+          *route*) cat routes ;;
+          *addr*) echo "2: eth0 inet 192.168.1.30/24" ;;
+          neigh*) echo "192.168.1.1 lladdr aa:bb:cc:dd:ee:ff" ;;
+        esac''')
+        self.stub('systemctl', '[[ "$*" == *NetworkManager* ]]')
+        self.stub('nmcli', 'echo "$*" >> calls; [[ $* != *match.driver* || ! -e old ]] || exit 2; echo kiwi-static')
+        lan, usb = 'default via 192.168.1.1 dev eth0\n', 'default via 192.168.42.129 dev usb0\n'
+
+        def cards(routes, **driver):
+            shutil.rmtree(self.home / 'sys', ignore_errors=True)
+            for card, name in driver.items():
+                (self.home / 'sys' / card / 'device').mkdir(parents=True)
+                (self.home / 'sys' / card / 'device/driver').symlink_to('../../../bus/drivers/' + name)
+            (self.home / 'routes').write_text(routes)
+            (self.home / 'calls').write_text('')
+
+        def matched():
+            return re.findall(r'^connection modify kiwi-static match.driver (.*)$', (self.home / 'calls').read_text(), re.M)
+        for card, others in (('r8169', '!cdc_ether,!cdc_ncm'), ('cdc_ncm', '!cdc_ether'), ('cdc_ether', '!cdc_ncm')):
+            for phone in ('rndis_host', 'ipheth'):
+                with self.subTest(card=card, phone=phone):
+                    cards(usb + lan, eth0=card, usb0=phone)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,' + others])
+                    self.assertIn('connection up kiwi-static ifname eth0', (self.home / 'calls').read_text())
+        cards(usb, usb0='rndis_host')
+        self.assertIn("a phone's does not count", self.shell('./kiwi-stack address', 3))
+        # a card without a driver of its own (a bridge), and a NetworkManager that does not know the setting: the address all the same
+        cards(lan)
+        self.assertIn('eth0 has 192.168.1.30/24 now', self.shell('touch old; ./kiwi-stack address 192.168.1.30/24 192.168.1.1'))
+        self.assertIn('ipv4.addresses 192.168.1.30/24', (self.home / 'calls').read_text())
+
     def test_reference(self):
         bundle = """KS_VERSION=1 KS_ROLE=master KS_STACK_USER=app KS_STACK_PREFIX=kn KS_STACK_RUNTIME=podman
 KS_STACK_DIR=$PWD/stack KS_STACK_SERVICES=(kn-app) KS_STACK_READY=(kn-spare) KS_STACK_LEASED=(kn-app)
