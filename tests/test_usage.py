@@ -45,12 +45,6 @@ class Usage(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def cut(self, script):
-        # (a process group of its own: kill -9 0 ends the run and nothing else)
-        p = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=self.home, env=self.env, capture_output=True,
-                           timeout=10, start_new_session=True)
-        self.assertEqual(p.returncode, -9, p.stdout + p.stderr)
-
     def stack(self, runtime, extra=''):
         self.settings.write_text(f'STACK_RUNTIME={runtime}\nSTACK_DIR={self.home}\nSTACK_PREFIX=kn\n'
                                  'STACK_SERVICES="kn-app"\nSTACK_UNITS=""\n' + extra)
@@ -324,7 +318,7 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
 
     def test_docker_mirrors(self):
         self.stack('docker')
-        self.stub('systemctl', 'echo "$*" >> calls; [[ ! -e cut ]] || kill -9 0; [[ ! -e refuse ]]')
+        self.stub('systemctl', 'echo "$*" >> calls; [[ ! -e refuse ]]')
         self.stub('dockerd', '[[ $1 == --validate && ! -e invalid ]]')
         self.stub('ip', 'echo "default via 192.168.1.1 dev eth0"')
         self.stub('curl', '''
@@ -388,19 +382,6 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertEqual(daemon.read_text(), '{"debug":false}\n')
         self.assertEqual(calls.read_text().splitlines(), ['reload docker.service'] * 3)
 
-        # A power cut between our file and the note that it is ours: the next runs still take it for ours.
-        daemon.unlink()
-        (self.home / 'refuse').unlink()
-        for near, mirrors in (('touch near', ['https://cache.home', 'https://mirror.home:5000']), ('rm near', ['https://mirror.home:5000'])):
-            self.cut('touch cut; %s; %s' % (near, apply))
-            self.assertEqual(json.loads(daemon.read_text()), {'registry-mirrors': mirrors})
-        (self.home / 'cut').unlink()
-        self.shell('touch near; ' + apply)
-        self.assertIn('cache.home', daemon.read_text())
-        self.shell(apply.replace('cache.home mirror.home:5000', ''))
-        self.assertFalse(daemon.exists())
-        self.assertEqual([p.name for p in self.home.rglob('*docker-daemon.json*')], [])
-
     def test_docker_preflight(self):
         self.stub('docker', '''
             if [[ $1 == image ]]; then [[ $* == "image inspect nginx:1" && ! -e missing ]]; exit; fi
@@ -458,6 +439,11 @@ EOF
         self.assertIn('--add-host app.home:10.1.0.5 --entrypoint sh nginx:1 -c nginx -t\na.example\nbad', calls.read_text())
         self.assertEqual((self.home / 'stack/kn-nginx/nginx.conf').read_text(), 'good\n')
         self.assertFalse(list((self.home / 'run').iterdir()))
+        # no room for the copy: the apply goes on, and nothing of the keys stays behind
+        self.stub('cp', 'exit 1')
+        self.assertIn('no room', self.shell(check))
+        self.assertFalse(list((self.home / 'run').iterdir()))
+        (self.home / 'cp').unlink()
         self.shell('echo good > bundle/kn-nginx/nginx.conf; rm calls; ' + check)
         self.assertFalse(calls.exists())
         self.shell('echo better > bundle/kn-nginx/nginx.conf; ' + check)

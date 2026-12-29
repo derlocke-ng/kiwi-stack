@@ -96,26 +96,22 @@ if [[ ${1:-} == cache-near ]]; then
     docker_mirrors() (
         # daemon.json has no room for a comment saying who wrote it. Keep the exact copy we wrote.
         # Even one edit makes it somebody else's. A link, including a dangling one, is never ours.
-        # (.next: the copy of what is being put there, so that a power cut in between makes it nobody else's)
         local file=/etc/docker/daemon.json ours=${full%/*}/docker-daemon.json mirror list='' tmp json
-        local next=$ours.next
         while read -r mirror; do
             [[ $mirror != cache.* || " ${not_here[*]} " != *" ${mirror%%:*} "* ]] || continue
             list+="${list:+, }\"https://$mirror\""
         done < <(sed -n 's/^# docker\.io //p' "$full" 2>/dev/null)
-        [[ -n $list || -f $ours || -f $next ]] || return 0
+        [[ -n $list || -f $ours ]] || return 0
         # The system's updates may be asking at the same time.
         exec 7<"${full%/*}"
         flock 7 || return 1
         json='{"registry-mirrors":['"$list"']}'
-        copy() { [[ -f $file && ! -L $file && -f $1 && ! -L $1 && ! $file -ef $1 ]] && cmp -s "$file" "$1"; }
-        unchanged() { copy "$ours" || copy "$next"; }
-        if [[ -L $ours || -L $next || -L $file ]] || { [[ -e $file ]] && ! unchanged; }; then
+        unchanged() { [[ -f $file && ! -L $file && -f $ours && ! -L $ours && ! $file -ef $ours ]] && cmp -s "$file" "$ours"; }
+        if [[ -L $ours || -L $file ]] || { [[ -e $file ]] && ! unchanged; }; then
             echo "kiwi-stack: $file is not ours. Set the docker.io mirror there yourself." >&2
             return 0
         fi
-        if copy "$next"; then replace_file "$next" "$ours" || return 1; fi
-        if [[ ! -e $file ]]; then rm -f "$ours" "$next"; [[ -n $list ]] || return 0; fi
+        if [[ ! -e $file ]]; then rm -f "$ours"; [[ -n $list ]] || return 0; fi
         mkdir -p "${file%/*}"
         tmp=$(mktemp "$file.XXXXXX")
         trap 'rm -f "$tmp"' EXIT
@@ -125,21 +121,19 @@ if [[ ${1:-} == cache-near ]]; then
             echo "kiwi-stack: Docker could not validate $file. Check the mirror address." >&2
             return 0
         fi
-        if ! { put "$next" "$json" && sync_file "$tmp"; }; then return 1; fi
+        sync_file "$tmp" || return 1        # (a power cut must not leave an empty one: Docker would not start)
         if [[ ! -e $file ]]; then
             ln -T "$tmp" "$file"
         elif unchanged; then
             mv -T "$tmp" "$file"
         else echo "kiwi-stack: $file changed. Check its mirror settings." >&2; return 0; fi
-        sync_file "${file%/*}"
         if ! systemctl reload docker.service; then
             echo "kiwi-stack: Docker could not reload $file. Check journalctl -u docker." >&2
             [[ ! -L $file ]] && cmp -s "$file" <(printf '%s\n' "$json") || return 0
             if [[ -f $ours ]]; then cp "$ours" "$tmp" && mv -T "$tmp" "$file"
             else rm -f "$file"; fi
-            rm -f "$next"
-        elif [[ -n $list ]]; then replace_file "$next" "$ours"
-        elif [[ ! -L $file ]] && cmp -s "$file" <(printf '%s\n' "$json"); then rm -f "$file" "$ours" "$next"; fi
+        elif [[ -n $list ]]; then put "$ours" "$json"
+        elif [[ ! -L $file ]] && cmp -s "$file" <(printf '%s\n' "$json"); then rm -f "$file" "$ours"; fi
     )
     if [[ -f $hosts_file ]]; then       # (before the network's own names: the first line counts)
         rest=$(sed "/^${begin}\$/,/^${end}\$/d" "$hosts_file")

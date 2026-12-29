@@ -681,8 +681,7 @@ for file in files:
             failed(file.name + " PublishPort=" + spec, e)
             unknown_bindings = True
             continue
-        # (an address the machine has, vpn-server.public_ip for one, is as open as every address: only DNAT leads there)
-        public = not bind or not bind.is_loopback
+        public = not bind or bind.is_unspecified
         targets = [net for net in nets if not bind or bind.version == net.version]
         if not targets:
             if any((proto or "tcp") in protocols and outer.start < numbers.stop and numbers.start < outer.stop
@@ -914,7 +913,7 @@ if networks and previous:
                 continue
             nets = {n for name in app.get("Networks") or [] for n in networks.get(name, ())}
             for port in app.get("Ports") or []:
-                if port["host_ip"] and ip_address(port["host_ip"]).is_loopback:
+                if port["host_ip"] and not ip_address(port["host_ip"]).is_unspecified:
                     continue
                 proto = port["protocol"]
                 for offset in range(port["range"]):
@@ -2648,8 +2647,9 @@ ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked;
             args+=(--tmpfs "$dst")
         elif [[ $KS_STACK_RUNTIME == docker && $dst == /etc/nginx/acme ]]; then
             # start.sh puts a stand-in there for a public name without a certificate: in a copy
-            mkdir -p "$tmp/acme" || return 1
-            if [[ -d $src ]]; then cp -a "$src/." "$tmp/acme/" || return 1; fi
+            if ! { mkdir -p "$tmp/acme" && { [[ ! -d $src ]] || cp -a "$src/." "$tmp/acme/"; }; }; then
+                rm -rf "$tmp"; ks_warn "$svc could not be asked about its new settings: no room for a copy of its certificates"; return 0
+            fi
             args+=(-v "$tmp/acme:$dst")
         elif [[ $src == "$dd"/* ]] && ks_has_file "stack/$rel"; then
             mkdir -p "$tmp/new/$(dirname "$rel")"
