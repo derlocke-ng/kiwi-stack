@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.4 — ufw with Podman
+
+- ufw with Podman: the containers reach their DNS and the Internet, and the ports the stack opens are open. Until now a switch from Docker to Podman with ufw on left the apps without a network.
+- ufw keeps your own rules: a ban or a limit you made stays, a rule you edited is yours, and an apply without a change writes nothing.
+- A switch between Docker and Podman takes the other one's rules away.
+
 ## 0.11.3 — Docker does what Podman does
 
 - Docker: an apply during a backup waits until the backup is done with an app's files. Until now it stopped and started every container, which also ended the backup.
