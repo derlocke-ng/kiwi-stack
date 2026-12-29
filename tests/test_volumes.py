@@ -17,6 +17,7 @@ with tempfile.TemporaryDirectory() as d:
     # (a container on a machine with SELinux shows its files' labels among the xattrs, and takes none)
     (Path(d) / "a").write_text("")
     XATTRS = not subprocess.run(["cp", "--preserve=xattr", d + "/a", d + "/b"], stderr=subprocess.DEVNULL).returncode
+AWK = shutil.which("mawk") or "awk"     # (Debian's, which takes less than the other)
 RUNTIME = r"""#!/bin/bash
 # docker, podman. ME.known/NAME: a volume (what is in it: driver and number of options). ME.mounts: container, state, type, name, folder
 me=${0##*/} root=$(cat "$T/${0##*/}.root") last=${!#}
@@ -103,7 +104,7 @@ class Volumes(unittest.TestCase):
             (t / d).mkdir(parents=True)
         for tool in TOOLS:
             if shutil.which(tool):
-                (t / "bin" / tool).symlink_to(shutil.which(tool))
+                (t / "bin" / tool).symlink_to(shutil.which(AWK if tool == "awk" else tool))
         if not XATTRS:
             (t / "bin/cp").unlink()
             (t / "bin/cp").write_text('#!/bin/bash\nexec %s "${@/,xattr/}"\n' % shutil.which("cp"))

@@ -3381,7 +3381,7 @@ ks_compose_volumes() { # PROJECT, the compose file on stdin. NAME: the volume's 
             if (v !~ /^[A-Za-z0-9][A-Za-z0-9_.-]*:\//) { unknown(svc); next }
             sub(/:.*/, "", v); use[++n] = svc; key[n] = v
         }
-        top == "volumes:" && /^  [^ ]/ { vol = plain(substr($1, 1, length($1) - 1)); there[vol] = 1; if ($1 !~ /:$/ || NF > 1 && $2 !~ /^({}|null|~)$/) odd[vol] = 1; next }
+        top == "volumes:" && /^  [^ ]/ { vol = plain(substr($1, 1, length($1) - 1)); there[vol] = 1; if ($1 !~ /:$/ || NF > 1 && $2 != "{}" && $2 != "null") odd[vol] = 1; next }
         top == "volumes:" && /^    name: / && NF == 2 { name[vol] = plain($2); next }
         top == "volumes:" { odd[vol] = 1 }
         END { for (i = 1; i <= n; i++) {
