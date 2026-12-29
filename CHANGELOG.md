@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.11.3 — Docker does what Podman does
+
+- Docker: an apply during a backup waits until the backup is done with an app's files. Until now it stopped and started every container, which also ended the backup.
+- Podman: an app whose health check runs seldom is asked again while it starts. An apply waited minutes for it.
+- A ban of one address in ufw no longer counts as a rule of your own that closes the port for everybody, and what your own rules say stays.
+- Held restarts, LAN rules, backups and names: repairs from two reviews of the whole program. On Docker the same commands now do the same as on Podman.
+- A filesystem without fsync stops nothing, and an app that sleeps keeps the backup it still owes.
+
 ## 0.11.2 — searches read to the end
 
 - What a program prints is read to its end before it is searched. On a busy machine an address, a package or a container that was there could count as missing now and then.
