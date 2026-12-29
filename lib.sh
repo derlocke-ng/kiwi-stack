@@ -581,6 +581,7 @@ ks_ufw_ports() {
     # A separate "ufw allow" after looking could replace a deny that arrived in between.
     LC_ALL=C /usr/bin/python3 -I - "kiwi-stack $tag" "${ports[*]}" "$dns" "$KS_QUADLET_DIR" "${quadlets[@]}" <<'KIWI_UFW'
 from collections import defaultdict
+from hashlib import sha256
 import gettext
 from ipaddress import ip_address, ip_network
 from itertools import groupby
@@ -597,31 +598,47 @@ sys.argv[0] = sys.executable  # ufw checks the caller's file permissions. The sc
 tag = hex_encode(sys.argv[1])
 entries, dns, folder = sys.argv[2:5]
 warnings = set()
+incomplete = False
+anywhere = ("0.0.0.0/0", "::/0")
+
+def failed(what, error):
+    global incomplete
+    incomplete = True
+    warnings.add(f"{what} ({error})")
 
 def values(file, key):
     return [s.split("=", 1)[1].strip() for s in file.read_text().splitlines() if s.startswith(key + "=")]
 
-# Ask only for networks of this bundle. A new or changed network does not exist until its unit runs.
-files = [Path(folder, q) for q in sys.argv[5:]]
-networks = {}
-gateways = {}
-for file in files:
-    if file.suffix != ".network":
-        continue
-    name = (values(file, "NetworkName") or ["systemd-" + file.stem])[-1]
-    inspect = ["podman", "network", "inspect", name]
-    result = subprocess.run(inspect, capture_output=True)
+def inspect(file, name):
+    command = ["podman", "network", "inspect", name]
+    result = subprocess.run(command, capture_output=True)
     if result.returncode:
-        subprocess.run(["systemctl", "start", file.stem + "-network.service"], check=True)
-        result = subprocess.run(inspect, stdout=subprocess.PIPE, check=True)
-    networks[name] = networks[file.name] = []
+        # A new network does not exist until its unit runs.
+        subprocess.run(["systemctl", "start", file.stem + "-network.service"], capture_output=True, check=True)
+        result = subprocess.run(command, capture_output=True, check=True)
+    found = {}
     for item in json.loads(result.stdout)[0]["subnets"]:
         net = ip_network(item["subnet"])
         gateway = ip_address(item["gateway"])
         if not net.prefixlen or gateway not in net:
-            raise ValueError("invalid podman subnet or gateway for " + name)
-        networks[name].append(net)
-        gateways[net] = str(gateway)
+            raise ValueError("invalid subnet or gateway")
+        found[net] = str(gateway)
+    if not found:
+        raise ValueError("no subnets")
+    return found
+
+files = [Path(folder, q) for q in sys.argv[5:]]
+networks = {}
+gateways = {}
+for file in files:
+    if file.suffix == ".network":
+        try:
+            name = (values(file, "NetworkName") or ["systemd-" + file.stem])[-1]
+            found = inspect(file, name)
+            networks[name] = networks[file.name] = found
+            gateways.update(found)
+        except Exception as e:
+            failed(file.name, e)
 
 def span(text):
     ends = text.replace("-", ":").split(":")
@@ -631,93 +648,240 @@ def span(text):
     return range(lo, hi + 1)
 
 # Quadlets keep the mapping even for a sleeping app. After DNAT ufw sees only the inside port.
+requested = {}
+for p in entries.split():
+    port, _, proto = p.partition("/")
+    requested[p] = span(port), (proto,) if proto else ("tcp", "udp")
+bare = {int(p) for p in requested if "/" not in p}
 published = defaultdict(set)
 for file in files:
     if file.suffix != ".container" or not networks:
         continue
-    nets = {n for ref in values(file, "Network") for n in networks.get(ref.split(":")[0], [])}
-    for spec in values(file, "PublishPort"):
-        mapping, _, proto = spec.partition("/")
+    try:
+        nets = {n for ref in values(file, "Network") for n in networks.get(ref.split(":")[0], [])}
+        specs = values(file, "PublishPort")
+    except Exception as e:
+        failed(file.name, e)
+        continue
+    for spec in specs:
         try:
+            mapping, _, proto = spec.partition("/")
             outside, _, inside = mapping.rpartition(":")
             address, _, host = outside.rpartition(":")
             bind = ip_address(address.strip("[]")) if address else None
             outer, inner = span(host), span(inside)
             if len(outer) != len(inner) or proto not in ("", "tcp", "udp"):
-                raise ValueError()
-        except ValueError:
-            warnings.add("cannot match PublishPort=" + spec + " to a stack network")
+                raise ValueError("unsupported port mapping")
+        except Exception as e:
+            failed(file.name + " PublishPort=" + spec, e)
             continue
-        if not nets:
-            warnings.add("cannot match PublishPort=" + spec + " to a stack network")
-        elif bind and not bind.is_unspecified:
-            warnings.add("cannot match a specific host address after port forwarding")
+        targets = [net for net in nets if not bind or bind.version == net.version]
+        if not targets:
+            if any((proto or "tcp") in protocols and outer.start < numbers.stop and numbers.start < outer.stop
+                   for numbers, protocols in requested.values()):
+                warnings.add("cannot match PublishPort=" + spec + " to a stack network")
+            continue
         for src, dst in zip(outer, inner):
-            targets = published[src, proto or "tcp"]
-            for net in nets:
-                if not bind or bind.version == net.version:
-                    targets.add((net, dst, not bind or bind.is_unspecified))
+            for net in targets:
+                published[src, proto or "tcp"].add((net, dst, not bind or bind.is_unspecified))
 
-lock = create_lock()
-backend = UFWFrontend(False).backend
-families = (False, True) if backend.use_ipv6() else (False,)
-anywhere = ("any", "0.0.0.0/0", "::/0")
-rules = [r for r in backend.get_rules() if r.v6 in families]
-ours, other = [], []
-for r in rules:
-    # A person can change an incoming allow into a deny and leave its comment in place.
-    if r.comment == tag and r.direction == "in" and (r.forward or r.action == "allow"):
-        ours.append(r)
-    else:
-        other.append(r)
+try:
+    lock = create_lock()
+    backend = UFWFrontend(False).backend
+    enabled = families = (False, True) if backend.use_ipv6() else (False,)
+    rules = backend.get_rules()
+except Exception as e:
+    print(f"warning: ufw: cannot read the firewall ({e})", file=sys.stderr)
+    sys.exit(0)
 
-def restriction(r):
-    return r.action in ("deny", "reject", "limit") and r.src not in anywhere
+# ufw matches all these fields. Include them in the mark so an edit, even to another
+# perfectly ordinary port or to a copied ban, hands the rule over to the owner.
+def mark(r):
+    fields = (r.v6, r.direction, r.forward, r.action, r.protocol, r.src, r.sport, r.dst, r.dport,
+              r.interface_in, r.interface_out, r.sapp, r.dapp, r.logtype)
+    return tag + hex_encode(" " + sha256(repr(fields).encode()).hexdigest()[:16])
 
-def matches(r, numbers, proto):
-    if r.forward or r.direction != "in" or proto != "any" and r.protocol not in ("any", proto):
+def managed(r):
+    if r.comment != tag:
+        return r.comment == mark(r)
+    # Older rules have only a machine id. Recognise just the original plain allows.
+    if (r.action != "allow" or r.direction != "in" or r.sport != "any" or "," in r.dport or r.interface_in or r.interface_out
+            or r.sapp or r.dapp or r.logtype or r.protocol not in ("tcp", "udp", "any")):
         return False
-    if r.dport == "any":
-        return restriction(r) or r.action in ("deny", "reject") and r.sport == "any"
-    return any(s.start < numbers.stop and numbers.start < s.stop for s in map(span, r.dport.split(",")))
+    if r.forward:
+        return (r.src in anywhere and "/" in r.dst and r.dst not in anywhere and r.dport != "any"
+                or r.dst in anywhere and "/" in r.src and r.src not in anywhere and r.dport == "any")
+    return (r.src in anywhere and r.dst in anywhere and r.dport != "any"
+            or r.dport in ("53", "5533") and "/" in r.src and r.src not in anywhere
+            and "/" not in r.dst and ip_address(r.dst) in ip_network(r.src))
 
-def marked(v6, proto, port, action="allow", **kwargs):
-    rule = UFWRule(action, proto, port, comment=tag, **kwargs)
-    rule.set_v6(v6)
-    return rule
+ours, other = [], []
+ranges = {}
+sources = {}
+# ufw skips malformed tuples on read but rewrites the entire family on any
+# change. Do not let a subsequent write erase a rule its reader skipped.
+for v6 in families:
+    try:
+        if hasattr(backend, "files"):
+            with open(backend.files["rules6" if v6 else "rules"]) as stream:
+                count = sum(line.startswith("### tuple ###") for line in stream)
+            if count != sum(r.v6 == v6 for r in rules):
+                raise ValueError("ufw skipped a rule")
+    except Exception as e:
+        failed("cannot safely rewrite IPv6" if v6 else "cannot safely rewrite IPv4", e)
+        families = tuple(f for f in families if f != v6)
 
-wanted = []
+for r in rules:
+    try:
+        # A family unsafe to rewrite can still contain the owner's policy for the other one.
+        if r.v6 in enabled:
+            ranges[id(r)] = [] if r.dport == "any" else list(map(span, r.dport.split(",")))
+            if r.forward and r.dport == "any":
+                sources[id(r)] = ip_network(r.src, strict=False)
+            (ours if managed(r) else other).append(r)
+    except Exception as e:
+        failed("cannot read a rule", e)
+
+def covers(r, number, proto):
+    return r.protocol in ("any", proto) and (r.dport == "any" or any(number in s for s in ranges[id(r)]))
+
+def ban(r):
+    return r.action in ("deny", "reject") and r.src not in anywhere
+
+def closes(r, number, v6):
+    return (r.v6 == v6 and r.action in ("deny", "reject") and r.dport == str(number)
+            and r.src in anywhere and r.dst in anywhere and r.sport == "any" and not r.interface_in
+            and not r.interface_out and (r.protocol == "any" or number not in bare))
+
+def change(rule):
+    global backend
+    if rule.remove:
+        family = [r for r in backend.get_rules() if r.v6 == rule.v6]
+        position = next((i for i, r in enumerate(family, 1) if rule.match(r) == 0), 0)
+        if not position:
+            return
+    try:
+        backend.set_rule(rule)
+    except Exception:
+        # set_rule updates its in-memory list before writing, and the file
+        # before reloading. Reopen under the same lock before doing more work.
+        backend = UFWFrontend(False).backend
+        if rule.remove:
+            family = [r for r in backend.get_rules() if r.v6 == rule.v6]
+            if not any(rule.match(r) <= 0 for r in family):
+                rule.remove = False
+                rule.position = position if position <= len(family) else 0
+                backend.set_rule(rule)
+        raise
+
+keep = set()
+def ensure(v6, proto, port, action="allow", interface="", **kwargs):
+    try:
+        rule = UFWRule(action, proto, port, **kwargs)
+        rule.set_v6(v6)
+        rule.interface_in = interface
+        rule.comment = mark(rule)
+        # Match even a different comment or action. ufw would replace that rule.
+        for old in ours:
+            if rule.match(old) <= 0 and old.action == action:
+                keep.add(id(old))
+                return True
+        current = [r for r in backend.get_rules() if r.v6 == v6]
+        for r in current:
+            if rule.match(r) <= 0:
+                if action != "allow" and action != r.action:
+                    raise ValueError("conflicting route rule")
+                return True
+        if action != "allow":
+            rule.position = next((i for i, r in enumerate(current, 1)
+                                  if r.forward and r.action == "allow" and managed(r)), 0)
+        change(rule)
+        if not any(rule.match(r) == 0 for r in backend.get_rules()):
+            raise ValueError("ufw skipped the rule")
+        return True
+    except Exception as e:
+        failed(f"cannot {action} {port}/{proto} on {kwargs.get('dst', anywhere[v6])}", e)
+        return False
+
+# Aardvark reads containers.conf when it starts. Keep both ports during a
+# transition and retire the old one only after seeing the new listener.
+listeners = defaultdict(set)
+if gateways:
+    try:
+        for line in subprocess.check_output(["ss", "-Hlunp"], text=True, stderr=subprocess.PIPE).splitlines():
+            if "aardvark-dns" in line:
+                address, _, port = line.split()[3].rpartition(":")
+                if port in ("53", "5533"):
+                    listeners[address.strip("[]").split("%")[0]].add(port)
+    except Exception as e:
+        failed("cannot check aardvark-dns", e)
+
 for net, gateway in gateways.items():
     v6 = net.version == 6
-    if v6 in families:
-        for proto in ("udp", "tcp"):
-            wanted.append(marked(v6, proto, dns, src=str(net), dst=gateway))
-        wanted.append(marked(v6, "any", "any", src=str(net), forward=True))
+    if v6 not in families:
+        continue
+    live = listeners[gateway]
+    for r in ours:
+        if not r.forward and r.src == str(net) and r.dst == gateway and (dns not in live or r.dport in live):
+            keep.add(id(r))
+    for proto in ("udp", "tcp"):
+        for port in sorted(live | {dns}):
+            if not any(not r.forward and r.direction == "in" and r.v6 == v6 and r.dst == gateway
+                       and covers(r, int(port), proto) for r in other):
+                ensure(v6, proto, port, src=str(net), dst=gateway)
+    if any(r.forward and r.dport == "any" and r.src not in anywhere
+           and sources[id(r)].overlaps(net) for r in other):
+        keep.update(id(r) for r in ours if r.forward and r.src == str(net) and r.dport == "any")
+    else:
+        ensure(v6, "any", "any", src=str(net), forward=True)
 
+def runs(numbers):
+    for _, run in groupby(enumerate(sorted(numbers)), lambda pair: pair[1] - pair[0]):
+        ports = [n for i, n in run]
+        yield str(ports[0]) if len(ports) == 1 else "%d:%d" % (ports[0], ports[-1])
+
+# A bare port means both protocols. A private UDP binding says nothing about TCP,
+# and a binding for one number in a range says nothing about its neighbours.
 opened = set()
-move = []
-for p in dict.fromkeys(entries.split()):
-    port, _, proto = p.partition("/")
-    numbers = span(port)
-    owners = [r for r in other if matches(r, numbers, proto or "any")]
-    owned = [r for r in owners if not restriction(r)]
+incoming = [r for r in other if not r.forward and r.direction == "in"]
+def owners(n, proto):
+    return [r for r in incoming if covers(r, n, proto) and (r.dport != "any" or r.action != "allow")]
+
+for p, (numbers, protocols) in requested.items():
+    allowed = defaultdict(set)
+    owned = False
+    for n in numbers:
+        policies = {proto: owners(n, proto) for proto in protocols}
+        private = any(not ban(r) for policy in policies.values() for r in policy)
+        owned |= private
+        for proto in protocols:
+            key = n, proto
+            bindings = published.get(key)
+            if bindings:
+                opened.add(key)
+                if any(not public for _, _, public in bindings):
+                    warnings.add(f"check the specific host address for {n}/{proto}")
+            policy = policies[proto]
+            for v6 in families:
+                old = [r for r in ours if not r.forward and r.v6 == v6 and r.src in anywhere and covers(r, n, proto)]
+                if private or policy and not any(r.v6 == v6 for r in policy):
+                    if not any(closes(r, n, v6) for r in policy):
+                        keep.update(map(id, old))
+                    continue
+                if bindings and not any(public and (net.version == 6) == v6 for net, _, public in bindings):
+                    continue
+                if old and any(r.v6 == v6 and rules.index(r) > rules.index(old[0]) for r in policy):
+                    warnings.add(f"put your ban before the existing allow for {n}/{proto}")
+                allowed[v6, proto].add(n)
     if owned:
         print(":: ufw already has your own rule for %s, leaving that port to you" % p)
-    bindings = [key for key in published if key[0] in numbers and (not proto or key[1] == proto)]
-    opened.update(bindings)
     for v6 in families:
-        # Never turn a private publication into an allow on every address of the host.
-        if any(not any(public and net.version == (6 if v6 else 4) for net, _, public in published[key])
-               for key in bindings):
-            continue
-        rule = marked(v6, proto or "any", port)
-        old = next((r for r in ours if rule.match(r) == 0), None)
-        if owned and (not old or any(r.v6 == v6 and r.action in ("deny", "reject") for r in owned)):
-            continue
-        wanted.append(rule)
-        # A ban appended since the last apply must win too. Only our allow can move.
-        if old and any(r.v6 == v6 and restriction(r) and rules.index(r) > rules.index(old) for r in owners):
-            move.append(old)
+        if allowed[v6, "tcp"] and allowed[v6, "udp"]:
+            ensure(v6, "any", p)
+        else:
+            for proto in ("tcp", "udp"):
+                for part in runs(allowed[v6, proto]):
+                    ensure(v6, proto, part)
 
 # Several host ports can become the same port on the bridge. Only copy a decision that holds for all of them.
 routes = defaultdict(set)
@@ -727,62 +891,76 @@ for key, targets in published.items():
         if (net.version == 6) in families:
             routes[net, proto, inside].add(number if public and key in opened else None)
 
+def route_policy(net, proto, inside, hosts):
+    if None in hosts:
+        return "private and public ports share a destination"
+    v6 = net.version == 6
+    for r in other:
+        if not r.forward or not covers(r, inside, proto):
+            continue
+        if r.v6 != v6 and r.dport != "any":
+            return "your route rule is for the other address family"
+        if r.v6 == v6 and ip_network(r.dst, strict=False).overlaps(net):
+            return "your route rule already covers it"
+    bans = set()
+    for n in hosts:
+        policy = owners(n, proto)
+        if any(r.action == "limit" for r in policy):
+            return "set the rate limit by hand"
+        local = [r for r in policy if r.v6 == v6]
+        if policy and not local or (any(not ban(r) for r in policy) and all(ban(r) for r in local)):
+            return "your rule is for the other address family"
+        for r in local:
+            if r.dst not in anywhere or not all(covers(r, h, proto) for h in hosts):
+                return "cannot distinguish original destinations"
+            if ban(r):
+                bans.add((r.action, r.src, r.sport, r.interface_in))
+            elif r.action != "allow" or r.src not in anywhere or r.interface_in or r.sport != "any":
+                return "your incoming rule restricts it"
+    return bans
+
 groups = defaultdict(set)
 for (net, proto, inside), hosts in routes.items():
-    v6 = net.version == 6
-    if None in hosts:
-        if len(hosts) > 1:
-            warnings.add("a private and a public port share the same forwarded port")
+    if hosts == {None}:
         continue
-    bans = []
-    for r in other:
-        if r.v6 != v6:
+    try:
+        v6 = net.version == 6
+        if None not in hosts and all(any(closes(r, n, v6) for r in owners(n, proto)) for n in hosts):
             continue
-        hits = [n for n in hosts if matches(r, range(n, n + 1), proto)]
-        if not hits:
+        policy = route_policy(net, proto, inside, hosts)
+        if isinstance(policy, str):
+            warnings.add(f"allow only the intended traffic to {inside}/{proto} on {net} by hand ({policy})")
+            keep.update(id(r) for r in ours if r.forward and r.dst == str(net) and covers(r, inside, proto))
             continue
-        if r.dst not in anywhere or len(hits) != len(hosts):
-            warnings.add("cannot distinguish original destinations after port forwarding")
-            break
-        if restriction(r):
-            bans.append((r.action, r.src, r.sport, r.interface_in))
-        elif r.action != "allow" or r.src not in anywhere or r.interface_in or r.sport != "any":
-            break
-    else:
-        for ban in bans + [("allow", "any", "any", "")]:
-            groups[net, proto, ban].add(inside)
+        for ban_spec in policy | {None}:
+            groups[net, proto, ban_spec].add(inside)
+    except Exception as e:
+        failed(f"{inside}/{proto} on {net}", e)
 
-# Keep consecutive ports together, even for a ban that covers just part of a published range.
-for (net, proto, (action, src, sport, interface)), numbers in groups.items():
-    for _, run in groupby(enumerate(sorted(numbers)), lambda pair: pair[1] - pair[0]):
-        ports = [n for i, n in run]
-        port = str(ports[0]) if len(ports) == 1 else "%d:%d" % (ports[0], ports[-1])
-        rule = marked(net.version == 6, proto, port, action, forward=True, src=src, dst=str(net), sport=sport)
-        rule.interface_in = interface
-        wanted.append(rule)
+# Install bans first. If one fails, no new allow depending on it may follow.
+for (net, proto, spec), numbers in groups.items():
+    if spec:
+        action, src, sport, interface = spec
+        for part in runs(numbers):
+            if not ensure(net.version == 6, proto, part, action, interface, forward=True, src=src, dst=str(net), sport=sport):
+                groups[net, proto, None].difference_update(span(part))
+for (net, proto, spec), numbers in groups.items():
+    if not spec:
+        for part in runs(numbers):
+            ensure(net.version == 6, proto, part, forward=True, dst=str(net))
 
-# ufw replaces a rule with the same match even when the action or comment differs.
-# Delete by the whole rule (including the mark), never by a number that might now mean another rule.
-for old in ours:
-    if old in move or not any(old.match(r) == 0 for r in wanted):
-        old.remove = True
-        backend.set_rule(old)
-for rule in sorted(wanted, key=lambda r: r.action == "allow"):
-    current = [r for r in backend.get_rules() if r.v6 == rule.v6]
-    collision = next((r for r in current if rule.match(r) <= 0), None)
-    if collision:
-        if rule.action != "allow" and rule.action != collision.action:
-            warnings.add("a route rule already decides a forwarded ban")
-        continue
-    if rule.action != "allow":
-        # A ban may have arrived after the last apply. Insert it before our first route allow in this family.
-        rule.position = next((i for i, r in enumerate(current, 1)
-                              if r.forward and r.action == "allow" and r.comment == tag), 0)
-    backend.set_rule(rule)
-    if rule.action == "limit" and not any(rule.match(r) == 0 for r in backend.get_rules()):
-        warnings.add("rate limiting is unavailable for forwarded traffic")
+# Never delete to move an allow. If any input or replacement was missing
+# we cannot safely tell which of the previous rules have become obsolete.
+if not incomplete:
+    for old in sorted(ours, key=lambda r: r.action != "allow"):
+        try:
+            if id(old) not in keep and (old.action == "allow" or not incomplete):
+                old.remove = True
+                change(old)
+        except Exception as e:
+            failed("cannot remove an obsolete rule", e)
 if warnings:
-    print("warning: ufw: " + ", ".join(sorted(warnings)) + ". Check the route rules.", file=sys.stderr)
+    print("warning: ufw: " + ", ".join(sorted(warnings)) + ". Check the rules with ufw show added.", file=sys.stderr)
 KIWI_UFW
 }
 ks_firewall_open() { # PORT/PROTO...

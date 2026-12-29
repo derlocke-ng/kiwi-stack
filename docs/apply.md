@@ -85,18 +85,28 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
 
 kiwi-stack leaves ufw off if you have it off. It leaves your defaults and
 your rules alone. Each rule it adds carries a `kiwi-stack` comment with
-this machine's mark. ufw keeps those rules across reloads and reboots.
-An apply removes marked rules that the stack no longer needs, including
-Podman's network rules when you switch to Docker. A stop is temporary.
+this machine's mark. New comments also identify the contents of the rule.
+If you edit the rule, it becomes yours even if you keep the comment.
 
-An allow of your own for a port, even for one address or only IPv6,
-still leaves that port to you. A deny or reject from anywhere keeps it
-closed. A deny, reject or limit for one address or subnet goes before
-kiwi-stack's allow so everyone else can still use the port.
+ufw keeps the rules across reloads and reboots. An apply removes rules
+the stack no longer needs, including Podman's network rules when you
+switch to Docker. A stop is temporary. If an apply cannot read a network,
+a container or a rule, it warns and leaves the old rules in place.
+An unchanged apply writes nothing to ufw.
+
+If you allow a port only from one address or in one address family,
+kiwi-stack leaves that port to you in both families. It keeps existing
+allows unless you deny or reject the exact port from anywhere. A deny on
+one interface, for one address or for all ports leaves those allows in
+place. Put a ban before the allow it should override. If you add a ban
+after an existing host allow, the apply warns and leaves the order alone.
 
 On Podman, containers on each stack network can ask their gateway for
 DNS and make connections out. The DNS rules use TCP and UDP port 53,
-or 5533 when kiwi-stack moved Podman's resolver to make room for Pi-hole.
+or 5533 when kiwi-stack moves Podman's resolver to make room for Pi-hole.
+After you remove Pi-hole, the running resolver may still use 5533.
+An apply keeps that port open until it sees the resolver on port 53
+at that gateway.
 
 For a port in `KS_STACK_PORTS` that a container publishes, ufw sees the
 port **inside** the container. For example, with `8443:443/tcp` the
@@ -104,16 +114,20 @@ route rule allows TCP port 443 on that subnet. It covers that port on
 the whole subnet, including direct routes to other containers there.
 There are IPv6 rules only when ufw uses IPv6.
 
-Run apply again after adding or lifting a ban. It copies incoming bans
-for the published host port, including bans on all ports, to the matching
-forwarded ports. It removes the copies when the ban goes. ufw cannot
-match the original host address after forwarding, or tell two host ports
-apart when they lead to the same port on the same subnet. When that
-matters, including a port bound only to localhost or a VPN address,
-the apply warns and skips the wider allow. It also warns if it cannot
-match a publication to a stack network, if your own route rule conflicts
-with a ban, or if ufw cannot apply a rate limit. Check the rules with
-`sudo ufw show added`. If ufw fails, the apply warns and carries on.
+Run apply again after adding or lifting a ban. When the same ban can
+apply to the forwarded port, kiwi-stack copies a deny or reject from
+an address or subnet and removes the copy when the ban goes. It does
+not copy rate limits. ufw cannot match the original host address after
+forwarding or tell two host ports apart when they lead to the same port
+on the same subnet.
+
+If kiwi-stack cannot carry your restriction over exactly, it warns
+and adds no new allow for that forwarded port in that address family.
+Check existing rules with `sudo ufw show added`. Set any limits and
+allow only the traffic you want by hand. A port bound to localhost
+or a VPN address does not open that port on every host address.
+If a publication has no matching stack network, the apply warns and
+leaves the host port in `KS_STACK_PORTS` to the usual host rules.
 
 Docker sets its own forwarding rules. A ufw rule for incoming traffic on
 the host may leave a published Docker port reachable. Use Docker's
