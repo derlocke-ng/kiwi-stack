@@ -1113,8 +1113,11 @@ KS_STACK_SERVICES=(kn-immich kn-immich-ml kn-nginx); KS_STACK_APPS=("immich|kn-i
 ctr bundle kn-immich-ml ml:4; bundle immich:4; go >/dev/null; echo "${KS_STACK_SERVICES[*]}; ${KS_STACK_QUADLETS[*]}; ${KS_STACK_FILES[*]}; ${KS_STACK_UNITS[*]:-}"; ks_stack_app_lists') == "kn-immich kn-immich-db kn-nginx; "*"; docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/old.sh:0644 kn-immich/new.conf:0644; 
 immich|kn-immich kn-immich-db|kiwi/old.sh|" ]]
     # it cannot stay as it is: its network changes with this apply, or the stack moves to another runtime. Then nothing is touched
-    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 1) == "die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
+    # (the question for a program comes right before the sentence, and only where it ends the apply)
+    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 2) == "kiwi-asks: without-backup immich
+die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
     [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go "$KS_STACK_RUNTIME" "$W/here"' | tail -n 1) == "die: "* ]]
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go') != *kiwi-asks* ]]
 done
 # (docker starts the whole stack anew: a compose file that would not do, or one that names the new image already, stops it)
 [[ $(ab docker 'export BACKUP_FAILS=immich CONFIG_RC=1; bundle immich:4; go' | tail -n 1) == "die: "* ]]

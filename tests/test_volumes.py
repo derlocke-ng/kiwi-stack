@@ -250,6 +250,19 @@ ks_stack_apply; exit 9""" % (after or ":")
         self.assertEqual(self.copies(), [])
         self.whole(old)
 
+    def asked(self):
+        """The questions of the apply as a program reads them. Right before the sentence that ends it"""
+        lines = self.said.splitlines()
+        at = [n for n, line in enumerate(lines) if line.startswith("kiwi-asks: ")]
+        self.assertRegex(lines[at[-1] + 1], "^error: .*KIWI_DATA_FROM=")
+        self.assertEqual(at, list(range(at[0], at[-1] + 1)))
+        return [lines[n].removeprefix("kiwi-asks: ") for n in at]
+
+    def numbers(self, rt, *names):
+        at = [str(self.data(rt, name)) + "/" for name in names]
+        size = sum(int(subprocess.run(["du", "-s", "-B1", a], check=True, capture_output=True, text=True).stdout.split()[0]) for a in at)
+        return "%d@%d" % (size, max(int(os.lstat(p).st_mtime) for a in at for p in [a, *Path(a).rglob("*")]))
+
     def same_folder(self, old, new):
         (self.t / (new + ".root")).write_text(str(self.data(old).parents[1]))
         for name in VOLUMES.values():
@@ -333,6 +346,7 @@ ks_stack_apply; exit 9""" % (after or ":")
         both()
         self.refused("docker", 'KIWI_DATA_FROM="paste:podman", or :docker.')
         self.assertRegex(self.said, r"Podman, which it runs on now: \S+/podman/volumes/paste_data/_data, [\d.]+ KB, last written 20")
+        self.assertEqual(self.asked(), ["data-from paste podman docker=%s podman=%s" % (self.numbers("docker", "paste_data"), self.numbers("podman", "paste_data"))])
         self.assertEqual(self.has("docker"), "older")
         self.refused("docker", "names both runtimes for paste", KIWI_DATA_FROM="paste:podman paste:docker")
         self.refused("docker", "KIWI_DATA_FROM says docs:docker, and Docker has nothing in the volume db_data, while Podman has", KIWI_DATA_FROM="paste:podman docs:docker")
@@ -350,6 +364,22 @@ ks_stack_apply; exit 9""" % (after or ":")
         self.fill("docker", "db_data", "older")
         self.ok("docker", KIWI_DATA_FROM="docs:docker")
         self.assertEqual((self.has("podman", "cache"), self.has("docker", "cache"), self.has("docker", "db_data")), ("saved", None, "older"))
+
+    def test_the_question_for_a_program(self):
+        """One line for each app: all its volumes that are asked about, and the newest time in them"""
+        self.stack("podman")
+        for name, text in (("paste_data", "older"), ("db_data", "older"), ("cache", "older" * 9000)):
+            self.fill("docker", name, text)
+        os.utime(self.data("docker", "db_data") / "text", (2000000000,) * 2)
+        self.refused("docker", 'KIWI_DATA_FROM="paste:podman docs:podman", or :docker.')
+        docs = [self.numbers(rt, "db_data", "cache") for rt in ("docker", "podman")]
+        self.assertEqual(self.asked(), ["data-from paste podman docker=%s podman=%s" % (self.numbers("docker", "paste_data"), self.numbers("podman", "paste_data")),
+                                        "data-from docs podman docker=%s podman=%s" % tuple(docs)])
+        self.assertTrue(docs[0].endswith("@2000000000"), docs)
+        # a size that cannot be counted (that of the other runtime: without the old one's an apply ends before)
+        self.refused("docker", 'KIWI_DATA_FROM="docs:podman", or :docker.', 'du() { [[ $4 != */docker/volumes/db_data/* ]] || return 1; command du "$@"; }', KIWI_DATA_FROM="paste:docker")
+        self.assertEqual(self.asked(), ["data-from docs podman docker=?@2000000000 podman=" + docs[1]])
+        self.assertIn("size unknown, last written 2033-05-18 03:33 UTC", self.said)
 
     def test_the_old_copy_was_written_to(self):
         self.stack("docker")
@@ -562,6 +592,7 @@ mv() { step; command mv "$@"; }; cp() { step; command cp "$@"; step; }""" % n)
         machine()
         self.refused("docker", "docs has no volume db_data in Podman, which it runs on now, and Docker has data for it")
         self.assertIn('KIWI_DATA_FROM="docs:podman", or :docker.', self.said)
+        self.assertEqual(self.asked(), ["data-from docs podman docker=%s podman=-" % self.numbers("docker", "db_data")])
         self.runs("docker", "adminer", "db_data", "exited")
         self.refused("docker", "the volume db_data of Docker, which docs is to have, is used by adminer", KIWI_DATA_FROM="docs:docker")
         machine()

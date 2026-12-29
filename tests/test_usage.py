@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -412,8 +413,17 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertFalse(daemon.exists())
         self.shell('rm refuse; ' + apply)
         previous = daemon.read_bytes()
+        # (what takes its place is on the disk first, on the way back too: a power cut must not leave an empty one)
+        self.stub('sync', 'echo "synced $(cat "${!#}")" >> calls')
+        self.stub('mv', 'if [[ ${!#} == */daemon.json ]]; then echo "in place $(cat "${@: -2:1}")" >> calls; fi; exec /usr/bin/mv "$@"')
         self.assertIn('reload', self.shell('touch refuse near; ./kiwi-stack cache-near'))
         self.assertEqual(daemon.read_bytes(), previous)
+        steps = [line for line in calls.read_text().splitlines() if 'registry-mirrors' in line or 'reload' in line]
+        new, before = ('{"registry-mirrors":["https://%smirror.home:5000"]}' % near for near in ('cache.home", "https://', ''))
+        self.assertEqual(steps[-5:], ['synced ' + new, 'in place ' + new, 'reload docker.service', 'synced ' + before, 'in place ' + before])
+        (self.home / 'sync').unlink()
+        (self.home / 'mv').unlink()
+        calls.write_text('reload docker.service\n' * 3)
         daemon.write_text('{"debug":false}\n')
         self.assertIn('daemon.json', self.shell('touch near; ./kiwi-stack cache-near'))
         self.assertEqual(daemon.read_text(), '{"debug":false}\n')
@@ -492,6 +502,39 @@ EOF
             ks_stack_preflight
         '''))
         self.assertIn('--entrypoint nginx nginx:1 -t\na.example\nembedded', calls.read_text())
+
+    def test_a_preflight_that_ends_early_leaves_nothing(self):
+        """Its copy holds the certificates"""
+        self.stub('podman', '''if [[ $1 == run ]]; then
+            ls run >> seen
+            [[ -z $APPLY ]] || kill -TERM $APPLY
+        fi''')
+        self.stub('timeout', 'shift; exec "$@"')
+        self.shell('''
+            mkdir -p quadlets app stack/app installed run/kiwi-preflight.killed
+            echo key > app/privkey.pem
+            printf 'Image=app\\nVolume=%s/stack/app/privkey.pem:/key:ro\\nVolume=%s/stack/app/more:/more:ro\\n' "$PWD" "$PWD" > quadlets/kn-app.container
+        ''')
+        check = '''. ./lib.sh
+            KS_STACK_DIR=$PWD/stack KS_BUNDLE_DIR=$PWD KS_PREFLIGHT_DIR=$PWD/run KS_QUADLET_DIR=$PWD/installed
+            KS_STACK_FILES=(app/privkey.pem:0600 app/more/a:0644) KS_STACK_CHECKS=("kn-app|check") KS_WG_SCRIPT=
+            ks_wg_preflight() { :; }
+            trap 'echo the end of the apply' EXIT
+        '''
+        run = self.home / 'run'
+        self.shell(check + 'KS_STACK_CHECKS=(); ks_stack_preflight')         # (of a run that was killed: any later one)
+        self.assertEqual(list(run.iterdir()), [])
+        # a file that cannot be copied, and an end from outside. The trap of the apply itself stays
+        self.env['APPLY'] = ''
+        self.assertIn('the end of the apply', self.shell(check + 'ks_stack_preflight', 1))
+        self.assertEqual(list(run.iterdir()), [])
+        self.shell('mkdir app/more; echo a > app/more/a')
+        self.assertIn('the end of the apply', self.shell(check + 'export APPLY=$$; ks_stack_preflight', -15))
+        self.assertRegex((self.home / 'seen').read_text(), r'^kiwi-preflight\.\w+\n$')
+        for _ in range(50):         # (the question goes on without the apply, and cleans up at its end)
+            if list(run.iterdir()):
+                time.sleep(0.1)
+        self.assertEqual(list(run.iterdir()), [])
 
     def test_update(self):
         self.stack('docker')
