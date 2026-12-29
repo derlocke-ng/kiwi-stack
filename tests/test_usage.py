@@ -829,9 +829,9 @@ else touch updated; fi""")
             echo '# kiwi-server stack' | tee "$KS_QUADLET_DIR"/old.{network,container}
             systemctl() { [[ $1 != is-active || $* == *systemd-resolved* ]]; }; chown() { :; }
             ss() { cat ports; }; echo 'UNCONN 0 0 0.0.0.0:53 0.0.0.0:*' > ports     # (a Pi-hole that is made ready for another machine holds it)
-            for f in ks_stack_remember ks_stack_compare ks_stack_note_pending ks_stack_names ks_stack_preflight ks_volumes_plan; do eval "$f() { :; }"; done
+            for f in ks_stack_remember ks_stack_compare ks_stack_note_pending ks_stack_names ks_stack_preflight ks_volumes_plan ks_change_stop; do eval "$f() { :; }"; done
             mkdir -p usr/local/bin; printf '#!/usr/bin/env bash\n' > usr/local/bin/kiwi-stack; chmod 755 usr/local/bin/kiwi-stack
-            ks_stack_unpack
+            KS_STACK_IMAGES=(); ks_stack_unpack; ks_change_end
             [[ -f $KS_RESOLVED_OWN ]]
             ks_resolved_restore
             [[ ! -e $KS_RESOLVED_OWN && ! $KS_RESOLV_CONF -ef $KS_RESOLVED_STUB ]]

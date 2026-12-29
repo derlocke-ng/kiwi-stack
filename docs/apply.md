@@ -215,14 +215,18 @@ Docker and Podman each keep named volumes in a folder of their own, `/var/lib/do
 the stack's named volumes to the new one, in either direction:
 
 1. It checks the new settings, which volumes the stack has, who else uses them, and the free room:
-   the size of the data and 10 % more. What does not fit ends the apply here, and the stack runs on.
+   the size of the data and 10 % more. It fetches the images that the new runtime does not have. What
+   does not fit ends the apply here, and the stack runs on.
 2. It makes the backups that are due before a new version, then stops the stack.
-3. It copies each volume and compares every file's content, owner, mode and time with the original.
-4. It writes the new stack's files, and starts the stack on the new runtime.
+3. It copies each volume into one of its own, `kiwi-copy.NAME`, and compares every file's content,
+   owner, mode and time with the original.
+4. It writes the new stack's files. Then the copies take their places, and the stack starts on the new
+   runtime.
 
-The old runtime's volumes are only read. If a copy fails, the old stack starts again with its data.
-After a power cut the machine starts the old stack with its data, or the new one once step 4 has
-written all its files. Apply again to finish the change. Unfinished copies are made anew.
+The old runtime's volumes are only read. If a step fails before the copies take their places, the old
+stack starts again with its data and its files. After a power cut the machine starts the old stack
+with its data, or the new one once the copies are in their places. Apply again to finish the change.
+It removes what is left of unfinished copies and makes them anew.
 
 The old copy stays where it is, and the apply says once where that is and how large. No app uses it.
 When the runtime changes back, the apply copies the newer data over again. It keeps what the volume
@@ -232,6 +236,7 @@ The apply ends before it stops anything, and names the volume, when
 
 - a volume has a driver or options of its own, such as an NFS folder,
 - a container that is not the stack's uses it,
+- the new stack has no volume for the data of an app that stays. Apply such a change on its own first,
 - the new runtime has other data in a volume of that name. This is so on a machine whose runtime was
   changed with kiwi-stack before 0.12.0, which left the volumes behind. The apply shows both folders,
   their sizes and when they were last written. Say which data the app goes on with in the environment
