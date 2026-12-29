@@ -19,7 +19,7 @@ stack's settings and its disk.
 | `kiwi-stack update --go-back NAME` | Puts `NAME` back on the image an update kept for it and checks it there. Check the data of all containers that share the image name first. |
 | `kiwi-stack update --forget NAME` | Drops the update note for `NAME`. A later update can try that image again. |
 | `kiwi-stack vpn-restart` | Restarts the VPN client and its dependents. A stopped dependent that needs permission stays stopped. A daily timer runs this when the bundle asks for it. |
-| `kiwi-stack held` | Runs the restarts in `/etc/kiwi-server/restart-pending`. With podman, an app whose [backup fails](apply.md#an-app-that-waits-for-its-backup) waits, the others restart and the host units wait until all are done. With docker, `kiwi-stack.service` restarts the whole stack only if no backup failed. kiwi-server's agent runs this in the update window or when asked. With nothing waiting it says `nothing is held`. |
+| `kiwi-stack held` | Runs the restarts in `/etc/kiwi-server/restart-pending`. With podman, an app whose [backup fails](apply.md#an-app-that-waits-for-its-backup) waits, the others restart and the host units wait until all are done. With Docker, a failed backup holds all restarts. Compose replaces changed containers and kiwi-stack restarts those still using old files. A network change restarts `kiwi-stack.service`. kiwi-server's agent runs this in the update window or when asked. With nothing waiting it says `nothing is held`. |
 | `kiwi-stack old-images [quiet\|room]` | Removes [old images](#old-images) of the stack and reports the space freed when it can measure it. An apply and an update use `quiet` to skip the message when nothing goes. **`room` can also remove previous versions at any disk level.** |
 | `kiwi-stack endpoint` | Resolves the master's name in `wg0.conf` for `wg0.resolved.conf`. A plain address replaces an existing resolved config too. If the file changes and `kiwi-stack.service` is active, it runs `vpn-restart`. For a named master, `kiwi-stack-endpoint.timer` checks every minute. |
 | `kiwi-stack mesh-route` | Sets the route to the mesh through the stack's VPN server or client. Its unit calls this after each start. With a mesh subnet but no `STACK_MESH_VIA`, it removes old routes through container networks so the machine can use its own WireGuard. Without a mesh subnet it does nothing. |
@@ -55,7 +55,7 @@ with docker its container's.
 | `kiwi-stack wg-key watch` | Checks whether a tunnel's master answers with the key in use. |
 | `kiwi-stack leave` | Before a master stops, if another master is in use and a VPN peer was heard in the last three minutes, points names at the other master, stops answering VPN pings and waits 35 seconds. |
 | `kiwi-stack stay` | Restores the master's usual names and answers to pings. `kiwi-leave.service` calls `stay` at start and `leave` at stop. |
-| `kiwi-stack cache-near` | Checks which caches answer on this LAN. Updates `/etc/hosts`, podman's mirrors and the list apt uses. An absent cache drops out. |
+| `kiwi-stack cache-near` | Checks which caches answer on this LAN. Updates `/etc/hosts`, the image mirrors and the list apt uses. An absent cache drops out. |
 | `kiwi-stack cache-watch PID` | While process `PID` runs, checks the cache mirrors every ten seconds. After three misses it asks `ss` to close **all established connections to that address on port 443** so pulls can continue elsewhere. |
 
 ## WireGuard keys made on the machine
@@ -124,8 +124,8 @@ and fails at its end.
 automatic updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
 change with an apply: it asks the registry for every image and restarts the
 containers that run an earlier one. With podman these restarts can
-[wait for the update window](apply.md#restarts-that-wait). With docker,
-`update` still runs compose up with automatic updates off, skipping the pull.
+[wait for the update window](apply.md#restarts-that-wait). With automatic
+updates off, `update` skips the pull, backup and restarts on both runtimes.
 The weekly timer, when set, adds a fixed delay of up to two hours per machine.
 
 After an update that restarted a container of the stack, kiwi-stack starts the
@@ -133,17 +133,21 @@ host units again: a host unit can work inside a container, and that container
 is another one now. A new or missing container counts as a change too. With
 no change, the host units and timers keep running as they were.
 
-An update makes a backup first on a machine that has the `backup` module,
-unless you set `KIWI_UPDATE_NO_BACKUP=1`. A failed backup stops the update.
-With podman it skips the backup and update when automatic updates are
-off or when `podman auto-update --dry-run` finds nothing newer and there
-are no earlier notes or changed image names to check. The dry run pulls
-nothing. When the answer is unclear, and always with docker, it makes
-the backup. The two manual options below skip the backup.
+With the `backup` module, kiwi-stack backs up the apps before starting a new image.
+A failed backup stops the update. Set `KIWI_UPDATE_NO_BACKUP=1` to skip this backup.
+The two manual options below also skip it.
 
-An update waits for the lock `/run/kiwi-apply.lock` that every apply takes:
-kiwi-server's, its machine agent's and a `kiwi-stack apply DIR` by hand. The update makes its backup before waiting and repeats
-it if it sees an apply ran meanwhile. After 15 minutes waiting for the lock
+An update shares the lock `/run/kiwi-apply.lock` with every apply.
+Docker takes the lock and pulls the images once. It compares each image ID
+with the one its running container uses. If they all match, it skips the backup
+and leaves the containers alone.
+
+Podman asks the registry with `podman auto-update --dry-run` without pulling.
+It skips the backup when nothing is newer and no notes or changed names need checking.
+If the answer is unclear, it makes the backup. Podman backs up before waiting
+for the lock and repeats the backup if an apply ran meanwhile.
+
+After 15 minutes waiting for the lock
 it exits with 75 and asks systemd for another try six hours later. The update
 timer counts that exit as a success. `--go-back` and `--forget` wait the same way,
 but nothing is tried again for them.

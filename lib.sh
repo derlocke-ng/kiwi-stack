@@ -1306,13 +1306,17 @@ ks_names_unask() { # a machine that no longer asks: the network's names are in i
     ks_say "the network's names: in /etc/hosts again, no longer asked of the network's DNS servers"
 }
 
+ks_cache_addresses() { # where kiwi-server saw each cache last, before this machine has its VPN
+    local at
+    for at in "${KS_ROLE_CACHE_AT[@]}"; do [[ ! $at =~ ^cache\.[A-Za-z0-9.-]+\ [0-9.]+$ ]] || echo "# cache $at"; done
+}
 ks_local_cache() {
     # What the cache node on this LAN keeps is asked there first (kiwi-server's cache module,
     # docs/design/local-first.md): podman's registry mirrors, which fall back to the registry
     # by themselves, and apt's proxy through a script that says DIRECT when the cache is away.
     # Every mirror stands in KS_MIRRORS_FULL; the file podman reads is made of it by `kiwi-stack cache-near`, which leaves a
     # cache out that is not on this machine's LAN now (ks_cache_near, and before every update).
-    local conf=/etc/containers/registries.conf.d/50-kiwi-mirrors.conf reg at
+    local conf=/etc/containers/registries.conf.d/50-kiwi-mirrors.conf reg m
     local sigs=/etc/containers/registries.d/50-kiwi-mirrors.yaml
     if [[ $KS_STACK_RUNTIME == podman ]] && declare -p KS_ROLE_REGISTRY_MIRRORS >/dev/null 2>&1 \
        && (( ${#KS_ROLE_REGISTRY_MIRRORS[@]} )); then
@@ -1321,9 +1325,7 @@ ks_local_cache() {
             # (several mirrors of one registry, space-separated, asked in that order: the LAN's cache, then the network's
             # copy of the image elsewhere; the registry itself last)
             echo "# kiwi-server: the cache on this LAN first, then a copy elsewhere, the registry itself when none answers"
-            # (where kiwi-server saw the cache last, "NAME ADDRESS": for a machine whose VPN is not there yet)
-            for at in "${KS_ROLE_CACHE_AT[@]}"; do [[ ! $at =~ ^cache\.[A-Za-z0-9.-]+\ [0-9.]+$ ]] || echo "# cache $at"; done
-            local m
+            ks_cache_addresses
             while IFS= read -r reg; do
                 printf '\n[[registry]]\nprefix = "%s"\nlocation = "%s"\n' "$reg" "$reg"
                 for m in ${KS_ROLE_REGISTRY_MIRRORS[$reg]}; do
@@ -1346,7 +1348,22 @@ ks_local_cache() {
         fi
         ks_say "images come from a mirror first (${!KS_ROLE_REGISTRY_MIRRORS[*]})"
     else
-        rm -f "$conf" "$sigs" "$KS_MIRRORS_FULL"
+        rm -f "$conf" "$sigs"
+        if [[ $KS_STACK_RUNTIME == docker ]] && declare -p KS_ROLE_REGISTRY_MIRRORS >/dev/null 2>&1 && (( ${#KS_ROLE_REGISTRY_MIRRORS[@]} )); then
+            # Docker asks a mirror for the same repository name. Dropping a prefix would ask for a different image.
+            {
+                echo "# docker"
+                ks_cache_addresses
+                for reg in "${!KS_ROLE_REGISTRY_MIRRORS[@]}"; do
+                    [[ $reg == docker.io ]] || { ks_warn "Docker only mirrors docker.io. Skipping $reg."; continue; }
+                    for m in ${KS_ROLE_REGISTRY_MIRRORS[$reg]}; do
+                        m=${m#https://}; m=${m%/}
+                        if [[ $m =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then echo "# docker.io $m"
+                        else ks_warn "Docker cannot use $m. Give the docker.io mirror an HTTPS address without a path."; fi
+                    done
+                done
+            } | ks_write "$KS_MIRRORS_FULL" 0644
+        else rm -f "$KS_MIRRORS_FULL"; fi
     fi
     # the system's own updates come through it too: where it is now is looked at before each of them
     local unit drop
@@ -1362,7 +1379,6 @@ KS_UNIT_DIR=/etc/systemd/system
 KS_MIRRORS_FULL=/etc/kiwi-server/mirrors.conf
 declare -p KS_ROLE_CACHE_AT >/dev/null 2>&1 || KS_ROLE_CACHE_AT=()
 ks_cache_near() { # (once this run's kiwi-stack is there)
-    [[ $KS_STACK_RUNTIME == podman ]] || return 0
     /usr/local/bin/kiwi-stack cache-near || ks_warn "whether the cache is on this LAN could not be looked at"
 }
 
@@ -2124,35 +2140,64 @@ ks_fetch() { # KEY DEST   — the generator's file as a plain copy: nothing repl
         cp -- "$(ks_bundle_path "$1")" "$2"
     fi
 }
+# The two lists as kiwi-modules writes them, in the same form the check reads from a quadlet.
+# The installed compose file and a running container still have the old mounts and names.
+ks_compose_check() {
+    awk '
+        function item(v) {
+            sub(/^ +/, "", v); sub(/ +$/, "", v)
+            if (v ~ /^".*"$/ || v ~ /^\047.*\047$/) v = substr(v, 2, length(v) - 2)
+            if (key == "AddHost") sub(/: +/, ":", v)
+            if (v != "") print key "=" v
+        }
+        /^    [^ #-]/ { key = "" }
+        /^    (volumes|extra_hosts):/ {
+            key = ($1 == "volumes:" ? "Volume" : "AddHost")
+            if (sub(/^[^[]*\[/, "")) { sub(/\] *$/, ""); n = split($0, a, /, +/); for (i = 1; i <= n; i++) item(a[i]) }
+            next
+        }
+        key && /^ +- / { sub(/^ +- /, ""); item($0); next }
+        key == "AddHost" && /^      [^ #]/ { item($0) }'
+}
 ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked; 1: it says no (KS_PREFLIGHT_SAID)
-    local svc=$1 cmd=$2 dd=$KS_STACK_DIR qdir=${KS_QUADLET_DIR:-/etc/containers/systemd}
-    local tmp q image line src dst rel d args=() same=1 out rc=0
+    local svc=$1 cmd=$2 dd=$KS_STACK_DIR KS_STACK_RUNTIME=${KS_STACK_RUNTIME:-podman}
+    local tmp q image line src dst rel d args=() same=1 out rc=0 part dir_mode=O
     KS_PREFLIGHT_SAID=''
-    ks_has_file "quadlet/$svc.container" || return 0
+    part=$(ks_app_unit bundle "$KS_STACK_RUNTIME" "$dd" "$svc")
+    image=$(ks_unit_image <<<"$part")
+    # A first apply or a new image: we can only ask an image that is here already.
+    [[ -n $image ]] && ks_image_here "$image" || return 0
     tmp=$(mktemp -d "${KS_PREFLIGHT_DIR:-/run}/kiwi-preflight.XXXXXX")
     q=$tmp/quadlet
-    ks_fetch "quadlet/$svc.container" "$q"
-    image=$(sed -n 's/^Image=//p' "$q" | head -n 1)
-    # its image is not here yet (a first apply, a new image): nothing runs that a refused file could stop
-    if [[ -z $image ]] || ! podman image exists "$image" 2>/dev/null; then rm -rf "$tmp"; return 0; fi
-    cmp -s "$q" "$qdir/$svc.container" || same=0
+    if [[ $KS_STACK_RUNTIME == docker ]]; then
+        dir_mode=ro      # docker has no disposable overlay for a bind mount
+        ks_compose_check <<<"$part" > "$q"
+        [[ -f $dd/docker-compose.yml && $part == "$(ks_app_unit here docker "$dd" "$svc")" ]] || same=0
+    else
+        ks_fetch "quadlet/$svc.container" "$q"
+        cmp -s "$q" "$KS_QUADLET_DIR/$svc.container" || same=0
+    fi
     while IFS= read -r line; do
         src=${line%%:*}; dst=${line#*:}; dst=${dst%%:*}
+        if [[ $KS_STACK_RUNTIME == docker && $src == ./* ]]; then src=$dd/${src#./}; fi
         [[ $src == /* && $dst == /* ]] || continue      # a named volume is the service's data: not asked
         rel=${src#"$dd"/}
-        if [[ $src == "$dd"/* ]] && ks_has_file "stack/$rel"; then
+        # nginx -t opens its logs for writing. Docker cannot give it a writable overlay of the host's logs.
+        if [[ $KS_STACK_RUNTIME == docker && $dst == /var/log/nginx ]]; then
+            args+=(--tmpfs "$dst")
+        elif [[ $src == "$dd"/* ]] && ks_has_file "stack/$rel"; then
             mkdir -p "$tmp/new/$(dirname "$rel")"
             ks_fetch "stack/$rel" "$tmp/new/$rel"
             cmp -s "$tmp/new/$rel" "$src" || same=0
             args+=(-v "$tmp/new/$rel:$dst:ro")
         elif [[ -d $src ]]; then
-            args+=(-v "$src:$dst:O")                    # read from the machine, written nowhere
+            args+=(-v "$src:$dst:$dir_mode")                    # read from the machine, written nowhere
         elif [[ -e $src ]]; then
             args+=(-v "$src:$dst:ro")
         else
             for d in "${KS_STACK_DIRS[@]}"; do          # a folder this apply makes: empty for now
                 [[ $d == "$rel" || $d == "$src" ]] || continue
-                mkdir -p "$tmp/empty/$rel"; args+=(-v "$tmp/empty/$rel:$dst:O"); break
+                mkdir -p "$tmp/empty/$rel"; args+=(-v "$tmp/empty/$rel:$dst:$dir_mode"); break
             done
         fi
     done < <(sed -n 's/^Volume=//p' "$q")
@@ -2162,16 +2207,16 @@ ks_preflight_one() { # SERVICE COMMAND   — 0: it takes them, or was not asked;
     if [[ $cmd == "exec "* ]]; then     # an image without a shell: the program itself, its words as they stand
         local direct=()
         read -r -a direct <<<"${cmd#exec }"
-        out=$(timeout "${KS_PREFLIGHT_TIMEOUT:-90}" podman run --rm --network none --sysctl net.ipv4.ip_nonlocal_bind=1 \
+        out=$(timeout "${KS_PREFLIGHT_TIMEOUT:-90}" "$KS_STACK_RUNTIME" run --rm --network none --sysctl net.ipv4.ip_nonlocal_bind=1 \
                 --security-opt label=disable -e KIWI_CHECK=1 "${args[@]}" --entrypoint "${direct[0]}" "$image" "${direct[@]:1}" 2>&1) || rc=$?
     else
-        out=$(timeout "${KS_PREFLIGHT_TIMEOUT:-90}" podman run --rm --network none --sysctl net.ipv4.ip_nonlocal_bind=1 \
+        out=$(timeout "${KS_PREFLIGHT_TIMEOUT:-90}" "$KS_STACK_RUNTIME" run --rm --network none --sysctl net.ipv4.ip_nonlocal_bind=1 \
                 --security-opt label=disable -e KIWI_CHECK=1 "${args[@]}" --entrypoint sh "$image" -c "$cmd" 2>&1) || rc=$?
     fi
     rm -rf "$tmp"
     case $rc in
         0) return 0 ;;
-        124|125|126|127)    # the question itself failed (time, podman, no sh in the image): not the part's no
+        124|125|126|127)    # the question itself failed (time, runtime, no sh in the image): not the part's no
             ks_warn "$svc could not be asked about its new settings (exit $rc): $(tail -n 1 <<<"$out")"
             return 0 ;;
     esac
@@ -2448,7 +2493,7 @@ ks_wg_put() { # REL MODE   — a tunnel's config: its own key filled in; the one
 
 ks_stack_preflight() {
     ks_wg_preflight
-    [[ ${KS_STACK_RUNTIME:-} == podman && -n ${KS_STACK_CHECKS[*]:-} && -z ${KS_NO_PREFLIGHT:-} ]] || return 0
+    [[ -n ${KS_STACK_CHECKS[*]:-} && -z ${KS_NO_PREFLIGHT:-} ]] || return 0
     local entry svc
     rm -rf "${KS_PREFLIGHT_DIR:-/run}"/kiwi-preflight.* 2>/dev/null || true      # of a run that was cut off
     for entry in "${KS_STACK_CHECKS[@]}"; do
@@ -4058,7 +4103,8 @@ ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack
     done
     ks_say "the stack is running: making anew what has other settings or another image, restarting what reads a changed file (${due[*]:-nothing}), starting what is new"
     if ! KS_LEFT=$left /usr/local/bin/kiwi-stack up; then
-        if [[ -n ${KS_PULL_MISSING[*]:-} ]]; then ks_or_missing "not all of the stack started"
+        if [[ ${1:-} == held ]]; then ks_warn "docker compose up failed. Check the log and run kiwi-stack held again."; return 1
+        elif [[ -n ${KS_PULL_MISSING[*]:-} ]]; then ks_or_missing "not all of the stack started"
         else ks_warn "docker compose up did not end well: the whole stack stops and starts"; return 1; fi
     fi
     for s in "${KS_STACK_SERVICES[@]}"; do
@@ -4084,6 +4130,19 @@ ks_docker_up() { # 0: only what changed, KS_TOUCHED names it; 1: the whole stack
     KS_HOLD_RESTARTS=0 ks_stack_tls_reload "${KS_TOUCHED[@]}" || failed=1      # (docker holds no restarts)
     (( failed )) || { ks_stack_restarted; rm -f "$(ks_pending_names)" "$(ks_pending_images)"; }
     return 0
+}
+ks_docker_held() { # kiwi-stack held: the stack as stack.env names it, and the files an apply left due
+    KS_STACK_RUNTIME=docker KS_STACK_DIR=$STACK_DIR KS_STACK_PREFIX=$STACK_PREFIX KS_STACK_NAMES_VIEW=${STACK_NAMES_VIEW:-}
+    read -r -a KS_STACK_SERVICES <<<"$STACK_SERVICES"
+    read -r -a KS_STACK_LEASED <<<"${STACK_LEASED:-}"
+    KS_LEASED_BEFORE=${STACK_LEASED:-}
+    local rc=0
+    ks_docker_up held || rc=1
+    ks_stack_stay
+    (( ! rc )) && [[ ! -s $KS_PENDING ]] || return 1
+    ks_stack_leased 0 "${KS_TOUCHED[@]}"
+    host_units restart --no-block
+    rm -f "$(ks_pending_units)"
 }
 ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a start of the whole?
     [[ $KS_STACK_RUNTIME == docker && ! -e $(ks_pending_whole) ]] && (( ! ${KS_STACK_FROM_THE_START:-0} )) \
