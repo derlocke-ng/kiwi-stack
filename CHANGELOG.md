@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.0 — Docker to Podman and back with the data
+
+- **A change of the container runtime takes the data in named volumes along**, in both directions between Docker and Podman. Until now an app with a named volume started empty on the new runtime. Every volume is copied while the stack is stopped, each file is compared, and only then the new stack starts.
+- The images are fetched, and the room for the copies is checked, before anything stops.
+- **If something fails or the power goes, the old stack runs on with its data and its files.** Docker is off again when it was off before, so the ports of a stack on Podman stay open.
+- The old copy is never deleted. The apply says where it is and how large.
+- Where it is not certain which data is right, the apply asks before it touches anything: `KIWI_DATA_FROM="APP:docker"` or `"APP:podman"`.
+
 ## 0.11.5 — LAN groups with Podman, public names on Docker
 
 - Podman with LAN groups: a group reaches the published ports it is allowed to open. In 0.11.4 such a connection counted as one that goes straight to a container, and it was dropped.
