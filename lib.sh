@@ -3373,14 +3373,23 @@ ks_volume_own() { # RUNTIME ROOT NAME: a volume with a driver or options (NFS, a
     [[ -e $2/$3/_data ]] || return 1
     [[ $(stat -c %d -- "$2/$3/_data") != "$(stat -c %d -- "$2")" ]]
 }
-ks_volume_known() { # RUNTIME NAME: the runtime has a volume of that name, made now when it had none. Docker makes the folder of one it does not know
-    # root's, 0755, whatever is in it: so it is made first, and the data takes its place
+ks_volume_is() { # RUNTIME FOLDER: is it the folder (NAME/_data) the runtime itself names for the volume?
+    local at name=${2%/*}
+    at=$(timeout 60 "$1" volume inspect -f '{{.Mountpoint}}' "${name##*/}" 2>/dev/null) && [[ $at == "$2" || $at -ef $2 ]]
+}
+ks_volume_known() { # RUNTIME FOLDER: the runtime has the volume FOLDER (NAME/_data) is of, made now when it had none. Docker makes the folder of one
+    # it does not know root's, 0755, whatever is in it: so it is made first, and the data takes its place
+    local name=${2%/*}
+    name=${name##*/}
     if [[ $1 == podman ]]; then
-        ! command -v podman >/dev/null 2>&1 || podman volume exists "$2" || podman volume create "$2" >/dev/null
-    elif systemctl -q is-active docker.service 2>/dev/null; then       # (one that starts later finds the folder and takes it)
-        docker volume inspect "$2" >/dev/null 2>&1 || docker volume create --label "com.docker.compose.project=$(ks_compose_project "$(ks_env_read STACK_DIR)")" \
-            --label "com.docker.compose.volume=$2" "$2" >/dev/null
+        command -v podman >/dev/null 2>&1 || return 0
+        podman volume exists "$name" || podman volume create "$name" >/dev/null || return 1
+    else
+        systemctl -q is-active docker.service 2>/dev/null || return 0       # (it finds the folder when it starts, and takes it)
+        docker volume inspect "$name" >/dev/null 2>&1 || docker volume create --label "com.docker.compose.project=$(ks_compose_project "$(ks_env_read STACK_DIR)")" \
+            --label "com.docker.compose.volume=$name" "$name" >/dev/null || return 1
     fi
+    ks_volume_is "$1" "$2" || { echo "${1^} does not keep the volume $name in $2" >&2; return 1; }
 }
 ks_volume_drop() { # RUNTIME VOLUME: a copy that broke off, by the name only those have. The runtime removes it
     [[ $2 == ?*.kiwi-new ]] || return 0
@@ -3389,7 +3398,7 @@ ks_volume_drop() { # RUNTIME VOLUME: a copy that broke off, by the name only tho
 ks_volume_put() { # RUNTIME|- FROM TO: a folder takes its new place in one step; nothing when it is there already. RUNTIME: whose volume TO is
     [[ -d $2 ]] || return 0
     ! ks_volume_has "$3" || return 1
-    if [[ $1 != - ]]; then ks_volume_known "$1" "$(basename -- "${3%/*}")" || return 1; fi
+    if [[ $1 != - ]]; then ks_volume_known "$1" "$3" || return 1; fi
     if [[ -d $3 && ! -L $3 ]]; then rmdir -- "$3" || return 1; fi
     mkdir -p -- "${3%/*}" && mv -T -- "$2" "$3"
 }
@@ -3439,8 +3448,8 @@ ks_volumes_plan() { # OLD NEW: which data goes along and how, before anything is
                     [[ $asked == *" $app "* ]] || { ask+=("$app"); asked+="$app "; }
                     continue ;;
             esac
-        elif ! ks_volume_known "$next" "$m"; then
-            ks_volumes_no "$old" "${next^} could not make the volume $m for $app (its own words above). The stack was not touched: every service runs as before"
+        elif ! ks_volume_known "$next" "$dst"; then
+            ks_volumes_no "$old" "${next^} could not make the volume $m for $app (above). The stack was not touched: every service runs as before"
         fi
         [[ -n $how ]] || if ks_one_place "$from" "$to"; then how=rename; else how=copy; fi
         if [[ $how == rename ]]; then
@@ -3454,7 +3463,7 @@ ks_volumes_plan() { # OLD NEW: which data goes along and how, before anything is
             KS_VOLUME_SAID+=("$app: the volume $n was copied from ${old^} to ${next^} with all its data. ${old^}'s copy stays in $from/$n.left-$stamp ($(ks_size "$size")). Nothing uses it")
         fi
     done < "$KS_VOLUMES"
-    (( ! ${#ask[@]} )) || ks_volumes_no "$old" "a change of the runtime before kiwi-stack 0.12.0 left data of ${ask[*]} in both runtimes (above), and kiwi-stack does not guess which is right." \
+    (( ! ${#ask[@]} )) || ks_volumes_no "$old" "a change of the runtime before kiwi-stack 0.12.0 left data of $(printf '%s, ' "${ask[@]}" | sed 's/, $//') in both runtimes (above), and kiwi-stack does not guess which is right." \
         "The stack was not touched: every service runs as before. Say it with this apply, for each app: KIWI_DATA_FROM=\"$(printf "%s:$old " "${ask[@]}" | sed 's/ $//')\", or :$next." \
         "What the other runtime has is kept"
     (( need )) || return 0
@@ -3484,7 +3493,7 @@ ks_volumes_copy() { # with the old stack stopped. 1: one is not whole, KS_VOLUME
         IFS=$'\t' read -r app src next rt size <<<"$c"
         ks_say "copying the data of $app: $src to $next ($(ks_size "$size"))"
         KS_VOLUME_USED="the copy of $src did not come out whole"
-        ks_volume_known "$rt" "$(basename -- "${next%/*}")" && cp -dR --preserve=mode,ownership,timestamps,links,xattr -T -- "$src/" "$next" || return 1
+        ks_volume_known "$rt" "$next" && cp -dR --preserve=mode,ownership,timestamps,links,xattr -T -- "$src/" "$next" || return 1
         was=$(ks_volume_sum "$src") && [[ $was == "$(ks_volume_sum "$next")" ]] && sync -f "$next" || return 1
     done
 }
@@ -3567,7 +3576,7 @@ ks_volumes_moved() { # stack.env names the new runtime: a volume with nothing in
         at=${at%/*}
         [[ -d $at ]] && ! ks_volume_has "$at" || continue
         if [[ $rt == docker ]] && ! systemctl -q is-active docker.service 2>/dev/null; then rmdir -- "$at" 2>/dev/null || true; continue; fi       # (it looks what is there when it starts)
-        timeout 60 "$rt" volume rm "${at##*/}" >/dev/null 2>&1 || true
+        ! ks_volume_is "$rt" "$at/_data" || timeout 60 "$rt" volume rm "${at##*/}" >/dev/null 2>&1 || true
     done
     for a in "${KS_VOLUME_SAID[@]}"; do ks_say "$a"; done
     ks_volumes_done
@@ -3582,8 +3591,8 @@ ks_volumes_elsewhere() { # the runtime was changed before 0.12.0: the other one 
     while read -r app p d; do
         if [[ $other == docker ]]; then n=$d m=$p; else n=$p m=$d; fi
         ks_volume_has "$root/$n/_data" || continue
-        ks_warn "$app also has data in ${other^}, from before the runtime was changed: $(ks_volume_facts "$root/$n/_data")." \
-                "It runs on ${KS_STACK_RUNTIME^}'s$(! ks_volume_has "$here/$m/_data" || printf ': %s' "$(ks_volume_facts "$here/$m/_data")"). Nothing of either was changed"
+        ks_warn "${other^} also has data in a volume $n: $(ks_volume_facts "$root/$n/_data"). It is what $app left there if the runtime of this machine was changed before kiwi-stack 0.12.0." \
+                "$app runs on ${KS_STACK_RUNTIME^}'s$(! ks_volume_has "$here/$m/_data" || printf ': %s' "$(ks_volume_facts "$here/$m/_data")"). Nothing of either was changed"
     done < <(ks_volumes_list bundle)
 }
 

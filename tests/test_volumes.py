@@ -15,7 +15,8 @@ echo "$me $*" >> "$T/calls"
 case "$1 ${2:-}" in
     "info "*) if [[ $me == docker ]]; then echo "${root%/volumes}"; else echo "$root"; fi ;;
     "volume exists") [[ -e $T/$me.known/$last ]] ;;
-    "volume inspect") [[ -e $T/$me.known/$last ]] || exit 1; if [[ -s $T/$me.known/$last ]]; then cat "$T/$me.known/$last"; else echo "local 0"; fi ;;
+    "volume inspect") [[ -e $T/$me.known/$last ]] || exit 1
+                      if [[ $* == *Mountpoint* ]]; then echo "$root/$last/_data"; elif [[ -s $T/$me.known/$last ]]; then cat "$T/$me.known/$last"; else echo "local 0"; fi ;;
     "volume create") : > "$T/$me.known/$last"; mkdir -p "$root/$last/_data"
                      if [[ $me == docker ]]; then chmod 755 "$root/$last/_data"; chown 0:0 "$root/$last/_data"; fi ;;
     "volume rm") mv -T "$root/$last" "$(mktemp -d -p "$T/removed" "$last.XXXX")"; mv "$T/$me.known/$last" "$(mktemp -p "$T/removed")" ;;
@@ -180,6 +181,7 @@ class Volumes(unittest.TestCase):
                 self.setUp()
                 self.stack(old)
                 self.fill(old, "somebody", "else's")
+                (self.t / "etc/volumes").unlink()                       # the apply before was an older kiwi-stack's
                 r = self.apply(new)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.whole(new)
@@ -270,7 +272,7 @@ mv() { step; command mv "$@"; }; rmdir() { step; command rmdir "$@"; }; cp() { s
         self.fill("docker", "paste_data", "older")
         r = self.apply("podman")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stderr, r"paste also has data in Docker, from before the runtime was changed: \S+/docker/volumes/paste_data/_data, [\d.]+ KB, last written 20")
+        self.assertRegex(r.stderr, r"Docker also has data in a volume paste_data: \S+/docker/volumes/paste_data/_data, [\d.]+ KB, last written 20")
         r = self.apply("docker")
         self.assertEqual(r.returncode, 1)
         self.assertIn('KIWI_DATA_FROM="paste:podman", or :docker.', r.stderr)
@@ -302,6 +304,26 @@ mv() { step; command mv "$@"; }; rmdir() { step; command rmdir "$@"; }; cp() { s
                 self.assertIn("the volume db_data of docs has a driver, options or a mount of its own", r.stderr)
                 self.assertNotIn("stack stop", self.calls())
                 self.assertEqual(self.has("docker"), "of paste_data")
+
+    def test_the_runtime_keeps_them_elsewhere(self):
+        """It did not say where, and the usual folder is not the one: nothing goes there, and nothing of its own is removed"""
+        self.stack("docker")
+        (self.t / "real").mkdir()
+        (self.t / "podman.root").write_text(str(self.t / "real"))
+        self.fill("podman", "paste_data", "its own")
+        r = self.apply("podman", """podman() { if [[ $1 == info ]]; then return 1; fi; command podman "$@"; }; timeout() { shift; "$@"; }""")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Podman does not keep the volume paste_data in %s" % (self.t / "podman/volumes/paste_data/_data"), r.stderr)
+        self.assertNotIn("stack stop", self.calls())
+        self.assertEqual((self.has("docker"), self.has("podman")), ("of paste_data", "its own"))
+
+    def test_refused_setting_stops_nothing(self):
+        self.stack("docker")
+        r = self.apply("podman", "KS_STACK_CHECKS=('kn-paste|true'); ks_preflight_one() { return 1; }; KS_PREFLIGHT_SAID=no")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("kn-paste would not start with its new settings", r.stderr)
+        self.assertNotIn("stack stop", self.calls())
+        self.whole("docker")
 
     def test_container_still_runs(self):
         self.stack("docker")
