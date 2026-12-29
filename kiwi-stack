@@ -1024,7 +1024,7 @@ health_said() {   # NAME: the last thing its health check said, on one short lin
 }
 # Waits until each NAME is well, KS_HEALTH_WAIT seconds at most (300), and no container longer than that: it runs, and
 # where it has a health check of its own, that says healthy. "starting" is waited for as long as its own check may
-# take; "unhealthy" is not. A check that runs seldom (Tang's: every 5 minutes) is asked once at once (podman). MODE:
+# take; "unhealthy" is not. A check that runs seldom (Tang's: every 5 minutes) is asked at once (podman). MODE:
 #   verify  one without a check that runs is well
 #   now     one look, nothing waited for (status): one still starting is named, and is no fault
 #   update  on a new image: a restart counts too, and one without a check must stay up KS_UPDATE_SETTLE s (30); one
@@ -1044,7 +1044,7 @@ never_ran() {   # NAME STATE ID STARTED ERROR   (as wait_well saw it, not runnin
 }
 wait_well() {   # MODE NAME...
     local mode=$1 cap=${KS_HEALTH_WAIT:-300} step=${KS_HEALTH_STEP:-5} settle=${KS_UPDATE_SETTLE:-30} waited=0
-    local name st hs cfg id started net err life n iv left=("${@:2}") next=() bad=0
+    local name st hs cfg id started net err life n sp iv left=("${@:2}") next=() bad=0
     local -A due=() first=() netof=() long=() asked=()
     [[ $mode == now ]] && cap=0
     (( step > 0 )) || step=1
@@ -1080,9 +1080,11 @@ wait_well() {   # MODE NAME...
                 if [[ $net == container:* && $net != "${netof[$name]}" ]]; then first[$name]=$life netof[$name]=$net
                 elif [[ $mode == update ]]; then echo "$name restarting $id"; bad=1; continue; fi
             fi
-            if [[ $hs == starting && $STACK_RUNTIME == podman && $mode != now && -z ${asked[$name]:-} ]]; then
-                iv=''; read -r _ iv _ <<<"$cfg" || true
-                if [[ $iv =~ ^[0-9]+$ ]] && (( iv > 60000000000 )); then
+            if [[ $hs == starting && $STACK_RUNTIME == podman && $mode != now ]]; then
+                sp='' iv=''; read -r sp iv _ <<<"$cfg" || true
+                # (a program that does not listen yet fails the first: asked again in its start period, where a failure counts nothing)
+                if [[ $sp =~ ^[0-9]+$ && $iv =~ ^[0-9]+$ ]] && (( iv > 60000000000 )) &&
+                   { [[ -z ${asked[$name]:-} ]] || (( $(date +%s) + 2 < ${started:-0} + sp / 1000000000 )); }; then
                     asked[$name]=1
                     podman healthcheck run "$name" >/dev/null 2>&1 || true
                     IFS='|' read -r _ hs _ <<<"$(look "$name" || true)" || true
