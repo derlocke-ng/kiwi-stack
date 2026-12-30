@@ -186,13 +186,14 @@ if [[ ${1:-} == address ]]; then
     shift
     file=/etc/systemd/network/05-kiwi-lan.network      # sorts before netplan's files in /run: it wins for its card
     # A phone on a USB cable is a network card too, and brings a default route: it never gets this address. rndis_host and ipheth
-    # are phones alone. cdc_ether and cdc_ncm are phones or USB network cards: only when no other card has a default route (backlog 411)
+    # are phones alone. cdc_ether and cdc_ncm are phones or USB network cards: only when no other card with a driver has a default route.
+    # What has no driver (a bridge, a tunnel) counts only when it stands first (backlog 411)
     ifc='' driver=''
     while read -r card; do
         name=$(readlink "${KS_SYS_NET:-/sys/class/net}/$card/device/driver") || true; name=${name##*/}
         case $name in
             rndis_host|ipheth) ;;
-            cdc_ether|cdc_ncm) [[ -n $ifc ]] || ifc=$card driver=$name ;;
+            ''|cdc_ether|cdc_ncm) [[ -n $ifc ]] || ifc=$card driver=$name ;;
             *) ifc=$card driver=$name; break ;;
         esac
     done < <(ip -o -4 route show default | awk '{ for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); next } }')

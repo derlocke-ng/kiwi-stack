@@ -151,6 +151,16 @@ class Usage(unittest.TestCase):
                     self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
                     self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
                     self.assertEqual(matched(), ['!rndis_host,!ipheth,!cdc_ether,!cdc_ncm'])
+        # a USB network card with the first route keeps the address beside a tunnel, which has no driver; a phone alone never does
+        for card, others in (('cdc_ncm', '!cdc_ether'), ('cdc_ether', '!cdc_ncm')):
+            for tunnel in ('default dev wg0 scope link metric 500\n', 'default via 10.9.0.1 dev tun0 metric 500\n'):
+                with self.subTest(card=card, tunnel=tunnel):
+                    cards(lan + tunnel, eth0=card)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,' + others])
+                    cards(lan + tunnel + usb, eth0=card, usb0='rndis_host')
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
         for routes in (usb, 'default dev usb0 scope link\n'):
             cards(routes, usb0='rndis_host')
             self.assertIn("a phone's does not count", self.shell('./kiwi-stack address', 3))
