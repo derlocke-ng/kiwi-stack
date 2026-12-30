@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.14.0 — Docker does what Podman does
+
+- With held restarts (`KS_HOLD_RESTARTS=1`) Docker waits for the machine's update window too: a running container is not replaced by the apply, `kiwi-stack held` does it. Services that share a network wait together. One backup is made before the first change.
+- A nearly full image disk (75 %) updates one image at a time, checks each app and removes unused images before the next pull.
+- When a new image cannot be fetched, an app goes on with an earlier image of the same repository until the pull works.
+- `auto_update` off: `update` makes no backup and restarts nothing. `verify` asks a starting Tang server itself instead of waiting for its next check. A warning names a route that takes a container's address outside the stack.
+- A kernel without IPv6 starts the containers all the same: settings of `net.ipv6` are left out there.
+
 ## 0.13.0 — A phone on a USB cable never gets the machine's address
 
 - **A phone on a USB cable does not get the machine's fixed address.** `kiwi-stack address` prefers a LAN card to a phone, whichever
