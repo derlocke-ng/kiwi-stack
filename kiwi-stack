@@ -186,11 +186,16 @@ if [[ ${1:-} == address ]]; then
     shift
     file=/etc/systemd/network/05-kiwi-lan.network      # sorts before netplan's files in /run: it wins for its card
     # A phone on a USB cable is a network card too, and brings a default route: it never gets this address. rndis_host and ipheth
-    # are phones alone, cdc_ether and cdc_ncm some USB network cards as well (backlog 411)
-    for ifc in $(ip -o -4 route show default | awk '{print $5}') ''; do
-        driver=$(readlink "${KS_SYS_NET:-/sys/class/net}/$ifc/device/driver") || true; driver=${driver##*/}
-        [[ $driver == rndis_host || $driver == ipheth ]] || break
-    done
+    # are phones alone. cdc_ether and cdc_ncm are phones or USB network cards: only when no other card has a default route (backlog 411)
+    ifc='' driver=''
+    while read -r card; do
+        name=$(readlink "${KS_SYS_NET:-/sys/class/net}/$card/device/driver") || true; name=${name##*/}
+        case $name in
+            rndis_host|ipheth) ;;
+            cdc_ether|cdc_ncm) [[ -n $ifc ]] || ifc=$card driver=$name ;;
+            *) ifc=$card driver=$name; break ;;
+        esac
+    done < <(ip -o -4 route show default | awk '{ for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); next } }')
     [[ -n $ifc ]] || { echo "kiwi-stack: this machine has no default route (a phone's does not count), so no card to give the address to" >&2; exit 3; }
     state=$(networkctl status "$ifc" 2>/dev/null || true)      # not piped into grep -q: pipefail would count its early exit
     by=networkd con=kiwi-static was=''                 # (the profile the install media write for a fixed address)

@@ -143,8 +143,17 @@ class Usage(unittest.TestCase):
                     self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
                     self.assertEqual(matched(), ['!rndis_host,!ipheth,' + others])
                     self.assertIn('connection up kiwi-static ifname eth0', (self.home / 'calls').read_text())
-        cards(usb, usb0='rndis_host')
-        self.assertIn("a phone's does not count", self.shell('./kiwi-stack address', 3))
+        # a phone whose driver is a USB network card's too: the other card, whichever stands first, and a route without a gateway as well
+        for phone in ('cdc_ncm', 'cdc_ether'):
+            for routes in (usb + lan, lan + usb, 'default dev usb0 scope link\n' + lan, 'default dev usb0 scope link\ndefault dev eth0 scope link\n'):
+                with self.subTest(phone=phone, routes=routes):
+                    cards(routes, eth0='r8169', usb0=phone)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,!cdc_ether,!cdc_ncm'])
+        for routes in (usb, 'default dev usb0 scope link\n'):
+            cards(routes, usb0='rndis_host')
+            self.assertIn("a phone's does not count", self.shell('./kiwi-stack address', 3))
         # a card without a driver of its own (a bridge), and a NetworkManager that does not know the setting: the address all the same
         cards(lan)
         self.assertIn('eth0 has 192.168.1.30/24 now', self.shell('touch old; ./kiwi-stack address 192.168.1.30/24 192.168.1.1'))
