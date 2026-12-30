@@ -221,6 +221,47 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         marks = {p for p in REFERENCE.split('`')[1::2] if p.startswith('/') and (self.home / p[1:]).exists()}
         self.assertFalse({'/run/kiwi-stack/sleeping', '/etc/kiwi/rings-stopped', '/run/kiwi-stack/restoring'} - marks)
 
+    def test_docker_route_warning(self):
+        self.stack('docker')
+        self.stub('docker', '''case "$*" in
+            *NetworkSettings*) echo 172.18.0.4 ;;
+            'container inspect'*) echo 'running|||abc|100|bridge|' ;;
+            'inspect -f'*) echo running ;;
+        esac''')
+        self.stub('ip', '[[ "$*" == "-o route get 172.18.0.4" ]] && echo "$4 dev eth0"')
+        for verb in ('verify', 'status'):
+            result = self.shell('./kiwi-stack ' + verb)
+            self.assertIn('kn-app', result)
+            self.assertIn('routes 172.18.0.4 through eth0.', result)
+        self.assertIn('A route warning does not fail the check.', USAGE)
+
+    def test_docker_tang(self):
+        self.stack('docker', 'STACK_SERVICES=kn-tang-home\n')
+        self.env.update(KS_VERIFY_TRIES='1', KS_HEALTH_WAIT='5')
+        self.stub('sleep', 'echo waited >> calls')
+        self.stub('docker', r'''case "$1 $2" in
+    'inspect -f') echo running ;;
+    'container inspect')
+        if [[ $4 == *Healthcheck.Test* ]]; then
+            [[ $5 == abc ]] || exit 1
+            printf '%s\0' 2000000000 CMD check 'a b' '$(touch host)' ''
+            echo
+        else echo "running|${TANG_STATE:-starting}|0 300000000000 3|abc|$(cat started)|bridge|"; fi ;;
+    'exec abc')
+        printf '<%s>' "${@:3}" >> calls
+        [[ ! -e restart ]] || echo 101 > started
+        [[ ! -e fail ]] ;;
+esac''')
+        self.assertIn('still starting', self.shell('echo 100 > started; touch calls; ./kiwi-stack status'))
+        self.assertEqual((self.home / 'calls').read_text(), '')
+        self.assertNotIn('still starting', self.shell('./kiwi-stack verify'))
+        self.assertEqual((self.home / 'calls').read_text(), '<check><a b><$(touch host)><>')
+        self.assertFalse((self.home / 'host').exists())
+        self.assertIn('still starting', self.shell('touch restart; ./kiwi-stack verify'))
+        self.assertIn('still starting', self.shell('touch fail; ./kiwi-stack verify'))
+        self.assertIn('unhealthy', self.shell('TANG_STATE=unhealthy ./kiwi-stack verify', 1))
+        self.assertIn('Docker runs Tang’s health check once inside the container', ' '.join(USAGE.split()))
+
     def test_endpoint(self):
         self.stack('podman', 'STACK_VPN_CONTAINER=kn-vpn-client\n')
         self.stub('logger', ':')
@@ -299,6 +340,118 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.stack('podman')
         self.stub('sync', 'echo "sync: error syncing: Invalid argument" >&2; exit 1')
         self.shell("""eval "$(sed -n '/^replace_file()/,/^}/p; /^sync_file()/,/^}/p' kiwi-stack)"; echo new > a; replace_file a b; grep -qx new b""")
+
+    def test_docker_hold_apply(self):
+        self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web kn-new"\n')
+        self.stub('systemctl', 'if [[ $1 == restart ]]; then echo "$*" >> calls; fi')
+        self.stub('docker', '''
+            s=${!#}
+            case "$*" in
+                *HostConfig.NetworkMode*)
+                    [[ $s != kn-new || -f made ]] || exit 1
+                    echo "$s$(cat "$s" 2>/dev/null) bridge true" ;;
+                *Mounts*) [[ $s != kn-app ]] || echo "$PWD/app.conf" ;;
+                *config-hash*) echo "old i1 $s:1" ;;
+                *Config.Image*) echo "i1 $s:1" ;;
+                *"config --hash"*) echo "$s old" ;;
+                "image inspect"*) if [[ $s == kn-web:1 ]]; then echo i2; else echo i1; fi ;;
+                "compose "*" up "*)
+                    if [[ $* == *--no-recreate* ]]; then echo add >> calls; touch made
+                    else echo replace >> calls; [[ ! -e refuse ]] || exit 1; touch made; echo new | tee kn-web > kn-db; fi ;;
+                "restart "*) echo "$*" >> calls ;;
+            esac
+        ''')
+        self.shell('''
+            mkdir -p usr/local/bin kiwi
+            ln -s "$PWD/kiwi-stack" usr/local/bin/kiwi-stack
+            printf 'services:\n  kn-db:\n    image: db:1\nnetworks:\n  lan: {}\n' > docker-compose.yml
+            echo old > app.conf
+        ''')
+        apply = '''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_PREFIX=kn KS_HOLD_RESTARTS=1
+            KS_STACK_FILES=(app.conf:0644 docker-compose.yml:0644) KS_STACK_SERVICES=(kn-app kn-db kn-web kn-new)
+            KS_STACK_UNITS=() KS_STACK_QUADLETS=() KS_STACK_LEASED=()
+            ks_stack_remember
+            echo new > app.conf; sed -i s/db:1/db:2/ docker-compose.yml
+            ks_stack_compare; ks_stack_note_pending
+            ks_docker_runs
+            ks_docker_up
+            [[ $KS_HELD == 1 && $KS_DOCKER_WHOLE == 0 ]]
+            ks_stack_units_after 0
+        '''
+        etc = self.settings.parent
+        pending = etc / 'restart-pending'
+        backups = etc / 'backup-pending'
+        units = etc / 'units-pending'
+        calls = self.home / 'calls'
+        failure = self.shell('''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_HOLD_RESTARTS=1
+            ks_replace() { return 1; }
+            ks_stack_hold kn-web
+        ''', 1)
+        self.assertIn('The restarts could not be saved', failure)
+        self.assertFalse(pending.exists())
+        units.touch()
+        for _ in range(2):
+            self.shell(apply)
+            self.assertEqual(pending.read_text().splitlines(), ['kn-app', 'kn-db', 'kn-web'])
+            self.assertEqual(units.read_text(), 'held\n')
+        self.assertEqual(set(calls.read_text().splitlines()), {'add'})
+        backups.write_text('db kn-db\n')
+        self.stub('kiwi/backup.sh', 'echo "$*" >> calls; [[ ! -e fail ]]')
+        calls.write_text('')
+        self.shell('echo db:2 > etc/kiwi-server/pull-pending; ./kiwi-stack held', 1)
+        self.assertEqual(calls.read_text(), '')
+        (etc / 'pull-pending').unlink()
+        self.shell('touch fail; ./kiwi-stack held', 1)
+        self.assertEqual(calls.read_text(), 'backup db\n')
+        self.shell('rm fail; touch refuse; ./kiwi-stack held', 1)
+        self.assertTrue(all(f.exists() for f in (pending, backups, units)))
+        self.shell('rm refuse; ./kiwi-stack held')
+        self.assertEqual(calls.read_text().splitlines()[-3:], ['backup db', 'replace', 'restart kn-app'])
+        self.assertFalse(any(f.exists() for f in (pending, backups, units)))
+        calls.write_text('')
+        self.shell(apply.replace('s/db:1/db:2/', 's/lan:/newlan:/'))
+        self.assertEqual(calls.read_text(), '')
+        self.assertTrue((etc / 'whole-pending').exists())
+        self.stub('systemctl', 'exit 1')
+        self.shell('./kiwi-stack held', 1)
+        self.assertTrue((etc / 'whole-pending').exists())
+        self.stub('systemctl', 'echo "$*" >> calls')
+        self.shell('./kiwi-stack held')
+        self.assertEqual(calls.read_text(), 'restart kiwi-stack.service\n')
+        self.assertIn('Docker starts new services without replacing running containers.', ' '.join(APPLY.split()))
+
+    def test_docker_hold_profiles_and_network(self):
+        self.stack('docker', 'STACK_SERVICES="kn-app kn-new"\n')
+        self.stub('docker', '''
+            case "$*" in
+                compose*) echo "$*" >> calls ;;
+                "inspect -f "*" kn-app") echo running ;;
+                "container inspect "*" kn-app") echo 'running|||abc|100|bridge|' ;;
+            esac
+        ''')
+        self.shell('''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_HELD=1 KS_STACK_READY=(kn-ready) KS_STACK_LEASED=(kn-lease)
+            KS_LEASE_BIN=$PWD/no-lease
+            ks_stack_ready
+            ks_stack_leased 0
+        ''')
+        calls = (self.home / 'calls').read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        for line in calls:
+            self.assertIn('up --no-start --no-recreate', line)
+        result = self.shell('''. ./lib.sh
+            mkdir -p usr/local/bin
+            ln -s "$PWD/kiwi-stack" usr/local/bin/kiwi-stack
+            export KS_VERIFY_TRIES=1 KS_HEALTH_WAIT=0
+            KS_VERIFY_SNAP=$PWD/snapshot
+            printf 'kn-app abc running -\nkn-new - absent -\n' > snapshot
+            KS_WAIT_NETWORK=1 ks_stack_verify
+            [[ $KS_VERIFY_FAILED == 0 ]]
+        ''')
+        self.assertIn('all kn-app running', result)
+        self.assertIn('kn-new', self.shell('KS_VERIFY_TRIES=1 ./kiwi-stack verify', 1))
 
     def test_docker_held(self):
         self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web"\n')
@@ -568,6 +721,115 @@ EOF
         self.assertIn(tuple(delays), re.findall(r'(\d+) and then (\d+) seconds', USAGE))
         self.assertTrue((self.home / 'run/kiwi-stack/update-postponed').exists())
 
+    def test_docker_tight_update(self):
+        self.stack('docker', 'STACK_SERVICES="a twin b peer c"\n')
+        (self.home / 'docker-compose.yml').write_text(
+            'services:\n  b:\n    depends_on: [a]\n  peer:\n    network_mode: "service:a"\n  c:\n    image: "c:1"\n')
+        self.shell('mkdir run kiwi; for s in a twin b peer a:1 b:1 c:1; do echo old > "$s"; done')
+        self.stub('kiwi/backup.sh', 'echo backup >> calls; [[ ! -e refuse ]]')
+        self.stub('df', '[[ ${!#} == /images ]] && echo "75%"')
+        self.stub('systemd-run', 'echo retry >> calls')
+        self.stub('sleep', ':')
+        self.stub('docker', r'''
+            case "$1 $2" in
+                "info --format") echo /images ;;
+                "inspect -f") echo running ;;
+                "container inspect")
+                    [[ $5 != c ]] || exit 1   # This one sleeps and has no container.
+                    name=$5; ref=$name:1
+                    case $name in twin) ref=a:1 ;; peer) ref=b:1 ;; esac
+                    case $4 in
+                        *State.Status*) echo "running|healthy||$name|100||"
+                            [[ $(cat "$name") != new ]] || echo "checked $name" >> calls ;;
+                        *Config.Image*) echo "sha256:$(cat "$name")|$ref|true" ;;
+                        *) echo "sha256:$(cat "$name")" ;;
+                    esac ;;
+                "image inspect") echo "sha256:$(cat "$5")" ;;
+                "tag "*) echo "$2" > "$3" ;;
+                "compose --file")
+                    case $4 in
+                        config) printf '%s\n' a:1 a:1 b:1 c:1 ;;
+                        pull) if [[ $# == 4 ]]; then echo "limit $COMPOSE_PARALLEL_LIMIT" >> calls; exit 0; fi
+                            echo "pull $5" >> calls
+                            if [[ $5 == b && -e offline ]]; then echo "connection refused"; exit 1; fi
+                            echo new > "$5:1" ;;
+                        up) echo "up ${*:5}" >> calls
+                            for name in "${@:5}"; do
+                                case "$name" in a|twin) cp a:1 "$name" ;; b|peer) cp b:1 "$name" ;; esac
+                            done ;;
+                    esac ;;
+            esac
+        ''')
+        calls = self.home / 'calls'
+        self.shell('touch refuse; ./kiwi-stack update', 1)
+        self.assertEqual(calls.read_text().splitlines(), ['pull a', 'backup'])
+        self.assertEqual((self.home / 'a:1').read_text(), 'old\n')
+        result = self.shell('rm refuse; touch offline; : > calls; ./kiwi-stack update', 75)
+        self.assertIn('images: a:1=new b:1=network c:1=network', result)
+        log = calls.read_text().splitlines()
+        self.assertEqual(log[:2], ['pull a', 'backup'])
+        self.assertEqual(log[2], 'up --detach --no-deps --pull never a twin peer')
+        self.assertLess(log.index('checked twin'), log.index('pull b'))
+        self.assertEqual(log.count('pull a'), 1)
+        self.assertEqual(log.count('retry'), 1)
+        self.assertEqual((self.home / 'b').read_text(), 'old\n')
+        result = self.shell('rm offline; : > calls; ./kiwi-stack update')
+        self.assertIn('images: a:1=current b:1=new c:1=current', result)
+        self.assertEqual(calls.read_text().count('backup'), 1)
+        self.assertIn('up --detach --no-deps --pull never b peer', calls.read_text())
+        self.assertIn('pull c', calls.read_text())
+        self.assertEqual(calls.read_text().count('up --detach'), 1)
+        self.shell(': > calls; ./kiwi-stack update')
+        self.assertNotRegex(calls.read_text(), 'backup|up ')
+        # Without a known service name, let Compose choose the services but keep the pulls serial.
+        self.shell(': > calls; : > docker-compose.yml; ./kiwi-stack update')
+        self.assertIn('limit 1', calls.read_text())
+        self.assertNotRegex(calls.read_text(), 'backup|up ')
+        self.assertIn('Docker updates one image at a time', ' '.join(USAGE.split()))
+
+    def test_docker_earlier_image(self):
+        self.stack('docker', 'STACK_SERVICES="kn-app kn-other"\n')
+        self.stub('sleep', ':')
+        self.stub('docker', '''
+            case "$*" in
+                "info "*) exit 1 ;;
+                "pull "*) if [[ -e online ]]; then echo sha256:new > local-image
+                          else echo "no space left on device" >&2; exit 1; fi ;;
+                "container inspect "*'{{.Config.Image}}'*) if [[ $4 == *'{{.Image}}'* ]]; then printf 'sha256:old '; fi; echo app:1 ;;
+                "image inspect "*) cat local-image ;;
+                "tag "*) echo "$*" >> calls; echo "$2" > local-image ;;
+                *HostConfig.NetworkMode*) echo "${!#} bridge true" ;;
+                "compose "*"config --services") echo kn-app; echo kn-other ;;
+                "compose "*" up "*|"restart "*) echo "$*" >> calls ;;
+            esac
+        ''')
+        self.shell('''
+            mkdir -p usr/local/bin
+            ln -s "$PWD/kiwi-stack" usr/local/bin/kiwi-stack
+            printf 'services:\n  kn-app:\n    image: app:2\n  kn-other:\n    image: other:1\n' > docker-compose.yml
+        ''')
+        apply = '''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_PREFIX=kn KS_STACK_SERVICES=(kn-app kn-other)
+            KS_STACK_IMAGES=(app:2) KS_STACK_LEASED=()
+            ks_stack_pull
+            ks_pull_waits
+            ks_docker_up
+            [[ ${#KS_PULL_MISSING[@]} == 0 ]]
+            ks_images_said
+        '''
+        for _ in range(2):
+            self.assertIn('not updated yet: app:2', self.shell(apply))
+            self.assertEqual((self.settings.parent / 'pull-pending').read_text(), 'app:2\n')
+        calls = (self.home / 'calls').read_text().splitlines()
+        self.assertEqual(calls[0], 'tag sha256:old app:2')
+        self.assertEqual(len(calls), 3)
+        for line in calls[1:]:
+            self.assertNotIn('kn-app', line)
+            self.assertIn('kn-other', line)
+        self.assertIn('images: app:2=new', self.shell('touch online; ' + apply))
+        self.assertEqual((self.home / 'local-image').read_text(), 'sha256:new\n')
+        self.assertTrue((self.home / 'calls').read_text().splitlines()[-1].endswith('up --detach --remove-orphans'))
+
     def test_room(self):
         self.stub('podman', 'if [[ $1 == info ]]; then echo "$PWD"; elif [[ $1 == ps ]]; then echo "$USE" >> looked; fi')
         self.stub('df', 'echo "$USE%"')
@@ -587,6 +849,14 @@ EOF
             self.shell('./kiwi-stack mesh-route')
         self.assertEqual((self.home / 'routes').read_text().splitlines(),
                          ['route replace 10.1.0.0/16 via 10.0.0.1', 'route del 10.1.0.0/16 dev podman0'])
+
+    def test_docker_up_sets_mesh_route(self):
+        self.stack('docker', 'STACK_MESH_SUBNET=10.8.0.0/16\nSTACK_MESH_VIA=172.18.0.4\n')
+        self.stub('ip', 'echo "$*" >> calls')
+        self.stub('docker', 'if [[ $1 == compose && $4 == up ]]; then echo up >> calls; fi')
+        self.shell('touch docker-compose.yml; ./kiwi-stack up')
+        self.assertEqual((self.home / 'calls').read_text().splitlines(),
+                         ['up', 'route replace 10.8.0.0/16 via 172.18.0.4'])
 
     def test_proxy(self):
         self.shell('''
@@ -687,6 +957,18 @@ exec /usr/bin/awk "$@"''')
             self.shell("""eval "$(sed -n '/^[rs][ey][a-z]*_file() {/,/^}/p; /^WENT_BACK=/,/^remember_images() {/p' kiwi-stack | sed '$d')"
 """ + command, 1)
             self.assertEqual((self.home / 'var/lib/kiwi-server/update-went-back').read_text(), notes)
+
+    def test_docker_updates_off(self):
+        self.stack('docker', 'STACK_AUTO_UPDATE=off\n')
+        (self.home / 'kiwi').mkdir()
+        self.stub('kiwi/backup.sh', 'echo backup >> calls')
+        self.stub('docker', 'echo "$*" >> calls')
+        self.stub('systemctl', 'echo "$*" >> calls')
+        result = self.shell('mkdir run; touch calls; ./kiwi-stack update')
+        self.assertNotRegex((self.home / 'calls').read_text(), r'\b(backup|pull|up|restart)\b')
+        message = 'Automatic updates are off. Docker skips the pull, backup and restarts.'
+        self.assertIn(message, result)
+        self.assertIn(message, ' '.join(USAGE.split()))
 
     def test_backup_changes_settings(self):
         self.stack('podman')
@@ -882,6 +1164,32 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             [[ -f names/.b.kiwi-new && $(cat names/b) == other ]]
             grep -q '/names/.b[.]' synced
         ''')
+
+    def test_docker_cache_and_apt(self):
+        self.stub('ip', 'echo "default via 192.168.1.1 dev eth0"')
+        self.stub('curl', '[[ -f near && $* == *cache.site:443:192.168.1.3* ]] && echo 200')
+        self.stub('timeout', '[[ $* == *"/dev/tcp/192.168.1.3/3142"* ]]')
+        self.stub('dockerd', '[[ $1 == --validate ]]')
+        self.stub('systemctl', '[[ $* == "reload docker.service" ]]')
+        self.shell('''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_OS=debian KS_ROLE_CACHE_AT=("cache.site 192.168.1.3")
+            declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]="https://cache.site/")
+            chown() { :; }
+            ks_local_cache
+            grep -q cache-near etc/systemd/system/apt-daily.service.d/60-kiwi-cache.conf
+            KS_ROLE_APT_PROXY=http://cache.site:3142
+            ks_local_cache
+            touch near
+        ''')
+        daemon = self.home / 'etc/docker/daemon.json'
+        proxy = 'usr/local/bin/kiwi-apt-proxy http://deb.debian.org/debian'
+        self.shell('./kiwi-stack cache-near')
+        self.assertEqual(self.shell(proxy), 'http://192.168.1.3:3142\n')
+        self.assertEqual(json.loads(daemon.read_text()), {'registry-mirrors': ['https://cache.site']})
+        self.shell('rm near; ./kiwi-stack cache-near')
+        self.assertEqual(self.shell(proxy), 'DIRECT\n')
+        self.assertFalse(daemon.exists())
+        self.assertIn('https://cache.site/', REFERENCE)
 
     def test_cache(self):
         self.stack('docker')

@@ -15,7 +15,7 @@ start with `KS_`.
 | `KS_VERSION` | Who made the bundle and which version, shown in the apply log and in `stack.env`. |
 | `KS_HOST`, `KS_HOSTNAME`, `KS_DOMAIN`, `KS_TARGET`, `KS_ROLE`, `KS_ADMIN_USER`, `KS_TIMEZONE` | The machine: its names, its system, its role, its admin user and its time zone. |
 | `KS_ROLE_PRESET`, `KS_ROLE_DOCKER_SOURCE`, `KS_ROLE_DAILY_VPN_RESTART`, `KS_ROLE_WEEKLY_UPDATE` | Settings of the role: the preset, where docker comes from, and the times of the two timers. |
-| `KS_ROLE_REGISTRY_MIRRORS`, `KS_ROLE_CACHE_AT` | List mirrors in order, separated by spaces. Docker only mirrors `docker.io`. Give it an HTTPS host such as `cache.home` without a repository path. The second list gives the last known LAN address of each cache as `NAME ADDRESS`. |
+| `KS_ROLE_REGISTRY_MIRRORS`, `KS_ROLE_CACHE_AT` | List mirrors in order, separated by spaces. Docker only mirrors `docker.io`. Give it an HTTPS host such as `cache.site` or `https://cache.site/` without a repository path. Either spelling enables the LAN check before system updates. The second list gives the last known LAN address of each cache as `NAME ADDRESS`. |
 | `KS_ROLE_APT_PROXY` | On Debian and Armbian, an optional `http://HOST:PORT` for HTTP sources at `deb.debian.org` and `security.debian.org`. Other sources go direct, as do these when the proxy is away. |
 | `KS_STACK=1` | The bundle has a stack. |
 | `KS_STACK_DIR`, `KS_STACK_USER`, `KS_STACK_PREFIX`, `KS_STACK_RUNTIME` | The stack's directory, its service user, the prefix of its container names, and `podman` or `docker`. |
@@ -52,7 +52,7 @@ Host units are in `host-units/`, the unit files of the containers in
 | Variable | What it does |
 |---|---|
 | `KIWI_STACK_LIB` | Gives the command another path to `lib.sh`. |
-| `KS_HOLD_RESTARTS=1` | Lets [podman restarts wait](apply.md#restarts-that-wait). |
+| `KS_HOLD_RESTARTS=1` | Lets [restarts wait for the update window](apply.md#restarts-that-wait) on Podman and Docker. |
 | `KIWI_NO_BACKUP_FOR`, `KIWI_UPDATE_NO_BACKUP=1` | Skip the backup before a new version for named apps on apply or held, or for all apps on apply, held or update. |
 | `KIWI_DATA_FROM="APP:docker"` | Which data an app goes on with when [both runtimes have some](apply.md#a-change-of-the-container-runtime), `docker` or `podman`. Several are separated by spaces. |
 | `KS_TIMES=1` | Shows changed files and how long apply steps took from half a second on. |

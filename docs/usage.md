@@ -19,7 +19,7 @@ stack's settings and its disk.
 | `kiwi-stack update --go-back NAME` | Puts `NAME` back on the image an update kept for it and checks it there. Check the data of all containers that share the image name first. |
 | `kiwi-stack update --forget NAME` | Drops the update note for `NAME`. A later update can try that image again. |
 | `kiwi-stack vpn-restart` | Restarts the VPN client and its dependents. A stopped dependent that needs permission stays stopped. A daily timer runs this when the bundle asks for it. |
-| `kiwi-stack held` | Runs the restarts in `/etc/kiwi-server/restart-pending`. With podman, an app whose [backup fails](apply.md#an-app-that-waits-for-its-backup) waits, the others restart and the host units wait until all are done. With Docker, a failed backup holds all restarts. Compose replaces changed containers and kiwi-stack restarts those still using old files. A network change restarts `kiwi-stack.service`. kiwi-server's agent runs this in the update window or when asked. With nothing waiting it says `nothing is held`. |
+| `kiwi-stack held` | Runs the restarts in `/etc/kiwi-server/restart-pending`. With podman, an app whose [backup fails](apply.md#an-app-that-waits-for-its-backup) waits, the others restart and the host units wait until all are done. With Docker, a failed backup or pending image pull holds all restarts. Compose replaces changed containers and kiwi-stack restarts those still using old files. A network change restarts `kiwi-stack.service`. kiwi-server's agent runs this in the update window or when asked. With nothing waiting it says `nothing is held`. |
 | `kiwi-stack old-images [quiet\|room]` | Removes [old images](#old-images) of the stack and reports the space freed when it can measure it. An apply and an update use `quiet` to skip the message when nothing goes. **`room` can also remove previous versions at any disk level.** |
 | `kiwi-stack endpoint` | Resolves the master's name in `wg0.conf` for `wg0.resolved.conf`. A plain address replaces an existing resolved config too. If the file changes and `kiwi-stack.service` is active, it runs `vpn-restart`. For a named master, `kiwi-stack-endpoint.timer` checks every minute. |
 | `kiwi-stack mesh-route` | Sets the route to the mesh through the stack's VPN server or client. Its unit calls this after each start. With a mesh subnet but no `STACK_MESH_VIA`, it removes old routes through container networks so the machine can use its own WireGuard. Without a mesh subnet it does nothing. |
@@ -92,6 +92,10 @@ a restore is tried again once the restore ends.
 down, it names them and exits before checking health. Otherwise it checks
 the running containers. `status` takes one look at each step.
 
+Both commands warn when this machine routes a container’s address outside
+the stack network. Check the routes supplied by DHCP.
+A route warning does not fail the check.
+
 - `healthy` is fine.
 - `unhealthy` fails at once. verify names the container and shows up to 100
   characters of the last nonempty answer.
@@ -101,6 +105,11 @@ the running containers. `status` takes one look at each step.
   `KS_HEALTH_WAIT` to another number of seconds to change that. A container
   that is still starting when its own time is over fails. One whose own time is
   longer than that limit is named as still starting, and that is not a failure.
+
+When Tang is still starting and its check runs less often than once a minute,
+Docker runs Tang’s health check once inside the container for `verify`.
+If it passes, `verify` can finish before the next scheduled check. Otherwise
+it keeps waiting as usual. This does not change the health that `status` reports.
 
 A container without a health check only has to run, as before. A container
 that `kiwi-stack verify` cannot find at all counts as not running once its
@@ -123,9 +132,10 @@ and fails at its end.
 `kiwi-stack update` asks the registry for newer images when the bundle allows
 automatic updates (`STACK_AUTO_UPDATE` is `registry`, the default). Otherwise images
 change with an apply: it asks the registry for every image and restarts the
-containers that run an earlier one. With podman these restarts can
+containers that run an earlier one. On both runtimes these restarts can
 [wait for the update window](apply.md#restarts-that-wait). With automatic
-updates off, `update` skips the pull, backup and restarts on both runtimes.
+updates off, `update` skips the pull, backup and restarts on both runtimes. On Docker it says
+“Automatic updates are off. Docker skips the pull, backup and restarts.”
 The weekly timer, when set, adds a fixed delay of up to two hours per machine.
 
 After an update that restarted a container of the stack, kiwi-stack starts the
@@ -141,6 +151,13 @@ An update shares the lock `/run/kiwi-apply.lock` with every apply.
 Docker takes the lock and pulls the images once. It compares each image ID
 with the one its running container uses. If they all match, it skips the backup
 and leaves the containers alone.
+
+When the image disk is at least 75 % full, Docker updates one image at a time
+if it can match each image to a service. It makes one backup before the first
+change. It checks the containers that changed and removes unused images before
+the next pull. It can pull an image for a sleeping app without waking it.
+If it cannot match the images, Compose pulls them in sequence
+and starts the changed containers after all the pulls succeed.
 
 Podman asks the registry with `podman auto-update --dry-run` without pulling.
 It skips the backup when nothing is newer and no notes or changed names need checking.
@@ -158,14 +175,15 @@ It waits up to 15 minutes and exits with 75 if the lock is still taken.
 If a registry does not answer during a pull with docker or an automatic
 update with podman, kiwi-stack tries again after 60 and then 180 seconds.
 After three misses it postpones the update. A postponed update or a failed
-pull during a one-at-a-time podman update gets another try in six hours
+pull during a one-at-a-time update gets another try in six hours
 when `systemd-run` is available.
 
 When a pull has to wait, the update says `not updated yet: IMAGE` for each
 image that waits. It exits with 75 and tries again in six hours. A failure
 of podman, docker or a container keeps its own exit code. The running app
-keeps its image. With docker, no container starts on a new image until the
-whole pull goes through.
+keeps its image. During a one-at-a-time update, services already updated
+keep their new images. Otherwise Docker waits for the whole pull to succeed
+before starting any new image.
 
 The last line lists the images the update checked, in order by name.
 Each word after `images:` is an image name, an equals sign and its result.
@@ -336,13 +354,16 @@ never by force, so podman or docker refuses an image that something uses after
 all. For an image without a tag, podman supplies its old names and docker
 its digests. If the runtime knows no names for it, the image stays.
 
-On podman an apply can also make room **before** a pull. From 85 % full,
+An apply can also make room **before** a pull. From 85 % full,
 if both versions may not fit and the registry has the new image, it first
 tries `old-images room`. The VPN, name services, control page and the
 stack's reverse proxy keep running. An app whose restart waits for the
-update window keeps running too.
+update window keeps running too. Docker leaves every running container
+and its image in place while making room. If Docker cannot measure the
+available space or the image size, it waits for a pull to report a full
+disk before removing previous versions.
 
-An ordinary app can stop briefly if another name the stack needs keeps
+On Podman an ordinary app can stop briefly if another name the stack needs keeps
 its image here. To remove the only copy, the apply needs its digest and
 the sizes from the registry must show that the new image fits once the
 old one goes. Without those sizes or Python 3 to read them, the only copy
