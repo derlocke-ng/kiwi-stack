@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.1 — The network's names with both families
+
+- **A machine's Pi-hole answers the network's names with their second, IPv6 address too**, once the network has one. The IPv6 line stands beside the IPv4 line, never in its place; a network without IPv6 gets the same files as before.
+
 ## 0.15.0 — The stack's bridge can have IPv6
 
 - **The stack's bridge can have IPv6.** When a bundle asks for it, the whole stack restarts once, at the apply or in the update window. A power cut in between is finished at the next start; when the change cannot be done, the stack starts on IPv4 and says so.
