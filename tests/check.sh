@@ -2460,6 +2460,10 @@ fd00::5 v6.kiwi
 ZONE
 )
 [[ $(view "$z" gate-b) == "$phones" ]] || { echo "the view of the second master'"'"'s range is wrong"; exit 1; }
+# a second address, in IPv6: beside the first one, never in its place; a machine without one ("-") has only the first
+{ cat "$z"; printf "AAAA\tquince.kiwi\t-\t-\t-\tfd00:1::40\tfd00:1::40\nAAAA\tm1.kiwi\t-\t-\t-\t-\t-\n"; } > "$d/both.tsv"
+[[ $(view "$d/both.tsv" gate) == "$(printf "%s\n" "$one" "fd00:1::40 quince.kiwi" | LC_ALL=C sort)" ]] || { echo "a name with both families must have both"; exit 1; }
+[[ $(view "$d/both.tsv" gate-b) == "$(printf "%s\n" "$phones" "fd00:1::40 quince.kiwi" | LC_ALL=C sort)" ]] || { echo "both families in the second range"; exit 1; }
 # a name twice (a machine'"'"'s and a dns.extra_records line): one address, the last line'"'"'s
 printf "kiwi-zone\t1\tkiwi\tgate\nA\tnas.kiwi\t-\t-\textra\t192.168.1.50\nA\tnas.kiwi\t-\t-\t-\t10.8.0.9\n" > "$d/twice.tsv"
 [[ $(view "$d/twice.tsv" gate) == "10.8.0.9 nas.kiwi" ]] || { echo "a name twice must answer once, the last line"; exit 1; }

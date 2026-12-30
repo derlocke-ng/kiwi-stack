@@ -4472,7 +4472,7 @@ ks_stack_names_view() {
 # `kiwi-stack names` runs it with every report of the agent, an apply before and after its files (ks_stack_names).
 KS_NAMES_ZONE=${KS_NAMES_ZONE:-/var/lib/kiwi-server/engine/names/zone.tsv}
 ks_names_view() {  # ZONE [MASTER]: the names at their addresses in MASTER's column (without one: the first master's),
-    # unsorted; fails on a zone of another format. One address for a name, its last line's, as kiwi-server reads a zone:
+    # unsorted; fails on a zone of another format. One address per family for a name, its last line's, as kiwi-server reads a zone:
     # two lines for one name (a machine's and a dns.extra_records one) gave dnsmasq both (backlog 4, 18 Dec 2026)
     awk -F'\t' -v as="${2:-}" '
         NR == 1 {                               # kiwi-zone FORMAT DOMAIN MASTER...: the column of master AS
@@ -4481,11 +4481,11 @@ ks_names_view() {  # ZONE [MASTER]: the names at their addresses in MASTER's col
             for (i = 4; i <= NF; i++) if (as != "" && $i == as) { col = i + 2; break }
             next
         }
-        $1 != "A" { next }                      # A NAME - - FLAGS ADDRESS...
-        { if ($col ~ /^[0-9A-Fa-f:.]+$/ && $2 ~ /^[A-Za-z0-9_.-]+$/) at[$2] = $col }
+        $1 != "A" && $1 != "AAAA" { next }      # A NAME - - FLAGS ADDRESS...
+        { if ($col ~ /^[0-9A-Fa-f:.]+$/ && $2 ~ /^[A-Za-z0-9_.-]+$/) at[$1, $2] = $col " " $2 }
         END {
             if (bad || NR == 0) exit 1
-            for (n in at) print at[n] " " n
+            for (n in at) print at[n]
         }
     ' "$1"
 }
