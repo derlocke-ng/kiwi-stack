@@ -5095,9 +5095,21 @@ ks_stack_firewall() {
     fi
 }
 
+ks_without_ipv6() {   # a kernel without IPv6 starts no container that names one of its settings: they are left out, the container runs on IPv4
+    [[ ! -e ${KS_IPV6_SETTINGS:-/proc/sys/net/ipv6} ]] || return 0
+    local key text less
+    for key in stack/docker-compose.yml "${KS_STACK_QUADLETS[@]/#/quadlet/}"; do
+        text=$(ks_content "$key"; echo .)
+        less=$(sed -E '/^[[:blank:]]*(-[[:blank:]]+|Sysctl=)"?net\.ipv6\./d' <<< "$text")
+        [[ $less != "$text" ]] || continue
+        KS_FILES[$key]=$(printf '%s' "${less%.}" | base64 -w0)
+    done
+}
+
 ks_stack_apply() {
     (( KS_STACK )) || ks_die "ks_stack_apply called for a role without modules"
     local u=$KS_STACK_USER unit url step restarted=0 touched=()
+    ks_without_ipv6
     ks_change_on
     ks_stack_snapshot       # (the stack as it is before anything changes: what verify holds this apply to)
     ks_took "before the stack"
