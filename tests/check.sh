@@ -1113,8 +1113,11 @@ KS_STACK_SERVICES=(kn-immich kn-immich-ml kn-nginx); KS_STACK_APPS=("immich|kn-i
 ctr bundle kn-immich-ml ml:4; bundle immich:4; go >/dev/null; echo "${KS_STACK_SERVICES[*]}; ${KS_STACK_QUADLETS[*]}; ${KS_STACK_FILES[*]}; ${KS_STACK_UNITS[*]:-}"; ks_stack_app_lists') == "kn-immich kn-immich-db kn-nginx; "*"; docker-compose.yml:0600 kiwi/backup.sh:0700 kiwi/old.sh:0644 kn-immich/new.conf:0644; 
 immich|kn-immich kn-immich-db|kiwi/old.sh|" ]]
     # it cannot stay as it is: its network changes with this apply, or the stack moves to another runtime. Then nothing is touched
-    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 1) == "die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
+    # (the question for a program comes right before the sentence, and only where it ends the apply)
+    [[ $(ab $rt 'export BACKUP_FAILS=immich NET=172.9.0.0; bundle immich:4; go' | tail -n 2) == "kiwi-asks: without-backup immich
+die: the backup before the new version of immich failed"*"The stack was not touched"*"KIWI_NO_BACKUP_FOR=immich" ]]
     [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go "$KS_STACK_RUNTIME" "$W/here"' | tail -n 1) == "die: "* ]]
+    [[ $(ab $rt 'export BACKUP_FAILS=immich; bundle immich:4; go') != *kiwi-asks* ]]
 done
 # (docker starts the whole stack anew: a compose file that would not do, or one that names the new image already, stops it)
 [[ $(ab docker 'export BACKUP_FAILS=immich CONFIG_RC=1; bundle immich:4; go' | tail -n 1) == "die: "* ]]
@@ -2155,6 +2158,59 @@ rm "$tmp/nm/router"
 if nm_try 10.79.0.119/24 10.79.0.9 2>/dev/null; then echo "an address without its router must fail"; exit 1; fi
 [[ $(cat "$tmp/nm/up") == "Wired connection 1" && $(cat "$tmp/nm/has") == 10.79.0.121/24 ]] || { echo "the connection from before is not back"; exit 1; }
 if grep -q kiwi-static "$tmp/nm/profiles"; then echo "the profile that did not work is still there"; exit 1; fi
+# With systemd-networkd the card takes its address from the file on reconfigure.
+# Without that file the original DHCP profile takes over.
+nd=$tmp/networkd
+mkdir -p "$nd/bin" "$nd/etc"
+cat > "$nd/bin/stub" <<'E'
+#!/bin/bash
+cd "$ND" || exit 1
+case "${0##*/} $*" in
+    "systemctl is-active --quiet systemd-networkd") ;;
+    "networkctl status enp1s0") echo "State: routable (configured)" ;;
+    "networkctl reload") echo reload >> log ;;
+    "networkctl reconfigure enp1s0")
+        file=etc/05-kiwi-lan.network
+        if [[ -f $file ]]; then addr=$(sed -n 's/^Address=//p' "$file"); else addr=10.79.0.121/24; fi
+        echo "reconfigure $addr" >> log
+        [[ ! -e refuse ]] || { rm refuse; exit 1; }
+        echo "$addr" > has ;;
+    "ip -o -4 route show default") echo "default via 10.79.0.1 dev enp1s0" ;;
+    "ip -o -4 addr show dev enp1s0"*) echo "2: enp1s0 inet $(cat has) brd x" ;;
+    "ip neigh show 10.79.0.1 dev enp1s0") echo "10.79.0.1 lladdr 52:54:00:00:00:01 REACHABLE" ;;
+    "sleep "*) ;;
+    *) exit 1 ;;
+esac
+E
+chmod +x "$nd/bin/stub"
+for n in ip systemctl networkctl ping nmcli sleep; do ln -s stub "$nd/bin/$n"; done
+nd_try() {
+    ND=$nd KS_SYS_NET=$nd/sys PATH=$nd/bin:$PATH bash -euo pipefail -c "${block//\/etc\/systemd\/network/$nd/etc}" x address "$@"
+}
+nd_fail() {
+    local rc=0
+    : > "$nd/log"
+    nd_try "$1" "$2" 2>"$nd/err" || rc=$?
+    [[ $rc == 4 ]] || { echo "The failed address change returned $rc instead of 4."; cat "$nd/err"; exit 1; }
+    diff -u <(printf 'reload\nreconfigure %s\n' "$1" "$3") "$nd/log"
+}
+lan=$nd/etc/05-kiwi-lan.network
+echo 10.79.0.121/24 > "$nd/has"
+nd_fail 10.79.0.119/24 10.79.0.9 10.79.0.121/24
+[[ ! -e $lan && $(nd_try) == "enp1s0 10.79.0.121/24 dhcp" ]]
+nd_try 10.79.0.119/24 10.79.0.1 10.79.0.2 10.79.0.3 | grep -q "enp1s0 has 10.79.0.119/24 now"
+[[ $(nd_try) == "enp1s0 10.79.0.119/24 fixed" ]]
+diff -u <(printf '%s\n' '[Match]' Name=enp1s0 '[Network]' DHCP=no IPv6AcceptRA=yes Address=10.79.0.119/24 Gateway=10.79.0.1 DNS=10.79.0.2 DNS=10.79.0.3) <(grep -vE '^#|^$' "$lan")
+nd_try 10.79.0.120/24 10.79.0.1 10.79.0.4 | grep -q "enp1s0 has 10.79.0.120/24 now"
+[[ $(grep '^DNS=' "$lan") == DNS=10.79.0.4 && $(nd_try) == "enp1s0 10.79.0.120/24 fixed" ]]
+cp "$lan" "$nd/before"
+nd_fail 10.79.0.122/24 10.79.0.9 10.79.0.120/24
+cmp "$lan" "$nd/before"
+[[ $(nd_try) == "enp1s0 10.79.0.120/24 fixed" ]]
+# A failed reconfigure must also put the working file back for the next boot.
+touch "$nd/refuse"
+nd_fail 10.79.0.122/24 10.79.0.1 10.79.0.120/24
+cmp "$lan" "$nd/before"
 # A calendar timer that runs and gets another time is stopped before systemd reads it, and counts from now when it starts
 # again: else it fires at once when the new time lies between its last run and now (tests/timer-systemd.sh shows that with
 # systemd itself). A persistent one: its stamp set to now, also when it does not run or its unit is new (turned off and on

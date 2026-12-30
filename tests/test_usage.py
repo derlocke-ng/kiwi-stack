@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -111,6 +112,62 @@ class Usage(unittest.TestCase):
                 self.assertIn('DNS=1.1.1.1', (self.home / 'etc/systemd/network/05-kiwi-lan.network').read_text())
         self.assertEqual(set(managers), set(re.findall(r'systemd-networkd|NetworkManager', row)))
         self.assertIn('address [ADDRESS/PREFIX GATEWAY [DNS...]]', self.shell('./kiwi-stack address bad', 1))
+
+    def test_address_and_a_phone(self):
+        """A phone on a USB cable is a network card with a default route: it never gets the machine's address (backlog 411)"""
+        self.env['KS_SYS_NET'] = str(self.home / 'sys')
+        self.stub('ip', '''case "$*" in
+          *route*) cat routes ;;
+          *addr*) echo "2: eth0 inet 192.168.1.30/24" ;;
+          neigh*) echo "192.168.1.1 lladdr aa:bb:cc:dd:ee:ff" ;;
+        esac''')
+        self.stub('systemctl', '[[ "$*" == *NetworkManager* ]]')
+        self.stub('nmcli', 'echo "$*" >> calls; [[ $* != *match.driver* || ! -e old ]] || exit 2; echo kiwi-static')
+        lan, usb = 'default via 192.168.1.1 dev eth0\n', 'default via 192.168.42.129 dev usb0\n'
+
+        def cards(routes, **driver):
+            shutil.rmtree(self.home / 'sys', ignore_errors=True)
+            for card, name in driver.items():
+                (self.home / 'sys' / card / 'device').mkdir(parents=True)
+                (self.home / 'sys' / card / 'device/driver').symlink_to('../../../bus/drivers/' + name)
+            (self.home / 'routes').write_text(routes)
+            (self.home / 'calls').write_text('')
+
+        def matched():
+            return re.findall(r'^connection modify kiwi-static match.driver (.*)$', (self.home / 'calls').read_text(), re.M)
+        for card, others in (('r8169', '!cdc_ether,!cdc_ncm'), ('cdc_ncm', '!cdc_ether'), ('cdc_ether', '!cdc_ncm')):
+            for phone in ('rndis_host', 'ipheth'):
+                with self.subTest(card=card, phone=phone):
+                    cards(usb + lan, eth0=card, usb0=phone)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,' + others])
+                    self.assertIn('connection up kiwi-static ifname eth0', (self.home / 'calls').read_text())
+        # a phone whose driver is a USB network card's too: the other card, whichever stands first, and a route without a gateway as well
+        for phone in ('cdc_ncm', 'cdc_ether'):
+            for routes in (usb + lan, lan + usb, 'default dev usb0 scope link\n' + lan, 'default dev usb0 scope link\ndefault dev eth0 scope link\n'):
+                with self.subTest(phone=phone, routes=routes):
+                    cards(routes, eth0='r8169', usb0=phone)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,!cdc_ether,!cdc_ncm'])
+        # a USB network card with the first route keeps the address beside a tunnel, which has no driver; a phone alone never does
+        for card, others in (('cdc_ncm', '!cdc_ether'), ('cdc_ether', '!cdc_ncm')):
+            for tunnel in ('default dev wg0 scope link metric 500\n', 'default via 10.9.0.1 dev tun0 metric 500\n'):
+                with self.subTest(card=card, tunnel=tunnel):
+                    cards(lan + tunnel, eth0=card)
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+                    self.shell('./kiwi-stack address 192.168.1.30/24 192.168.1.1')
+                    self.assertEqual(matched(), ['!rndis_host,!ipheth,' + others])
+                    cards(lan + tunnel + usb, eth0=card, usb0='rndis_host')
+                    self.assertEqual(self.shell('./kiwi-stack address'), 'eth0 192.168.1.30/24 fixed\n')
+        for routes in (usb, 'default dev usb0 scope link\n'):
+            cards(routes, usb0='rndis_host')
+            self.assertIn("a phone's does not count", self.shell('./kiwi-stack address', 3))
+        # a card without a driver of its own (a bridge), and a NetworkManager that does not know the setting: the address all the same
+        cards(lan)
+        self.assertIn('eth0 has 192.168.1.30/24 now', self.shell('touch old; ./kiwi-stack address 192.168.1.30/24 192.168.1.1'))
+        self.assertIn('ipv4.addresses 192.168.1.30/24', (self.home / 'calls').read_text())
 
     def test_reference(self):
         bundle = """KS_VERSION=1 KS_ROLE=master KS_STACK_USER=app KS_STACK_PREFIX=kn KS_STACK_RUNTIME=podman
@@ -375,8 +432,17 @@ declare -A KS_ROLE_REGISTRY_MIRRORS=([docker.io]=cache.home/docker.io)
         self.assertFalse(daemon.exists())
         self.shell('rm refuse; ' + apply)
         previous = daemon.read_bytes()
+        # (what takes its place is on the disk first, on the way back too: a power cut must not leave an empty one)
+        self.stub('sync', 'echo "synced $(cat "${!#}")" >> calls')
+        self.stub('mv', 'if [[ ${!#} == */daemon.json ]]; then echo "in place $(cat "${@: -2:1}")" >> calls; fi; exec /usr/bin/mv "$@"')
         self.assertIn('reload', self.shell('touch refuse near; ./kiwi-stack cache-near'))
         self.assertEqual(daemon.read_bytes(), previous)
+        steps = [line for line in calls.read_text().splitlines() if 'registry-mirrors' in line or 'reload' in line]
+        new, before = ('{"registry-mirrors":["https://%smirror.home:5000"]}' % near for near in ('cache.home", "https://', ''))
+        self.assertEqual(steps[-5:], ['synced ' + new, 'in place ' + new, 'reload docker.service', 'synced ' + before, 'in place ' + before])
+        (self.home / 'sync').unlink()
+        (self.home / 'mv').unlink()
+        calls.write_text('reload docker.service\n' * 3)
         daemon.write_text('{"debug":false}\n')
         self.assertIn('daemon.json', self.shell('touch near; ./kiwi-stack cache-near'))
         self.assertEqual(daemon.read_text(), '{"debug":false}\n')
@@ -455,6 +521,39 @@ EOF
             ks_stack_preflight
         '''))
         self.assertIn('--entrypoint nginx nginx:1 -t\na.example\nembedded', calls.read_text())
+
+    def test_a_preflight_that_ends_early_leaves_nothing(self):
+        """Its copy holds the certificates"""
+        self.stub('podman', '''if [[ $1 == run ]]; then
+            ls run >> seen
+            [[ -z $APPLY ]] || kill -TERM $APPLY
+        fi''')
+        self.stub('timeout', 'shift; exec "$@"')
+        self.shell('''
+            mkdir -p quadlets app stack/app installed run/kiwi-preflight.killed
+            echo key > app/privkey.pem
+            printf 'Image=app\\nVolume=%s/stack/app/privkey.pem:/key:ro\\nVolume=%s/stack/app/more:/more:ro\\n' "$PWD" "$PWD" > quadlets/kn-app.container
+        ''')
+        check = '''. ./lib.sh
+            KS_STACK_DIR=$PWD/stack KS_BUNDLE_DIR=$PWD KS_PREFLIGHT_DIR=$PWD/run KS_QUADLET_DIR=$PWD/installed
+            KS_STACK_FILES=(app/privkey.pem:0600 app/more/a:0644) KS_STACK_CHECKS=("kn-app|check") KS_WG_SCRIPT=
+            ks_wg_preflight() { :; }
+            trap 'echo the end of the apply' EXIT
+        '''
+        run = self.home / 'run'
+        self.shell(check + 'KS_STACK_CHECKS=(); ks_stack_preflight')         # (of a run that was killed: any later one)
+        self.assertEqual(list(run.iterdir()), [])
+        # a file that cannot be copied, and an end from outside. The trap of the apply itself stays
+        self.env['APPLY'] = ''
+        self.assertIn('the end of the apply', self.shell(check + 'ks_stack_preflight', 1))
+        self.assertEqual(list(run.iterdir()), [])
+        self.shell('mkdir app/more; echo a > app/more/a')
+        self.assertIn('the end of the apply', self.shell(check + 'export APPLY=$$; ks_stack_preflight', -15))
+        self.assertRegex((self.home / 'seen').read_text(), r'^kiwi-preflight\.\w+\n$')
+        for _ in range(50):         # (the question goes on without the apply, and cleans up at its end)
+            if list(run.iterdir()):
+                time.sleep(0.1)
+        self.assertEqual(list(run.iterdir()), [])
 
     def test_update(self):
         self.stack('docker')
@@ -688,14 +787,53 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             ks_stack_names_live a.container; grep -qx $'fd00::1\tone' hosts
         ''')
 
-    def test_proxy_workers(self):
+    def test_ready_and_lease(self):
+        calls = self.home / 'calls'
+        self.stub('systemctl', 'echo "$*" >> calls; [[ $1 != start || ! -e fail ]]')
+        self.stub('docker', 'echo "${*:4}" >> calls; [[ $* != *" up "* || ! -e fail ]]')
         for runtime in ('docker', 'podman'):
-            self.stack(runtime, 'STACK_READY=spare\n')
-            self.stub(runtime, '[[ $* != *" sh -c "* ]] || echo 123')
+            self.stack(runtime, 'STACK_READY="kn-spare kn-spare-db"\nSTACK_LEASED="kn-app kn-app-db"\n')
+            for verb, name, profile in [('ready', 'kn-spare', 'kiwi-ready'), ('lease', 'kn-app', 'kiwi-leased')]:
+                with self.subTest(runtime=runtime, verb=verb):
+                    calls.write_text('')
+                    self.shell(f'./kiwi-stack {verb} start unknown', 1)
+                    self.shell(f'./kiwi-stack {verb} start {name}-db unknown')
+                    self.shell(f'./kiwi-stack {verb} stop')
+                    if runtime == 'podman':
+                        expected = ['daemon-reload'] if verb == 'ready' else []
+                        expected += [f'start {name}-db.service', f'stop {name}.service', f'stop {name}-db.service']
+                    else:
+                        expected = [f'--profile {profile} up --detach {name}-db', f'--profile {profile} stop {name} {name}-db']
+                    self.assertEqual(calls.read_text().splitlines(), expected)
+                    self.shell(f'touch fail; ./kiwi-stack {verb} start', 1)
+                    (self.home / 'fail').unlink()
+
+    def test_proxy_workers(self):
+        conf = self.home / 'kn-nginx/nginx.conf'
+        conf.parent.mkdir()
+        conf.with_name('nginx-ready.conf').write_text('new\n')
+        for runtime in ('docker', 'podman'):
+            self.stack(runtime, 'STACK_READY=spare\nSTACK_LEASED=app\n')
+            self.stub(runtime, '''
+                case "$*" in
+                    "exec kn-nginx sh -c "*) cat worker ;;
+                    "exec kn-nginx nginx -t") cat kn-nginx/nginx.conf >> checked; [[ $MODE != refuse ]] ;;
+                    "exec kn-nginx nginx -s reload") echo reload >> checked; if [[ $MODE == take ]]; then echo 456 > worker; fi ;;
+                esac
+            ''')
             self.stub('systemctl', ':')
-            self.shell('mkdir -p kn-nginx; echo old > kn-nginx/nginx.conf; echo new > kn-nginx/nginx-ready.conf; '
-                       'KS_PROXY_WAIT=0 ./kiwi-stack ready start')
-            self.assertEqual((self.home / 'kn-nginx/nginx.conf').read_text(), 'old\n')
+            for mode in ('take', 'refuse', 'unchanged'):
+                with self.subTest(runtime=runtime, mode=mode):
+                    conf.write_text('old\n')
+                    inode = conf.stat().st_ino
+                    self.env.update(MODE=mode, KS_PROXY_WAIT='0' if mode == 'unchanged' else '1')
+                    self.shell('echo 123 > worker; : > checked; ./kiwi-stack lease start')
+                    self.assertEqual(conf.read_text(), 'old\n')
+                    result = self.shell('./kiwi-stack ready start')
+                    self.assertIn('proxy answers' if mode == 'take' else 'proxy did not take', result)
+                    self.assertEqual((self.home / 'checked').read_text(), 'new\n' if mode == 'refuse' else 'new\nreload\n')
+                    self.assertEqual(conf.read_text(), 'new\n' if mode == 'take' else 'old\n')
+                    self.assertEqual(conf.stat().st_ino, inode)
 
     def test_firewalls(self):
         self.shell('''. ./lib.sh
@@ -795,6 +933,66 @@ else touch updated; fi""")
             ks_time_servers
             grep -q 50-kiwi.conf synced
         ''')
+
+    def test_clock_wait_at_boot(self):
+        waiter = 'systemd-time-wait-sync'
+        binary = '/usr/lib/systemd/' + waiter
+        lib = self.home / 'lib.sh'
+        lib.write_text(lib.read_text().replace(binary, str(self.home / waiter)))
+        self.stub('systemctl', '''
+            case "$*" in
+                "is-enabled -q chronyd.service"|"cat chrony-wait.service"|"is-enabled -q systemd-time-wait-sync.service")
+                    [[ -e chrony ]] ;;
+                is-enabled*|is-active*|cat*) exit 1 ;;
+                *) echo "$*" >> calls ;;
+            esac
+        ''')
+        setup = '. ./lib.sh; chown() { :; }; '
+        calls = self.home / 'calls'
+        self.shell(setup + 'KS_STACK_MODULES=(mesh); ks_time_sync_at_boot')
+        self.assertFalse(calls.exists())
+        self.stub(waiter, 'exit 1')
+        self.stub('chronyc', 'exit 1')
+        self.shell(setup + 'KS_STACK_MODULES=(dns); ks_time_sync_at_boot')
+        self.assertFalse(calls.exists())
+
+        def check_wait(unit, command):
+            drop = self.home / 'etc/systemd/system' / (unit + '.d/90-kiwi.conf')
+            lines = drop.read_text().splitlines()
+            self.assertIn('TimeoutStartSec=120', lines)
+            self.assertIn('ExecStart=', lines)
+            start = next(line for line in lines if line.startswith('ExecStart=/'))
+            self.assertIn(command, start)
+            # A timeout must leave the unit successful so the tunnel can still start.
+            self.assertIn('going on', self.shell(start.split('=', 1)[1]))
+            self.assertIn('enable -q ' + unit, calls.read_text().splitlines())
+            self.assertIn('reset-failed ' + unit, calls.read_text().splitlines())
+
+        self.shell(setup + 'KS_STACK_VPN_CONTAINER=kn-vpn; ks_time_sync_at_boot')
+        check_wait(waiter + '.service', f'timeout 90 {self.home / waiter}')
+        self.shell(setup + ': > calls; touch chrony; KS_STACK_MODULES=(mesh); ks_time_sync_at_boot')
+        check_wait('chrony-wait.service', 'chronyc -h 127.0.0.1,::1 waitsync 30 0.1 0.0 3')
+        self.assertIn('disable -q systemd-time-wait-sync.service', calls.read_text().splitlines())
+
+    def test_timesyncd_servers(self):
+        self.stub('systemctl', '''
+            case "$*" in
+                "cat systemd-timesyncd.service") ;;
+                restart*) echo "$*" >> calls ;;
+                *) exit 1 ;;
+            esac
+        ''')
+        (self.home / 'etc/os-release').write_text('ID=debian\n')
+        drop = self.home / 'etc/systemd/timesyncd.conf.d/50-kiwi.conf'
+        setup = '. ./lib.sh; chown() { :; }; '
+        self.shell(setup + 'KS_STACK_NTP=(10.8.0.1 10.8.0.2); ks_time_servers; ks_time_servers')
+        self.assertEqual(drop.read_text().splitlines()[-2:], [
+            '[Time]', 'NTP=10.8.0.1 10.8.0.2 0.debian.pool.ntp.org 1.debian.pool.ntp.org'])
+        restart = 'restart systemd-timesyncd.service\n'
+        self.assertEqual((self.home / 'calls').read_text(), restart)
+        self.shell(setup + 'KS_STACK_NTP=(); ks_time_servers; ks_time_servers')
+        self.assertFalse(drop.exists())
+        self.assertEqual((self.home / 'calls').read_text(), restart * 2)
 
     def test_stack_env(self):
         self.shell(r'''. ./lib.sh

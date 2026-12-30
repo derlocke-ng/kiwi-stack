@@ -58,6 +58,18 @@ Host units are in `host-units/`, the unit files of the containers in
 | `KS_TIMES=1` | Shows changed files and how long apply steps took from half a second on. |
 | `KS_HEALTH_WAIT`, `KS_RESTORE_WAIT`, `KS_UPDATE_SETTLE` | Seconds to wait for [health checks and restores](usage.md#how-verify-waits), and for a container without a check after an update. Defaults are 300, 900 and 30. |
 
+## Questions for a program
+
+Two questions end an apply until somebody answers them. Right before the sentence that asks, the apply prints a line for programs:
+
+| Line | The answer |
+|---|---|
+| `kiwi-asks: without-backup APP` | `KIWI_NO_BACKUP_FOR=APP`, see [the backup before a new version](apply.md#an-app-that-waits-for-its-backup). |
+| `kiwi-asks: data-from APP NOW docker=BYTES@TIME podman=BYTES@TIME` | `KIWI_DATA_FROM="APP:docker"` or `"APP:podman"`, see [a change of the container runtime](apply.md#a-change-of-the-container-runtime). One line per app. |
+
+`NOW` is the runtime the app runs on. `BYTES` and `TIME` cover the app's volumes that are asked about: their size, and when they were
+last written (Unix time). `?` for `BYTES` means the size is unknown. `-` in place of `BYTES@TIME` means this runtime has no such volume.
+
 ## On the machine
 
 | Path | What it is |
