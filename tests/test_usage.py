@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import base64
 import re
 import shutil
 import subprocess
@@ -908,6 +909,66 @@ esac''')
         self.shell('"$PWD/kiwi-stack" start')
         self.assertEqual(installed.stat().st_mtime_ns, before)
         self.assertTrue((self.settings.parent / 'whole-pending').is_file())
+
+    def test_bridge_image_still_to_come(self):
+        """A restart before the new image is there starts the old one, on the bridge it finds."""
+        self.env['FIXED_IP'] = '1'
+        unit = self.home / 'etc/containers/systemd/kn-app.container'
+        for dual in (True, False):
+            for refuse in (False, True):
+                with self.subTest(dual=dual, refuse=refuse):
+                    for path in (self.home / 'live', self.home / 'active', self.settings, self.settings.parent / 'whole-pending'):
+                        path.unlink(missing_ok=True)
+                    self.bridge('podman', not dual)
+                    old = unit.read_text()
+                    self.bridge('podman', dual, hold=True)
+                    note = self.settings.parent / 'whole-pending'
+                    lines = note.read_text().splitlines()
+                    at = next(i for i, x in enumerate(lines) if x.startswith('@ kn-app.container '))
+                    fields = lines[at].split(' ')
+                    new = base64.b64decode(fields[3]).decode().replace('app:1', 'app:2')
+                    lines[at] = ' '.join([*fields[:3], base64.b64encode(new.encode()).decode()])
+                    note.write_text('\n'.join(lines) + '\n')
+                    unit.write_text(old)
+                    (self.settings.parent / 'pull-pending').write_text('app:2\n')
+                    if refuse:
+                        self.shell('touch refuse; "$PWD/kiwi-stack" start', 1)
+                        self.assertNotIn('IP6=', unit.read_text())
+                        self.shell('rm refuse')
+                    self.shell('"$PWD/kiwi-stack" start')
+                    self.assertIn('Image=app:1', unit.read_text())
+                    (self.settings.parent / 'pull-pending').unlink()
+
+    def test_bridge_way_back_noted_again(self):
+        """A second apply while the way back to IPv4 waits: its ports count, not those of the first."""
+        self.bridge('podman', True)
+        self.bridge('podman', False, hold=True)
+        note = self.settings.parent / 'whole-pending'
+        note.write_text(re.sub('(?m)^@ports .*', '@ports 1/tcp', note.read_text()))
+        self.bridge('podman', False, hold=True)
+        self.assertNotIn('@ports 1/tcp', note.read_text())
+        self.assertIn('@want false knet stack.network', note.read_text())
+        self.shell('./kiwi-stack held')
+        self.assertFalse(note.exists())
+        self.bridge('podman', False, hold=True)
+        self.assertFalse(note.exists())
+
+    def test_whole_start_failure(self):
+        """With an image missing, a stack without IPv6 goes on as ever; only a bridge change stays noted."""
+        script = """
+            . ./lib.sh
+            KS_STACK_RUNTIME=docker KS_HELD=0
+            mkdir -p etc/kiwi-server
+            printf '%s' '{note}' > "$(ks_pending_whole)"
+            ks_restart_whole() {{ return 1; }}
+            ks_or_missing() {{ echo missing; }}
+            ks_apply_whole
+            [[ $KS_HELD == {held} && {there} -e $(ks_pending_whole) ]]
+        """
+        self.stack('docker')
+        self.env['KS_PENDING'] = str(self.settings.parent / 'restart-pending')
+        self.assertIn('missing', self.shell(script.format(note='', held=0, there='!')))
+        self.assertIn('missing', self.shell(script.format(note='docker', held=1, there='')))
 
     def test_bridge_start_busy(self):
         self.env["FIXED_IP"] = "1"

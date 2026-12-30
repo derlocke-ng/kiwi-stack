@@ -4000,7 +4000,9 @@ ks_bridge_files() { # restore | fallback
         dir=$KS_STACK_DIR KS_BRIDGE_FILES=(docker-compose.yml)
     else
         mapfile -t KS_BRIDGE_FILES < <(awk '$1 ~ /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.network$/ {print $1}' "$whole")
-        for svc in ${STACK_SERVICES:-} ${STACK_READY:-} "${KS_STACK_SERVICES[@]}" "${KS_STACK_READY[@]}"; do KS_BRIDGE_FILES+=("$svc.container"); done
+        for svc in ${STACK_SERVICES:-} ${STACK_READY:-} ${STACK_LEASED:-} "${KS_STACK_SERVICES[@]}" "${KS_STACK_READY[@]}" "${KS_STACK_LEASED[@]}"; do
+            KS_BRIDGE_FILES+=("$svc.container")
+        done
     fi
     if [[ $1 == fallback ]] && ! grep -q '^@ ' "$whole"; then
         {
@@ -4019,6 +4021,9 @@ ks_bridge_files() { # restore | fallback
         file=$dir/$q
         [[ -f $file && ! -L $file ]] || continue
         now=$(base64 -w0 < "$file") || return 1
+        # Its new image is still to come: ks_pull_waits put the old quadlet back, and only that one can start.
+        if [[ $q == *.container && $(sha256sum < "$file") == "$prior  -" ]] &&
+           grep -qsxF -- "$(base64 -d <<<"$data" | ks_unit_image)" "${whole%/*}/pull-pending"; then data=$now; fi
         [[ $1 == fallback || $now != "$data" ]] || continue
         four=$(base64 -d <<<"$data" | ks_network_v4 | base64 -w0) || return 1
         # Do not undo an edit made since the interrupted apply.
@@ -4052,13 +4057,16 @@ ks_note_bridge() {
             before='' changed=0
             after=$(ks_content "quadlet/$q")
             if [[ -f $dir/$q ]]; then before=$(<"$dir/$q"); [[ $before == "$after" ]] || changed=1; fi
+            name=$(sed -n 's/^NetworkName=//p' <<<"$after")
             if ! ks_network_ipv6 "$after" && ! ks_network_ipv6 "$before"; then
                 [[ -s $whole ]] || continue
-                before=$(ks_bridge_requested "$q" "$whole")
-                ks_network_ipv6 "$before" || continue
+                # A way back to IPv4 that waits already is noted again, with the ports and files of this bundle.
+                if ! grep -qxF "@want false $name $q" "$whole"; then
+                    before=$(ks_bridge_requested "$q" "$whole")
+                    ks_network_ipv6 "$before" || continue
+                fi
                 changed=1
             fi
-            name=$(sed -n 's/^NetworkName=//p' <<<"$after")
             if [[ -n $name ]] && ks_bridge_changed "$name" "$before" "$after" "$changed" "$q $name" && podman network exists "$name" 2>/dev/null; then
                 want=false; if ks_network_ipv6 "$after"; then want=true; fi
                 note+=("$q $name" "@want $want $name $q")
@@ -4213,6 +4221,14 @@ ks_restart_whole() {
     whole=$(ks_pending_whole)
     ks_replace_bridge "${1:-restart}" || return 1
     systemctl restart kiwi-stack.service && ks_bridge_ready "$whole"
+}
+ks_apply_whole() {
+    if ! ks_restart_whole apply; then
+        if [[ -s $(ks_pending_whole) ]]; then KS_HELD=1; fi
+        ks_or_missing "The stack did not start. Check journalctl -u kiwi-stack."
+        [[ ! -s $(ks_pending_whole) ]] || return 0      # (the bridge's change stays noted for the next start)
+    fi
+    ks_whole_done
 }
 ks_podman_network_waits() {
     if [[ ${KS_HOLD_RESTARTS:-0} == 1 || -n ${KS_IMAGES_WAITING[*]} || -n ${KS_PULL_MISSING[*]:-} ]] && systemctl -q is-active kiwi-stack.service; then
@@ -5576,12 +5592,7 @@ ks_stack_apply() {
     fi
     if (( restarted )); then
         # the first apply, a stopped stack or a recreated network: everything from the start
-        if ks_restart_whole apply; then
-            ks_whole_done
-        else
-            KS_HELD=1
-            ks_or_missing "The stack did not start. Check journalctl -u kiwi-stack."
-        fi
+        ks_apply_whole
     fi
     ks_took "up, and the restarts of what changed"
     if [[ $KS_STACK_RUNTIME == docker ]]; then ks_resolved_restore; fi
@@ -5803,12 +5814,7 @@ ks_stack_parts() {
         restarted=1
     fi
     if (( restarted )); then
-        if ks_restart_whole apply; then
-            ks_whole_done
-        else
-            KS_HELD=1
-            ks_or_missing "The stack did not start. Check journalctl -u kiwi-stack."
-        fi
+        ks_apply_whole
     fi
     if [[ $KS_STACK_RUNTIME == docker ]]; then ks_resolved_restore; fi
     ks_say "checking that every container is running, and healthy where it has a check"
@@ -5880,14 +5886,14 @@ ks_with_lock() {
 ks_apply_bundle() { # DIR
     # shellcheck disable=SC1091
     . "$KS_BUNDLE_DIR/stack.sh"
-    ks_incoming_ra
-    local KS_RA_CHECKED=1
     KS_OS=$(ks_detect_os)
     install -d -m 0700 "$KS_STATE_DIR"
     ks_log_open
     exec > >(tee -a "$KS_LOG") 2>&1
     ks_say "kiwi-stack $KS_VERSION — stack ${KS_STACK_MODULES[*]} on $KS_HOSTNAME from $KS_BUNDLE_DIR ($KS_OS)"
     ks_seed_ours "Nothing changed here."
+    ks_incoming_ra
+    local KS_RA_CHECKED=1
     trap 'ks_fail $? $LINENO "$BASH_COMMAND"' ERR
     set -E
     ks_apt_proxy quiet
@@ -5957,10 +5963,6 @@ ks_main() {
     ks_with_lock ks_role_locked "$@"
 }
 ks_role_locked() {
-    if (( ${KS_STACK:-0} )) && [[ ! -f $KS_MARKER || ${1:-} == --force || -s ${KS_PENDING%/*}/pull-pending ]]; then
-        ks_incoming_ra
-        local KS_RA_CHECKED=1
-    fi
     KS_OS=$(ks_detect_os)
     install -d -m 0700 "$KS_STATE_DIR" "$KS_STATE_DIR/backups"   # backups/: kiwi-server backup
     ks_log_open
@@ -5971,6 +5973,10 @@ ks_role_locked() {
         exit 0
     fi
     ks_seed_ours "Nothing changed here."
+    if (( ${KS_STACK:-0} )); then
+        ks_incoming_ra
+        local KS_RA_CHECKED=1
+    fi
     # a failed step names itself and leaves role.failed; a success removes it
     trap 'ks_fail $? $LINENO "$BASH_COMMAND"' ERR
     set -E
