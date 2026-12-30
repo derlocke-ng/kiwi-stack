@@ -303,6 +303,293 @@ esac''')
             ''', rc=None))
         self.assertEqual(codes, [int(n) for n in re.findall(r'exit code (\d+)', waits)])
 
+    def bridge(self, runtime, dual, hold=False, full=False, rc=0):
+        """Install the renderer's files through both apply paths. The engine's network survives a file write."""
+        bundle = self.home / 'bundle'
+        (bundle / 'quadlets').mkdir(parents=True, exist_ok=True)
+        (bundle / 'quadlets/kn-app.container').write_text('[Container]\nImage=app:1\nNetwork=stack.network\n')
+        (bundle / 'quadlets/stack.network').write_text(
+            '[Network]\nNetworkName=knet\nSubnet=172.31.9.0/24\n' + ('IPv6=true\nSubnet=fd54::/64\n' if dual else ''))
+        (bundle / 'docker-compose.yml').write_text(
+            'services:\n  kn-app:\n    image: app:1\nnetworks:\n  other:\n    name: outside\n    external: true\n  local:\n    name: knet\n    driver: bridge\n' +
+            ('    enable_ipv6: true\n' if dual else '') + '    driver_opts:\n      com.docker.network.enable_ipv6: "' +
+            str(dual).lower() + '"\n    ipam:\n      config:\n        - subnet: 172.31.9.0/24\n' +
+            ('        - subnet: fd54::/64\n' if dual else ''))
+        (self.home / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        self.stub('usr/local/bin/kiwi-stack', 'echo "$*" >> calls')
+        self.env['DRILL'] = str(self.home)
+        self.env.setdefault('KS_IPV6_SETTINGS', str(self.home / 'ipv6'))
+        self.env.setdefault('KS_IPV6_DISABLE', str(self.home / 'disable'))
+        (self.home / 'ipv6').mkdir(exist_ok=True)
+        self.env.setdefault('KS_IPV6_ROUTES', str(self.home / 'routes'))
+        (self.home / 'routes').touch()
+        self.stub('systemctl', '''
+            cd "$DRILL"
+            case "$*" in
+                "stop "*|"restart "*) echo "$*" >> calls ;;
+                *is-active*) [[ -e active ]]; exit ;;
+            esac
+            case "$*" in
+                "stop kiwi-stack.service") rm -f active ;;
+                "restart kiwi-stack.service")
+                    [[ ! -e refuse ]] || exit 1
+                    touch active
+                    if [[ -e ipv6/conf/lan.20/accept_ra ]]; then echo "ra $(cat ipv6/conf/lan.20/accept_ra)" >> calls; fi
+                    if grep -q '^STACK_RUNTIME=podman$' etc/kiwi-server/stack.env; then
+                        [[ ! -e live ]] || exit 0
+                        grep -q '^IPv6=true' etc/containers/systemd/stack.network && echo true > live || echo false > live
+                    elif grep -q '^    enable_ipv6: true' stack/docker-compose.yml; then echo true > live; else echo false > live; fi ;;
+            esac
+        ''')
+        self.stub(runtime, '''
+            cd "$DRILL"
+            case "$*" in
+                "network "*) echo "$*" >> calls; [[ ${!#} == knet ]] || exit 2 ;;
+                "inspect "*NetworkMode*) echo "abc bridge true" ;;
+                "image exists "*) exit 0 ;;
+                "compose "*" down") echo down >> calls; rm -f live ;;
+            esac
+            case "$1 $2" in
+                "network inspect")
+                    if [[ $0 == *podman ]]; then [[ $4 == '{{.IPv6Enabled}}' ]] || exit 2
+                    else [[ $4 == '{{.EnableIPv6}}' ]] || exit 2; fi
+                    cat live ;;
+                "network exists") [[ -e live ]] ;;
+                "network rm") [[ ! -e busy && $3 != -f ]] && rm live ;;
+            esac
+        ''')
+        (self.home / 'calls').write_text('')
+        return self.shell(f'''
+            . ./lib.sh
+            KS_STACK_RUNTIME={runtime} KS_HOLD_RESTARTS={int(hold)}
+            KS_STACK=1 KS_VERSION=1 KS_STACK_USER=root KS_STACK_PREFIX=kn KS_STACK_DIR=$PWD/stack
+            KS_BUNDLE_DIR=$PWD/bundle KS_STACK_SELF=$PWD/kiwi-stack KS_STACK_SERVICES=(kn-app)
+            KS_STACK_MODULES=(app) KS_STACK_FILES=(docker-compose.yml:0600) KS_STACK_UNITS=()
+            KS_STACK_LEASED=() KS_STACK_READY=() KS_STACK_DIRS=() KS_STACK_IMAGES=() KS_STACK_QUADLETS=()
+            KS_STACK_VPN_CONTAINER='' KS_STACK_MESH_SUBNET='' KS_STACK_MESH_VIA=''
+            if [[ $KS_STACK_RUNTIME == podman ]]; then KS_STACK_QUADLETS=(stack.network kn-app.container); fi
+            for f in chown ks_stack_snapshot ks_stack_hosts ks_stack_firewall ks_stack_units_before ks_stack_verify ks_stack_stay \
+                ks_stack_ready ks_stack_leased ks_stack_units_after ks_stack_old_images ks_stack_backup_first ks_stack_preflight \
+                ks_retire_docker ks_resolved_restore ks_ensure_user ks_ensure_docker ks_add_to_group ks_ensure_podman ks_app_tools \
+                ks_stack_host_prep ks_local_cache ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh \
+                ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_stack_pull ks_pull_waits \
+                ks_stack_units ks_enable; do eval "$f() {{ :; }}"; done
+            {"ks_stack_apply" if full else "ks_stack_parts"}
+        ''', rc)
+
+    def test_bridge(self):
+        for runtime in ('docker', 'podman'):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                (self.home / 'active').unlink(missing_ok=True)
+                (self.home / 'live').unlink(missing_ok=True)
+                self.bridge(runtime, False)
+                calls = self.home / 'calls'
+                live = self.home / 'live'
+                self.bridge(runtime, False)
+                plain = 'network exists knet\n' if runtime == 'podman' else ''
+                self.assertEqual(calls.read_text(), plain + 'up\n')
+                self.bridge(runtime, True, full=True)
+                self.assertEqual(live.read_text(), 'true\n')
+                self.bridge(runtime, True)
+                self.assertNotIn('restart', calls.read_text())
+                self.assertNotIn('stop', calls.read_text())
+                # A previous apply wrote the files but never changed the network.
+                live.write_text('false\n')
+                self.bridge(runtime, True)
+                self.assertEqual(live.read_text(), 'true\n')
+                self.assertEqual(calls.read_text().count('restart kiwi-stack.service'), 1)
+                self.bridge(runtime, False)
+                self.assertEqual(live.read_text(), 'false\n')
+                self.bridge(runtime, False)
+                self.assertEqual(calls.read_text(), plain + 'up\n')
+
+    def test_bridge_already_changed(self):
+        for runtime in ('docker', 'podman'):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                self.bridge(runtime, False)
+                if runtime == 'podman':
+                    path = self.home / 'etc/containers/systemd/stack.network'
+                    path.write_text(path.read_text() + 'IPv6=false\n')
+                else:
+                    path = self.home / 'stack/docker-compose.yml'
+                    path.write_text(path.read_text().replace('    driver_opts:', '    enable_ipv6: false\n    driver_opts:'))
+                for dual in (True, False):
+                    (self.home / 'live').write_text(str(dual).lower() + '\n')
+                    self.bridge(runtime, dual)
+                    self.assertNotRegex((self.home / 'calls').read_text(), 'stop|restart|network rm')
+
+    def test_docker_stopped_bridge(self):
+        self.bridge('docker', False)
+        (self.home / 'active').unlink()
+        self.bridge('docker', True)
+        self.assertIn('down\nrestart kiwi-stack.service', (self.home / 'calls').read_text())
+
+    def test_podman_network_waits_for_images(self):
+        self.bridge('podman', False)
+        self.bridge('podman', True, hold=True)
+        self.shell('echo app:1 > etc/kiwi-server/pull-pending; ./kiwi-stack held', 1)
+        self.assertNotIn('stop', (self.home / 'calls').read_text())
+        self.assertTrue((self.settings.parent / 'whole-pending').exists())
+        self.shell('rm etc/kiwi-server/pull-pending; ./kiwi-stack held')
+        self.assertEqual((self.home / 'live').read_text(), 'true\n')
+
+    def test_podman_bridge_and_new_image(self):
+        self.bridge('podman', False)
+        path = self.home / 'etc/containers/systemd/kn-app.container'
+        path.write_text(path.read_text().replace('app:1', 'app:old'))
+        self.bridge('podman', True, hold=True)
+        self.shell('./kiwi-stack held')
+        self.assertEqual((self.home / 'live').read_text(), 'true\n')
+        self.assertFalse((self.settings.parent / 'images-pending').exists())
+
+    def test_podman_bridge_waits_for_backup(self):
+        self.bridge('podman', False)
+        self.bridge('podman', True, hold=True)
+        (self.home / 'stack/kiwi').mkdir(exist_ok=True)
+        self.stub('stack/kiwi/backup.sh', 'exit 1')
+        self.shell('echo "app kn-app" > etc/kiwi-server/backup-pending; ./kiwi-stack held', 1)
+        self.assertNotRegex((self.home / 'calls').read_text(), 'stop|restart|network rm')
+        self.assertTrue((self.settings.parent / 'whole-pending').exists())
+        self.stub('stack/kiwi/backup.sh', 'exit 0')
+        self.shell('./kiwi-stack held')
+        self.assertEqual((self.home / 'live').read_text(), 'true\n')
+
+    def test_podman_bridge_verify(self):
+        self.stack('podman', 'STACK_SERVICES="kn-app kn-new"\n')
+        self.stub('systemctl', '[[ $* == "is-active kn-app.service" ]] && echo active')
+        self.stub('podman', """[[ ${!#} == kn-app ]] && echo 'running|||abc|100|bridge|'""")
+        (self.home / 'snapshot').write_text('kn-app abc running -\nkn-new - absent -\n')
+        verify = 'KS_VERIFY_TRIES=1 KS_HEALTH_WAIT=0 KS_VERIFY_SNAPSHOT=snapshot KS_VERIFY_WAIT_NETWORK=1 ./kiwi-stack verify'
+        self.assertIn('all kn-app running', self.shell(verify))
+        self.stub('systemctl', 'echo failed')
+        self.assertIn('not running: kn-app', self.shell(verify, 1))
+
+    def test_podman_bridge_in_use(self):
+        self.bridge('podman', False)
+        (self.home / 'busy').touch()
+        self.assertIn('could not remove knet', self.bridge('podman', True, rc=1))
+        self.assertTrue((self.settings.parent / 'whole-pending').exists())
+        self.assertEqual((self.home / 'live').read_text(), 'false\n')
+        (self.home / 'busy').unlink()
+        self.bridge('podman', True)
+        self.assertEqual((self.home / 'live').read_text(), 'true\n')
+
+    def test_bridge_without_ipv6(self):
+        self.env['KS_IPV6_SETTINGS'] = str(self.home / 'absent')
+        for runtime in ('docker', 'podman'):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                (self.home / 'active').unlink(missing_ok=True)
+                (self.home / 'live').unlink(missing_ok=True)
+                for full in (False, True):
+                    said = self.bridge(runtime, True, full=full)
+                    self.assertEqual((self.home / 'live').read_text(), 'false\n')
+                    self.assertEqual(said.count('The stack will use IPv4 only.'), 1)
+                    self.assertIn('enable_ipv6: true', (self.home / 'bundle/docker-compose.yml').read_text())
+                    self.assertNotIn('network inspect', (self.home / 'calls').read_text())
+                self.assertNotIn('restart', (self.home / 'calls').read_text())
+
+    def ra_host(self):
+        self.stub('chown', 'exit 0')
+        conf = self.home / 'ipv6/conf'
+        for dev in ('all', 'default', 'lan.20', 'other', 'off', 'manual', 'knet'):
+            (conf / dev).mkdir(parents=True, exist_ok=True)
+            (conf / dev / 'forwarding').write_text('0\n')
+            (conf / dev / 'accept_ra').write_text({'off': '0\n', 'manual': '2\n'}.get(dev, '1\n'))
+        self.env.update(KS_IPV6_SETTINGS=str(conf.parent), KS_IPV6_ROUTES=str(self.home / 'routes'))
+        # Linux marks default routers and advertised prefixes in column nine of /proc/net/ipv6_route.
+        (self.home / 'routes').write_text(''.join(
+            f'{"0"*32} 00 {"0"*32} 00 {"0"*32} 00000400 00000001 00000000 {flags} {dev}\n'
+            for dev, flags in [('lan.20', '00050003'), ('other', '00000003'), ('off', '00050003'),
+                               ('manual', '00040001'), ('knet', '00000001')]))
+        return conf
+
+    def test_bridge_forwarding(self):
+        for runtime, full in (('docker', True), ('podman', False)):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                (self.home / 'active').unlink(missing_ok=True)
+                (self.home / 'live').unlink(missing_ok=True)
+                conf = self.ra_host()
+                lan = conf / 'lan.20/accept_ra'
+                before = {p: p.read_bytes() for p in conf.glob('*/*') if p != lan}
+                self.bridge(runtime, False, full=full)
+                self.assertEqual(lan.read_text(), '1\n')
+                self.assertFalse((self.home / 'etc/sysctl.d').exists())
+                self.bridge(runtime, True, full=full)
+                self.assertEqual(lan.read_text(), '2\n')
+                self.assertIn('ra 2\n', (self.home / 'calls').read_text())
+                self.assertEqual(before, {p: p.read_bytes() for p in before})
+                saved, = (self.home / 'etc/sysctl.d').glob('*.conf')
+                self.assertEqual([line for line in saved.read_text().splitlines() if not line.startswith('#')],
+                                 ['net/ipv6/conf/lan.20/accept_ra = 2'])
+                stamp = (lan.stat().st_mtime_ns, saved.stat().st_mtime_ns)
+                self.bridge(runtime, True, full=full)
+                self.assertEqual(stamp, (lan.stat().st_mtime_ns, saved.stat().st_mtime_ns))
+                saved.unlink()
+                saved.parent.rmdir()
+
+    def test_bridge_ra_refused(self):
+        self.ra_host()
+        self.bridge('podman', False)
+        (self.home / 'etc/sysctl.d').mkdir()
+        (self.home / 'etc/sysctl.d/60-kiwi-stack-ra-lan.20.conf').write_text('# local settings\n')
+        self.bridge('podman', True, rc=1)
+        self.assertNotRegex((self.home / 'calls').read_text(), 'stop|restart|network rm')
+        self.assertEqual((self.home / 'live').read_text(), 'false\n')
+
+    def test_bridge_ra_held(self):
+        self.bridge('podman', False)
+        self.bridge('podman', True, hold=True)
+        self.ra_host()
+        self.shell('./kiwi-stack held')
+        self.assertIn('ra 2\n', (self.home / 'calls').read_text())
+
+    def test_bridge_change_withdrawn_before_window(self):
+        for runtime in ('docker', 'podman'):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                (self.home / 'active').unlink(missing_ok=True)
+                (self.home / 'live').unlink(missing_ok=True)
+                self.bridge(runtime, False)
+                self.bridge(runtime, True, hold=True)
+                self.bridge(runtime, False)
+                self.assertNotRegex((self.home / 'calls').read_text(), 'stop|restart kiwi-stack|network rm')
+                self.assertFalse((self.settings.parent / 'whole-pending').exists())
+
+    def test_docker_bridge_before_daemon(self):
+        self.bridge('docker', True)
+        self.ra_host()
+        self.shell(''' . ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD/stack KS_STACK_IMAGES=(app:1)
+            ks_image_here() { [[ $(<ipv6/conf/lan.20/accept_ra) == 2 ]]; }
+            ks_stack_parts_ready
+        ''')
+
+    def test_bridge_window(self):
+        for runtime in ('podman', 'docker'):
+            with self.subTest(runtime=runtime):
+                self.settings.unlink(missing_ok=True)
+                (self.home / 'active').unlink(missing_ok=True)
+                (self.home / 'live').unlink(missing_ok=True)
+                self.bridge(runtime, False)
+                calls = self.home / 'calls'
+                whole = self.settings.parent / 'whole-pending'
+                for dual in (True, False):
+                    for full in (False, True):
+                        self.bridge(runtime, dual, hold=True, full=full)
+                        self.assertTrue(whole.exists())
+                        self.assertNotRegex(calls.read_text(), r'stop|restart|network rm|^up')
+                    self.shell('touch refuse; ./kiwi-stack held', 1)
+                    self.assertTrue(whole.exists())
+                    self.shell('rm refuse; ./kiwi-stack held')
+                    self.assertEqual((self.home / 'live').read_text(), str(dual).lower() + '\n')
+                    self.assertFalse(whole.exists())
+                    self.bridge(runtime, dual)
+                    self.assertNotRegex(calls.read_text(), 'stop|restart|network rm')
+
     def test_held(self):
         self.env["KS_QUADLET_DIR"] = str(self.home)
         (self.home / "kn-app.container").write_text("Image=app:1\n")

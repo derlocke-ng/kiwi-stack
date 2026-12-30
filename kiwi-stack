@@ -1859,7 +1859,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
     # containers sharing it a few seconds later (BindsTo), and the first look caught them
     # stopped (an apply that changed the WireGuard server failed, found with federation)
     local s name down=() was=() asleep=() up=() off=() nodisk=() gone state tries=${KS_VERIFY_TRIES:-13}
-    if [[ $STACK_RUNTIME == docker && ${KS_VERIFY_WAIT_NETWORK:-0} == 1 && -r ${KS_VERIFY_SNAPSHOT:-} && -s $KS_VERIFY_SNAPSHOT ]]; then
+    if [[ ${KS_VERIFY_WAIT_NETWORK:-0} == 1 && -r ${KS_VERIFY_SNAPSHOT:-} && -s $KS_VERIFY_SNAPSHOT ]]; then
         # New containers cannot start until the new network exists. Still check every existing one.
         local STACK_SERVICES
         STACK_SERVICES=$(awk '$3 != "absent" {print $1}' "$KS_VERIFY_SNAPSHOT")
@@ -2003,8 +2003,8 @@ held() {
     local f=${KS_PENDING:-/etc/kiwi-server/restart-pending} svc img failed=0 n=0 ready=() left=() asleep=()
     local backups=${KS_BACKUP_HELD:-/etc/kiwi-server/backup-pending} verb
     local whole=${KS_PENDING_WHOLE:-${f%/*}/whole-pending}
-    [[ -s $f || ( $STACK_RUNTIME == docker && -e $whole ) ]] || { echo "nothing is held"; return 0; }
-    if [[ $STACK_RUNTIME == podman ]]; then
+    [[ -s $f || -s $whole || ( $STACK_RUNTIME == docker && -e $whole ) ]] || { echo "nothing is held"; return 0; }
+    if [[ $STACK_RUNTIME == podman && -s $f ]]; then
         while read -r svc; do
             [[ -n $svc && " $STACK_SERVICES " == *" $svc "* ]] || continue     # taken off the machine since: nothing to restart
             [[ -e ${KS_SLEEPING:-/run/kiwi-stack/sleeping}/$svc ]] && { asleep+=("$svc"); continue; }
@@ -2021,11 +2021,15 @@ held() {
         echo "Docker still needs images. Apply again to fetch them before running kiwi-stack held." >&2
         return 1
     fi
+    if [[ $STACK_RUNTIME == podman && -s $whole ]] && { (( ${#left[@]} )) || [[ -s ${f%/*}/pull-pending ]]; }; then
+        echo "The network change will wait until the missing images arrive. Apply again to fetch them." >&2
+        return 1
+    fi
     backup_held
-    if [[ $STACK_RUNTIME == docker ]]; then
+    if [[ $STACK_RUNTIME == docker || -s $whole ]]; then
         [[ -z $NOT_NOW ]] || return 1      # compose could start the app whose backup failed
         if [[ -e $whole ]]; then
-            systemctl restart kiwi-stack.service && rm -f "$f" "$whole" "$backups" "$(ks_pending_units)"
+            KS_STACK_RUNTIME=$STACK_RUNTIME KS_STACK_DIR=$STACK_DIR ks_restart_whole && rm -f "$f" "$whole" "$backups" "$(ks_pending_units)"
             return
         fi
         # As on apply: compose replaces what changed, then only those still running with old files need a restart.

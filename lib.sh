@@ -1363,6 +1363,41 @@ UNIT
 # the router's lifetime ends, and the apply that would put it right comes through that very tunnel
 # (the review of this rule). A list in which nothing is a MAC address loads nothing either.
 # Neighbour discovery and everything else of IPv6 stay.
+# Netavark and Docker can set all.forwarding as they create a dual-stack bridge. Linux
+# then purges routes learnt from advertisements unless that interface has accept_ra=2.
+# Look for the same flags as rt6_purge_dflt_routers (RTF_DEFAULT and RTF_ADDRCONF).
+# A setting on "all" would not protect these interfaces. Never enable RA where it was off.
+ks_keep_ra() {
+    local conf=${KS_IPV6_SETTINGS:-/proc/sys/net/ipv6}/conf routes=${KS_IPV6_ROUTES:-/proc/net/ipv6_route}
+    local dev flags ra file line
+    [[ -d $conf && " ${KS_STACK_RA[*]:-} " != *" none "* ]] || return 0
+    [[ -r $routes ]] || ks_die "The host's IPv6 routes could not be checked. The bridge cannot be started safely."
+    while read -r _ _ _ _ _ _ _ _ flags dev; do
+        [[ $flags =~ ^[[:xdigit:]]{8}$ ]] && (( 16#$flags & 0x00050000 )) || continue
+        [[ $dev != all && $dev != default && $dev != lo && $dev =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || continue
+        ra=$conf/$dev/accept_ra
+        [[ -r $ra && $(<"$ra") == 1 ]] || continue
+        # A slash as the first separator preserves dots in VLAN names. Local overrides can follow this file.
+        file=${KS_RA_SYSCTL_DIR:-/etc/sysctl.d}/60-kiwi-stack-ra-$dev.conf
+        line="net/ipv6/conf/$dev/accept_ra = 2"
+        if [[ -e $file ]]; then
+            [[ $(<"$file") == "$line" ]] || ks_die "The settings in $file differ. Check how $dev accepts router advertisements before starting the bridge."
+        else
+            ks_write "$file" 0644 <<<"$line" || ks_die "The IPv6 setting for $dev could not be saved in $file."
+        fi
+        if ! printf '2\n' > "$ra" || [[ $(<"$ra") != 2 ]]; then
+            ks_die "The host cannot keep its IPv6 route through $dev while forwarding. Check $ra before starting the bridge."
+        fi
+        ks_say "The host will keep accepting router advertisements on $dev while forwarding IPv6. The setting is in $file."
+    done < "$routes"
+}
+
+# A first call to Docker can start the daemon and restore an installed bridge before Compose runs.
+ks_docker_ra() {
+    local file=${KS_STACK_DIR:-}/docker-compose.yml
+    if [[ ${KS_STACK_RUNTIME:-} == docker && -f $file ]] && ks_network_ipv6 "$(<"$file")"; then ks_keep_ra; fi
+}
+
 ks_ra_macs() { # the MAC addresses KS_STACK_RA names, one a line; anything else but "none" is said and left out
     local m named=${KS_STACK_RA[*]:-}
     for m in $named; do
@@ -2014,6 +2049,85 @@ ks_compose_networks() { # docker: the networks the compose file on this machine 
     awk '/^[^ #]/ {on = /^networks:/} on' "$KS_STACK_DIR/docker-compose.yml"
 }
 
+# The files can already be in place after an interrupted apply. Compose and Quadlet can both
+# keep the old bridge. Only ask about the stack's named bridge when the renderer requests IPv6.
+ks_network_ipv6() {
+    local enabled=$'\n(    enable_ipv6:[[:blank:]]*|IPv6=)(true|yes|1)([[:space:]]|$)|\nSubnet=[0-9a-fA-F]*:'
+    [[ $'\n'$1 =~ $enabled ]]
+}
+# The renderer writes one address per line. Keep the rest of each line and file as written.
+# This is also the comparison for a bridge whose IPv6 setting already agrees with the runtime.
+ks_network_v4() {
+    awk -v compare="${1:-0}" '
+        /^\[/ {section=$0}
+        compare && section == "[Network]" && /^IPv6=(false|no|0)/ {next}
+        section == "[Network]" && (/^IPv6=(true|yes|1)/ || /^(Subnet|Gateway|IPRange)=[[:xdigit:]]*:/) {next}
+        section == "[Container]" {
+            if (/^IP6=/) next
+            if (/^Sysctl=/ && /net\.ipv6\./) {
+                gsub(/[[:blank:]]+["\047]?net\.ipv6\.[^[:blank:]]+/, "")
+                if (sub(/^Sysctl=["\047]?net\.ipv6\.[^[:blank:]]+[[:blank:]]*/, "Sysctl=") && $0 == "Sysctl=") next
+            }
+            if (/^Network=/) {
+                sub(/:ip6=[^,]*,/, ":")
+                sub(/[:,]ip6=[^,]*/, "")
+            }
+        }
+        /^[^ #]/ {top=$1; part=""}
+        /^  [^ #]/ {part=""}
+        /^    [^ #]/ && $1 != "-" {part=$1}
+        top == "services:" && part == "networks:" && /^        ipv6_address:/ {next}
+        top == "services:" && part == "sysctls:" && /^ +(- +)?["\047]?net\.ipv6\./ {next}
+        top == "networks:" {
+            if (compare && /^    enable_ipv6: +(false|no|0)/) next
+            if (/^    enable_ipv6: +(true|yes|1)/) next
+            if (part == "driver_opts:" && /^      com\.docker\.network\.enable_ipv6:/) sub(/true/, "false")
+            if (part == "ipam:" && /^ +(- +)?(subnet|gateway|ip_range): +["\047]?[[:xdigit:]]*:/) next
+        }
+        {print}
+    '
+}
+ks_bridge_changed() { # NAME BEFORE AFTER CHANGED NOTE: the file changed or a previous apply left the old bridge
+    local name=$1 before=$2 after=$3 changed=$4 want=false live field whole
+    if ks_network_ipv6 "$after"; then want=true; ks_keep_ra; fi
+    if [[ $KS_STACK_RUNTIME == podman ]]; then field=IPv6Enabled; else field=EnableIPv6; fi
+    if [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] &&
+       live=$("$KS_STACK_RUNTIME" network inspect --format "{{.$field}}" "$name" 2>/dev/null) &&
+       [[ $live == true || $live == false ]]; then
+        [[ $live == "$want" ]] || return 0
+        if (( changed )) && { [[ $want == false ]] || ! ks_network_ipv6 "$before"; } &&
+           [[ $(ks_network_v4 1 <<<"$before") == "$(ks_network_v4 1 <<<"$after")" ]]; then
+            # A change withdrawn before the window must not take down a bridge that already matches.
+            # Keep unrelated pending work, including any individual restarts.
+            whole=$(ks_pending_whole)
+            if [[ -s $whole && $(<"$whole") == "$5" ]]; then rm -f "$whole" || ks_die "The obsolete network change in $whole could not be cleared."; fi
+            return 1
+        fi
+    fi
+    (( changed ))
+}
+ks_compose_changed() {
+    local before=${KS_BEFORE_NETWORKS:-} after name changed=0
+    KS_COMPOSE_IPV6=0
+    if [[ -z $before ]]; then
+        [[ ${KS_STACK_RUNTIME:-} == docker && -f $KS_STACK_DIR/docker-compose.yml ]] && ks_network_ipv6 "$(<"$KS_STACK_DIR/docker-compose.yml")" || return 1
+    fi
+    after=$(ks_compose_networks)
+    if [[ -n $before && $before != "$after" ]]; then changed=1; fi
+    if ks_network_ipv6 "$after" || ks_network_ipv6 "$before"; then
+        KS_COMPOSE_IPV6=1
+        # kiwi-modules gives the shared bridge an explicit name. Compose's project prefix does not apply.
+        local dual=$after
+        ks_network_ipv6 "$after" || dual=$before
+        name=$(awk '
+            /^  [^ ]/ {name=""}
+            /^    name:/ {name=$2}
+            /^    enable_ipv6: true/ {print name; exit}
+        ' <<<"$dual" | tr -d "\"'")
+        ks_bridge_changed "$name" "$before" "$after" "$changed" docker
+    else (( changed )); fi
+}
+
 ks_stack_remember() {   # the files and quadlets as they are before the apply writes them
     local entry rel q
     KS_BEFORE=()
@@ -2371,7 +2485,12 @@ ks_stack_note_pending() {
     fi
     # docker: `compose up` leaves a network that is there as it is, whatever its subnet is in the file now. A changed one is
     # made anew by a start of the whole stack, at this apply or, when it ends before, at the next
-    if [[ -n ${KS_BEFORE_NETWORKS:-} && $KS_BEFORE_NETWORKS != "$(ks_compose_networks)" ]]; then : > "$(ks_pending_whole)"; fi
+    if ks_compose_changed; then
+        if (( KS_COMPOSE_IPV6 )); then echo docker > "$(ks_pending_whole)"
+        else : > "$(ks_pending_whole)"; fi
+    elif (( ${#KS_PODMAN_NETWORKS[@]} )); then
+        printf '%s\n' "${KS_PODMAN_NETWORKS[@]}" | ks_write "$(ks_pending_whole)" 0600
+    fi
     mapfile -t all < <(ks_stack_restart_due)
     all+=("${KS_KEPT_DUE[@]}")
     if (( ${#all[@]} )); then
@@ -3845,6 +3964,72 @@ ks_env_scalar() {
     if [[ $2 =~ ^[[:alnum:]_./:@%+=,-]*$ ]]; then printf '%s=%s\n' "$1" "$2"
     else printf '%s="%s"\n' "$1" "$2"; fi
 }
+KS_PODMAN_NETWORKS=()
+ks_podman_remove_network() { # NAME [ -f for the original subnet change ]
+    local netname=$1
+    shift
+    ks_say "The stack network $netname changed. The stack will stop while Podman replaces it."
+    systemctl stop kiwi-stack.service 2>/dev/null || [[ $# -gt 0 ]] || return 1
+    if ! podman network rm "$@" "$netname" >/dev/null; then
+        if (( $# )); then ks_warn "could not remove network $netname — podman network rm -f $netname by hand"
+        else
+            # A container outside this stack may still be using it. Never remove that container.
+            systemctl start kiwi-stack.service || true
+            ks_warn "Podman could not remove $netname. Check which containers use it and apply again."
+            return 1
+        fi
+    fi
+}
+ks_podman_network_unit() { # QUADLET NAME
+    # The generated oneshot stays active after the network is gone. Stop it so it runs at the next start.
+    if ! podman network exists "$2" 2>/dev/null; then
+        systemctl stop "${1%.network}-network.service" 2>/dev/null || true
+    fi
+}
+ks_podman_whole() { # the network quadlets that changed, saved for a retry or the update window
+    local q name
+    while read -r q name; do
+        [[ $q =~ ^[A-Za-z0-9_.-]+\.network$ && $name =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ &&
+           -f $KS_QUADLET_DIR/$q && $(sed -n 's/^NetworkName=//p' "$KS_QUADLET_DIR/$q") == "$name" ]] || return 1
+        if ks_network_ipv6 "$(<"$KS_QUADLET_DIR/$q")"; then ks_keep_ra; fi
+        if podman network exists "$name" 2>/dev/null; then ks_podman_remove_network "$name" || return 1; fi
+        ks_podman_network_unit "$q" "$name"
+    done < "$(ks_pending_whole)"
+}
+ks_podman_network_due() {
+    local whole=${KS_PENDING_WHOLE:-${KS_PENDING%/*}/whole-pending}
+    [[ $KS_STACK_RUNTIME == podman && -s $whole && $(<"$whole") != docker ]]
+}
+ks_restart_whole() {
+    local whole=${KS_PENDING_WHOLE:-${KS_PENDING%/*}/whole-pending}
+    if ks_podman_network_due; then
+        ks_podman_whole || return 1
+    elif [[ $KS_STACK_RUNTIME == docker && -s $whole && $(<"$whole") == docker ]]; then
+        ks_docker_ra
+        # A failed or inactive oneshot has no ExecStop to run Compose down for us.
+        if ! systemctl -q is-active kiwi-stack.service; then
+            docker compose --file "$KS_STACK_DIR/docker-compose.yml" down || return 1
+        fi
+    fi
+    systemctl restart kiwi-stack.service
+}
+ks_podman_network_waits() {
+    if [[ ${KS_HOLD_RESTARTS:-0} == 1 || -n ${KS_IMAGES_WAITING[*]} || -n ${KS_PULL_MISSING[*]:-} ]] && systemctl -q is-active kiwi-stack.service; then
+        KS_HELD=1 KS_WAIT_NETWORK=1
+        if [[ -n ${KS_IMAGES_WAITING[*]} || -n ${KS_PULL_MISSING[*]:-} ]]; then
+            ks_warn "The network change will wait until the missing images arrive. Apply again to fetch them."
+        else
+            ks_say "The network change and new services will wait for the update window."
+            # Every service is due. As for an individual restart, clear image names that arrived.
+            ks_stack_images_now "${KS_STACK_SERVICES[@]}"
+            ks_stack_hold "${KS_STACK_SERVICES[@]}" || true
+        fi
+        ks_stack_tls_reload "${KS_STACK_SERVICES[@]}" || true
+        return 0
+    fi
+    return 1
+}
+
 ks_stack_unpack() {
     # Everything the generator rendered (compose file, module configs, gw.sh)
     # is root's: root runs the stack and the host units execute some of these
@@ -3942,12 +4127,15 @@ ks_stack_unpack() {
         # the quadlets: every unit this tool wrote before goes first, so a module
         # that left the stack takes its container with it
         local netname
-        declare -A old_net=()
+        declare -A old_net=() old_text=()
+        KS_PODMAN_NETWORKS=()
         install -d -m 0755 /etc/containers/systemd
         # a .network quadlet only creates its network when it is missing: remember what
         # the installed ones said, so a changed one gets its network recreated below
         for q in /etc/containers/systemd/*.network; do
-            [[ -f $q ]] && old_net[$(basename "$q")]=$(sha256sum < "$q")
+            [[ -f $q ]] || continue
+            old_net[$(basename "$q")]=$(sha256sum < "$q")
+            old_text[${q##*/}]=$(<"$q")
         done
         # written first: one that is as it was stays untouched, and systemd need not read its units
         # again for it. (Until 0.9.42 every quadlet was removed and written anew with each apply.)
@@ -3970,18 +4158,18 @@ ks_stack_unpack() {
             [[ $q == *.network ]] || continue
             netname=$(sed -n 's/^NetworkName=//p' "/etc/containers/systemd/$q")
             [[ -n $netname ]] || continue
-            if [[ -n ${old_net[$q]:-} && ${old_net[$q]} != "$(sha256sum < "/etc/containers/systemd/$q")" ]] \
-               && podman network exists "$netname" 2>/dev/null; then
-                ks_say "the stack network $netname changed — stopping the stack and recreating it"
-                systemctl stop kiwi-stack.service 2>/dev/null || true
-                podman network rm -f "$netname" >/dev/null || ks_warn "could not remove network $netname — podman network rm -f $netname by hand"
+            local changed=0 before=${old_text[$q]:-} after
+            after=$(<"/etc/containers/systemd/$q")
+            if [[ -n ${old_net[$q]:-} && ${old_net[$q]} != "$(sha256sum < "/etc/containers/systemd/$q")" ]]; then changed=1; fi
+            if ks_network_ipv6 "$after" || ks_network_ipv6 "$before"; then
+                if ks_bridge_changed "$netname" "$before" "$after" "$changed" "$q $netname" && podman network exists "$netname" 2>/dev/null; then
+                    KS_PODMAN_NETWORKS+=("$q $netname")
+                    continue
+                fi
+            elif (( changed )) && podman network exists "$netname" 2>/dev/null; then
+                ks_podman_remove_network "$netname" -f
             fi
-            # the quadlet's generated oneshot (knet-node-network.service) stays "active (exited)"
-            # after the network is gone and would not run again: stop it, so the start recreates
-            # the network before the containers ask for it
-            if ! podman network exists "$netname" 2>/dev/null; then
-                systemctl stop "${q%.network}-network.service" 2>/dev/null || true
-            fi
+            ks_podman_network_unit "$q" "$netname"
         done
     fi
     if [[ $KS_STACK_RUNTIME == podman && -z $KS_CHANGE ]]; then ks_resolved_restore; fi
@@ -5095,21 +5283,26 @@ ks_stack_firewall() {
     fi
 }
 
-ks_without_ipv6() {   # a kernel without IPv6 starts no container that names one of its settings: they are left out, the container runs on IPv4
-    [[ ! -e ${KS_IPV6_SETTINGS:-/proc/sys/net/ipv6} ]] || return 0
-    local key text less
+ks_without_ipv6() {
+    local disable=${KS_IPV6_DISABLE:-/sys/module/ipv6/parameters/disable}
+    [[ ! -e ${KS_IPV6_SETTINGS:-/proc/sys/net/ipv6} || ( -r $disable && $(<"$disable") == 1 ) ]] || return 0
+    local key text less changed=0
     for key in stack/docker-compose.yml "${KS_STACK_QUADLETS[@]/#/quadlet/}"; do
-        text=$(ks_content "$key"; echo .)
-        less=$(sed -E '/^[[:blank:]]*(-[[:blank:]]+|Sysctl=)"?net\.ipv6\./d' <<< "$text")
+        case $key in *.yml|*.network|*.container) ;; *) continue ;; esac
+        text=$(ks_content "$key" && echo .)
+        less=$(ks_network_v4 <<< "$text")
         [[ $less != "$text" ]] || continue
         KS_FILES[$key]=$(printf '%s' "${less%.}" | base64 -w0)
+        changed=1
     done
+    if (( changed )); then ks_warn "This kernel has no IPv6 support. The stack will use IPv4 only."; fi
 }
 
 ks_stack_apply() {
     (( KS_STACK )) || ks_die "ks_stack_apply called for a role without modules"
     local u=$KS_STACK_USER unit url step restarted=0 touched=()
     ks_without_ipv6
+    ks_docker_ra
     ks_change_on
     ks_stack_snapshot       # (the stack as it is before anything changes: what verify holds this apply to)
     ks_took "before the stack"
@@ -5135,7 +5328,9 @@ ks_stack_apply() {
     ks_stack_units; ks_took ks_stack_units
     ks_enable kiwi-stack.service
     ks_change_end
-    if [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service && (( ! ${KS_STACK_FROM_THE_START:-0} || ${#KS_IMAGES_WAITING[@]} )); then
+    if ks_podman_network_due; then
+        ks_podman_network_waits || restarted=1
+    elif [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service && (( ! ${KS_STACK_FROM_THE_START:-0} || ${#KS_IMAGES_WAITING[@]} )); then
         # a running stack: what is new starts, what changed restarts (a bind mount keeps the old
         # inode, so a changed file needs it), and the rest goes on serving (problem 55). What
         # lives in another's network follows it by BindsTo.
@@ -5169,7 +5364,7 @@ ks_stack_apply() {
     fi
     if (( restarted )); then
         # the first apply, a stopped stack or a recreated network: everything from the start
-        systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
+        ks_restart_whole || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
         rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_pending_whole)" "$(ks_conf_before)"
     fi
     ks_took "up, and the restarts of what changed"
@@ -5346,12 +5541,15 @@ ks_docker_runs() { # is this a docker stack that runs, and nothing asks for a st
 ks_stack_parts_ready() {
     [[ -x /usr/local/bin/kiwi-stack && -f $KS_STACK_ENV ]] || { ks_say "no stack here yet: the whole role instead"; return 1; }
     [[ $(ks_env_read STACK_RUNTIME) == "$KS_STACK_RUNTIME" ]] || { ks_say "the container runtime changes: the whole role instead"; return 1; }
+    ks_docker_ra
     local img
     for img in "${KS_STACK_IMAGES[@]}"; do ks_image_here "$img" || { ks_say "$img is missing. The whole role will run."; return 1; }; done
 }
 ks_stack_parts() {
     local restarted=0 touched=()
     KS_STACK_ONLY=1         # (no image is asked for: ks_ask_newer)
+    ks_without_ipv6
+    ks_docker_ra
     ks_stack_snapshot
     ks_say "only the stack changed: its names and files, and what changed restarts"
     ks_stack_hosts
@@ -5359,7 +5557,9 @@ ks_stack_parts() {
     ks_reload all
     ks_stack_firewall
     ks_stack_units_before
-    if [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service; then
+    if ks_podman_network_due; then
+        ks_podman_network_waits || restarted=1
+    elif [[ $KS_STACK_RUNTIME == podman ]] && systemctl -q is-active kiwi-stack.service; then
         local changed=() svc failed=0
         mapfile -t changed < <(ks_stack_restart_due)
         ks_stack_names_now; changed+=("${KS_NAMES_FAILED[@]}")
@@ -5388,7 +5588,7 @@ ks_stack_parts() {
         restarted=1
     fi
     if (( restarted )); then
-        systemctl restart kiwi-stack.service || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
+        ks_restart_whole || ks_or_missing "kiwi-stack.service did not start — journalctl -u kiwi-stack"
         rm -f "$KS_PENDING" "$(ks_pending_names)" "$(ks_pending_reloads)" "$(ks_pending_images)" "$(ks_pending_whole)" "$(ks_conf_before)"
     fi
     if [[ $KS_STACK_RUNTIME == docker ]]; then ks_resolved_restore; fi
