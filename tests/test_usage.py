@@ -2255,3 +2255,12 @@ else touch updated; fi""")
             rm run/systemd/resolved.conf.d/91-kiwi-stack-dns.conf
             "$KS_NAMES_UPSTREAM"; grep -q 192.0.2.1 calls
         ''')
+
+class ActionsOfOthers(unittest.TestCase):
+    def test_each_is_one_commit(self):
+        """A tag can be moved to other code by whoever owns it; these programs see what publishes our releases."""
+        for path in sorted((ROOT / '.github/workflows').iterdir()):
+            for used in re.findall(r'(?m)^\s*(?:- )?uses: *([^\s#]+)', path.read_text()):
+                with self.subTest(workflow=path.name, uses=used):
+                    self.assertTrue(used.startswith('./') or re.search(r'@[0-9a-f]{40}$', used),
+                                    'not a commit: tools of others stand as a commit, with the version beside it')
