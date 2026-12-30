@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.0 — A phone on a USB cable never gets the machine's address
+
+- **A phone on a USB cable does not get the machine's fixed address.** `kiwi-stack address` prefers a LAN card to a phone, whichever
+  has the first default route, and a tunnel does not take the place of a USB network card. With NetworkManager 1.26 or later the
+  address's profile leaves out the phones' drivers.
+- **A fixed address that systemd-networkd refuses goes back at once.** Until now the refused file stayed on the disk.
+- When an apply needs a decision, it also prints a line for programs: `kiwi-asks: without-backup APP` or `kiwi-asks: data-from APP …`.
+- A check of new settings that ends early leaves no copy of the certificates in `/run`. The Docker mirror file is written to the disk
+  before it is put back.
+- `install.sh uninstall` says what stays on the machine.
+
 ## 0.12.0 — Docker to Podman and back with the data
 
 - **A change of the container runtime takes the data in named volumes along**, in both directions between Docker and Podman. Until now an app with a named volume started empty on the new runtime. Every volume is copied while the stack is stopped, each file is compared, and only then the new stack starts.
