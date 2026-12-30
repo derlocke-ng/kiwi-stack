@@ -341,6 +341,20 @@ esac''')
         self.stub('sync', 'echo "sync: error syncing: Invalid argument" >&2; exit 1')
         self.shell("""eval "$(sed -n '/^replace_file()/,/^}/p; /^sync_file()/,/^}/p' kiwi-stack)"; echo new > a; replace_file a b; grep -qx new b""")
 
+    def test_cannot_save_held_restarts(self):
+        pending = self.settings.parent / 'restart-pending'
+        pending.write_text('kn-old\n')
+        for runtime in ('podman', 'docker'):
+            for failure in ('sort() { return 1; }', 'ks_sync() { return 1; }'):
+                with self.subTest(runtime=runtime, failure=failure):
+                    result = self.shell(f'''. ./lib.sh
+                        KS_STACK_RUNTIME={runtime} KS_HOLD_RESTARTS=1
+                        {failure}
+                        if ks_stack_hold kn-old kn-app; then echo held; fi
+                    ''', 1)
+                    self.assertIn(f'The restarts could not be saved in {pending}. Check the disk and apply again.', result)
+                    self.assertEqual(pending.read_text(), 'kn-old\n')
+
     def test_docker_hold_apply(self):
         self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web kn-new"\n')
         self.stub('systemctl', 'if [[ $1 == restart ]]; then echo "$*" >> calls; fi')
@@ -422,6 +436,51 @@ esac''')
         self.assertEqual(calls.read_text(), 'restart kiwi-stack.service\n')
         self.assertIn('Docker starts new services without replacing running containers.', ' '.join(APPLY.split()))
 
+    def test_docker_hold_shared_network_changes(self):
+        self.shell('mkdir -p usr/local/bin')
+        self.stub('usr/local/bin/kiwi-stack', '[[ $1 == up && $KS_DOCKER_NO_RECREATE == 1 ]]')
+        self.stub('docker', '''
+            case "$*" in
+                *HostConfig.NetworkMode*) echo "id container:vpn true" ;;
+                *Config.Image*) echo "old img:1" ;;
+                "image inspect "*) if [[ ${!#} == img:2 ]]; then echo new; else echo old; fi ;;
+            esac
+        ''')
+        for setting in ('env_file: ./app.env', f'env_file: ["base.env", "{self.home}/app.env"]',
+                        'env_file:\n      - base.env\n      - "app.env"', 'image: "img:2"'):
+            with self.subTest(setting=setting):
+                (self.home / 'docker-compose.yml').write_text(
+                    f'services:\n  app:\n    network_mode: service:vpn\n    {setting}\n'
+                    '  other:\n    network_mode: service:vpn\n    env_file: base.env\n    volumes:\n      - app.env\n')
+                self.shell('''. ./lib.sh
+                    KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_SERVICES=(app other) KS_HOLD_RESTARTS=1
+                    KS_STACK_FILES=(app.env:0600) KS_STACK_UNITS=() KS_STACK_QUADLETS=()
+                    rm -f "$KS_PENDING"
+                    echo old > app.env
+                    ks_stack_remember
+                    if ! grep -q 'image:' docker-compose.yml; then echo new > app.env; fi
+                    ks_stack_compare
+                    ks_docker_up
+                ''')
+                pending = self.settings.parent / 'restart-pending'
+                self.assertEqual(pending.read_text() if pending.exists() else '', 'app\n')
+
+    def test_docker_only_kept(self):
+        self.shell('mkdir -p usr/local/bin; touch docker-compose.yml')
+        self.stub('usr/local/bin/kiwi-stack', '[[ $1 == up && $KS_DOCKER_NO_RECREATE == 1 ]]')
+        for kept in ('echo app > "$KS_PENDING"', 'KS_KEPT_DUE=(app)', 'KS_IMAGES_WAITING=(app)'):
+            with self.subTest(kept=kept):
+                self.shell('''. ./lib.sh
+                    KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_SERVICES=(app) KS_STACK_PREFIX=kn
+                    KS_HOLD_RESTARTS=1 KS_HELD=0 KS_KEPT=(app) KS_STACK_UNITS=()
+                    rm -f "$KS_PENDING"
+                    touch "$(ks_pending_units)"
+                ''' + kept + '''
+                    ks_docker_up
+                    ks_stack_units_after 0
+                    [[ $KS_HELD == 1 && $(cat "$(ks_pending_units)") == held ]]
+                ''')
+
     def test_docker_hold_profiles_and_network(self):
         self.stack('docker', 'STACK_SERVICES="kn-app kn-new"\n')
         self.stub('docker', '''
@@ -432,13 +491,18 @@ esac''')
             esac
         ''')
         self.shell('''. ./lib.sh
-            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_HELD=1 KS_STACK_READY=(kn-ready) KS_STACK_LEASED=(kn-lease)
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_READY=(kn-ready) KS_STACK_LEASED=(kn-lease)
             KS_LEASE_BIN=$PWD/no-lease
+            KS_HELD=1 ks_stack_ready
+            KS_HELD=1 ks_stack_leased 0
+            KS_HOLD_RESTARTS=1 ks_stack_ready
+            KS_HOLD_RESTARTS=1 ks_stack_leased 0
+            KS_IMAGES_WAITING=(kn-lease)
             ks_stack_ready
             ks_stack_leased 0
         ''')
         calls = (self.home / 'calls').read_text().splitlines()
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 6)
         for line in calls:
             self.assertIn('up --no-start --no-recreate', line)
         result = self.shell('''. ./lib.sh
@@ -452,6 +516,11 @@ esac''')
         ''')
         self.assertIn('all kn-app running', result)
         self.assertIn('kn-new', self.shell('KS_VERIFY_TRIES=1 ./kiwi-stack verify', 1))
+
+    def test_docker_verify_empty_snapshot(self):
+        self.stack('docker')
+        result = self.shell(': > snapshot; KS_VERIFY_TRIES=1 KS_VERIFY_WAIT_NETWORK=1 KS_VERIFY_SNAPSHOT=snapshot ./kiwi-stack verify', 1)
+        self.assertIn('not running: kn-app', result)
 
     def test_docker_held(self):
         self.stack('docker', 'STACK_SERVICES="kn-app kn-db kn-web"\n')
@@ -476,6 +545,65 @@ esac''')
         self.shell('rm refuse kn-db; ./kiwi-stack held')
         self.assertFalse(pending.exists())
         self.assertEqual((self.home / 'calls').read_text().splitlines(), ['up', 'restart kn-app'] * 2)
+
+    def docker_start(self, settings):
+        return self.shell('''
+            eval "$(sed -n '/^up_all_now() {/,/^}/p; /^with_what_needs() {/,/^}/p; /^compose_look() {/,/^}/p' kiwi-stack)"
+            STACK_SERVICES="vpn app peer db web" STACK_DIR=$PWD KIWI_LEASE_RUN=$PWD
+            wait_for_stack_disks() { :; }; disks_look() { :; }; kept_down() { return 1; }
+            checked_no() { echo "${CHECK:-}"; }; off_disk() { echo "${DISK:-}"; }
+            pgrep() { return 1; }
+            compose() { if [[ $1 == config ]]; then printf '%s\\n' $STACK_SERVICES; else echo "$*"; fi; }
+        ''' + settings + ' up_all_now').splitlines()
+
+    def test_docker_hold_removals(self):
+        (self.home / 'docker-compose.yml').write_text('services:\n  app:\n    depends_on: [vpn]\n')
+        for case in ('CHECK=vpn', 'DISK=app', 'DISK=app STACK_LEASED=app', 'DOCKER_BATCH=app'):
+            with self.subTest(case=case):
+                calls = self.docker_start('KS_DOCKER_NO_RECREATE=1 ' + case)
+                self.assertEqual(len(calls), 1, calls)
+                self.assertIn('--no-recreate', calls[0])
+                self.assertNotIn('--remove-orphans', calls[0])
+                if case == 'CHECK=vpn':
+                    self.assertEqual(calls[0].split()[-3:], ['peer', 'db', 'web'])
+
+    def test_docker_keep_network(self):
+        (self.home / 'docker-compose.yml').write_text(
+            'services:\n  app:\n    network_mode: "service:peer"\n    depends_on: [db]\n'
+            '  peer:\n    network_mode: service:vpn\n  web:\n    network_mode: service:vpn\n')
+        for case in ('', 'DISK=vpn', 'DISK=db', 'CHECK=vpn', 'CHECK=app'):
+            with self.subTest(case=case):
+                calls = self.docker_start('KS_DOCKER_KEEP=app ' + case)
+                expected = ['rm --stop --force db'] if case == 'DISK=db' else []
+                self.assertEqual(calls, expected + ['up --detach --remove-orphans --no-deps db'])
+        with (self.home / 'docker-compose.yml').open('a') as compose:
+            compose.write('    profiles: [kiwi-leased]\n')
+        calls = self.docker_start('KS_DOCKER_KEEP=app DISK=web STACK_LEASED=web')
+        self.assertEqual(calls, ['up --detach --remove-orphans --no-deps db'])
+
+    def test_docker_keep_live_network(self):
+        # Compose has changed, but the running app still uses the VPN's network.
+        self.shell('mkdir -p usr/local/bin')
+        self.stub('usr/local/bin/kiwi-stack', 'echo "$KS_DOCKER_KEEP" >> calls')
+        self.stub('docker', '''
+            case "$*" in
+                *HostConfig.NetworkMode*app) echo 'app-id container:vpn-id true' ;;
+                *HostConfig.NetworkMode*) echo "${!#}-id bridge true" ;;
+                restart*) echo "$*" >> calls ;;
+            esac
+        ''')
+        self.shell('''. ./lib.sh
+            KS_STACK_RUNTIME=docker KS_STACK_DIR=$PWD KS_STACK_PREFIX=kn
+            KS_STACK_SERVICES=(vpn app web) KS_STACK_LEASED=()
+            KS_IMAGES_WAITING=(app) KS_KEPT=(app)
+            touch docker-compose.yml
+            printf '%s\\n' vpn web > "$KS_PENDING"
+            ks_docker_up
+        ''')
+        keep, *calls = (self.home / 'calls').read_text().splitlines()
+        self.assertEqual(set(keep.split()), {'app', 'vpn'})
+        self.assertEqual(calls, ['restart web'])
+        self.assertEqual((self.settings.parent / 'restart-pending').read_text(), 'vpn\n')
 
     def test_docker_up_during_a_backup(self):
         """compose cannot start a container a backup has paused: waited for, and a start that met one is tried again."""
@@ -721,7 +849,7 @@ EOF
         self.assertIn(tuple(delays), re.findall(r'(\d+) and then (\d+) seconds', USAGE))
         self.assertTrue((self.home / 'run/kiwi-stack/update-postponed').exists())
 
-    def test_docker_tight_update(self):
+    def docker_tight(self):
         self.stack('docker', 'STACK_SERVICES="a twin b peer c"\n')
         (self.home / 'docker-compose.yml').write_text(
             'services:\n  b:\n    depends_on: [a]\n  peer:\n    network_mode: "service:a"\n  c:\n    image: "c:1"\n')
@@ -733,7 +861,11 @@ EOF
         self.stub('docker', r'''
             case "$1 $2" in
                 "info --format") echo /images ;;
-                "inspect -f") echo running ;;
+                "inspect -f") case $4 in
+                    peer) echo "${PEER:-running}" ;;
+                    a) echo "${APP:-running}" ;;
+                    *) echo running ;;
+                esac ;;
                 "container inspect")
                     [[ $5 != c ]] || exit 1   # This one sleeps and has no container.
                     name=$5; ref=$name:1
@@ -760,7 +892,23 @@ EOF
                     esac ;;
             esac
         ''')
-        calls = self.home / 'calls'
+        return self.home / 'calls'
+
+    def test_docker_tight_leased_backup(self):
+        calls = self.docker_tight()
+        self.stack('docker', 'STACK_SERVICES="a twin b peer c"\nSTACK_LEASED=twin\n')
+        self.env['APP'] = 'exited'
+        self.shell('touch refuse; ./kiwi-stack update', 1)
+        self.assertEqual(calls.read_text().splitlines(), ['pull a', 'backup'])
+        self.assertEqual((self.home / 'a:1').read_text(), 'old\n')
+        self.shell('rm refuse; : > calls; ./kiwi-stack update')
+        log = calls.read_text().splitlines()
+        self.assertEqual(log[:3], ['pull a', 'backup', 'pull b'])
+        self.assertEqual(log.count('backup'), 1)
+        self.assertEqual([line for line in log if line.startswith('up ')], ['up --detach --no-deps --pull never b peer'])
+
+    def test_docker_tight_update(self):
+        calls = self.docker_tight()
         self.shell('touch refuse; ./kiwi-stack update', 1)
         self.assertEqual(calls.read_text().splitlines(), ['pull a', 'backup'])
         self.assertEqual((self.home / 'a:1').read_text(), 'old\n')
@@ -781,6 +929,12 @@ EOF
         self.assertEqual(calls.read_text().count('up --detach'), 1)
         self.shell(': > calls; ./kiwi-stack update')
         self.assertNotRegex(calls.read_text(), 'backup|up ')
+        for state in ('paused', 'restarting', 'exited', 'missing'):
+            with self.subTest(state=state):
+                self.shell(f'echo old > a; : > calls; PEER={state} ./kiwi-stack update')
+                batch = next(line for line in calls.read_text().splitlines() if line.startswith('up '))
+                expected = 'a peer' if state in ('paused', 'restarting') else 'a'
+                self.assertEqual(batch, 'up --detach --no-deps --pull never ' + expected)
         # Without a known service name, let Compose choose the services but keep the pulls serial.
         self.shell(': > calls; : > docker-compose.yml; ./kiwi-stack update')
         self.assertIn('limit 1', calls.read_text())

@@ -482,7 +482,7 @@ in_turn() { # COMMAND...
 }
 up_all() { in_turn up_all_now; }
 up_all_now() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
-    local s no away=" " anew=" " stay=" " all=() rest=() leased=() rc=0 tries=0 said='' end=$((SECONDS + 660))
+    local s no away=" " anew=" " stay=" " all=() rest=() leased=() remove=() rc=0 tries=0 said='' end=$((SECONDS + 660))
     local options=(--remove-orphans)
     wait_for_stack_disks                # (before the look at what may start: a disk that comes between the two is waited for)
     disks_look
@@ -492,7 +492,7 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         elif [[ $no == *" ?$s "* ]]; then stay+="$s "; fi
     done
     away=$(with_what_needs "$away")
-    if [[ -n ${KS_DOCKER_KEEP:-} ]]; then stay+=$(with_what_needs " $KS_DOCKER_KEEP "); fi
+    if [[ -n ${KS_DOCKER_KEEP:-} ]]; then stay+=$(with_what_needs " $KS_DOCKER_KEEP " keep); fi
     if [[ -n ${DOCKER_BATCH[*]:-} ]]; then
         # A low-space update and its rollback only start this group. A restore or
         # a failed check must still keep the whole group from starting.
@@ -502,10 +502,16 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         options=(--no-deps --pull never)
         rest=("${DOCKER_BATCH[@]}")
     else
-        for s in $(off_disk); do
-            [[ "$away$stay" != *" $s "* ]] || continue
-            if [[ " ${STACK_LEASED:-} " == *" $s "* ]]; then leased+=("$s"); else anew+="$s "; fi
-        done
+        if [[ ${KS_DOCKER_NO_RECREATE:-0} == 1 ]]; then
+            # A failed check still prevents a start. Leave existing containers and their mounts alone.
+            options=()
+            stay+="$away" away=" "
+        else
+            for s in $(off_disk); do
+                [[ "$away$stay" != *" $s "* ]] || continue
+                if [[ " ${STACK_LEASED:-} " == *" $s "* ]]; then leased+=("$s"); else anew+="$s "; fi
+            done
+        fi
         # one that runs by a permission is only taken down: another machine may hold the permission by now. Without its note of
         # what runs, kiwi-lease looks at every part anew within 20 seconds, and starts those that may run here
         if (( ${#leased[@]} )); then
@@ -516,8 +522,8 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         if [[ -n ${away// }${anew// }${stay// } ]]; then
             # these go first, then the others by their names: with --scale NAME=0 compose starts nothing at all when another container
             # is in that one's network, or when nothing needs it
-            # shellcheck disable=SC2086   # names, one word each
-            [[ -z ${away// }${anew// } ]] || compose rm --stop --force $away $anew || rc=1     # (one that cannot be removed: said by its exit code, the others start)
+            for s in $away $anew; do [[ $stay == *" $s "* ]] || remove+=("$s"); done
+            (( ! ${#remove[@]} )) || compose rm --stop --force "${remove[@]}" || rc=1
             mapfile -t all < <(compose config --services)
             for s in "${all[@]}"; do [[ -z $s || "$away$stay" == *" $s "* ]] || rest+=("$s"); done
             (( ${#rest[@]} )) || return "$rc"
@@ -538,13 +544,19 @@ up_all_now() { # docker: every service of the stack, but those, those whose own 
         (( ++tries < 3 )) && pgrep -f "$STACK_DIR/kiwi/backup.sh" >/dev/null 2>&1 || return 1
     done
 }
-with_what_needs() { # " SERVICE... " [network]: these, and what needs one of them or just shares its network
+with_what_needs() { # " SERVICE... " [network|keep]: dependents, network users only, or dependents and their network providers
     local s need more=1 list=$1
     while (( more )) && [[ -n ${list// } ]]; do
         more=0
         while IFS=$'\t' read -r s need; do
             if [[ $list == *" $need "* && $list != *" $s "* ]]; then list+="$s "; more=1; fi
-        done < <(compose_look "${2:-needs}")
+        done < <(
+            if [[ ${2:-} == keep ]]; then
+                # Follow network links both ways, but never hold a service just because a waiting app depends on it.
+                compose_look needs all
+                compose_look network all | awk '{print $2 "\t" $1}'
+            else compose_look "${2:-needs}"; fi
+        )
     done
     printf '%s' "$list"
 }
@@ -1847,7 +1859,7 @@ verify() {   # [now]: the health checks looked at once and not waited for (statu
     # containers sharing it a few seconds later (BindsTo), and the first look caught them
     # stopped (an apply that changed the WireGuard server failed, found with federation)
     local s name down=() was=() asleep=() up=() off=() nodisk=() gone state tries=${KS_VERIFY_TRIES:-13}
-    if [[ $STACK_RUNTIME == docker && ${KS_VERIFY_WAIT_NETWORK:-0} == 1 && -r ${KS_VERIFY_SNAPSHOT:-} ]]; then
+    if [[ $STACK_RUNTIME == docker && ${KS_VERIFY_WAIT_NETWORK:-0} == 1 && -r ${KS_VERIFY_SNAPSHOT:-} && -s $KS_VERIFY_SNAPSHOT ]]; then
         # New containers cannot start until the new network exists. Still check every existing one.
         local STACK_SERVICES
         STACK_SERVICES=$(awk '$3 != "absent" {print $1}' "$KS_VERIFY_SNAPSHOT")
@@ -2345,7 +2357,7 @@ rolled_back() {   # NAME
     return 0
 }
 update_docker_tight() { # IMAGE...: service and before are from update_docker.
-    local image name now rc backed=0 DOCKER_BATCH=() m=() group
+    local image name now rc backed=0 DOCKER_BATCH=() m=() group changed
     old_images quiet || true
     for image; do
         echo "The disk is nearly full. Docker is updating $image before pulling the next image."
@@ -2368,14 +2380,14 @@ update_docker_tight() { # IMAGE...: service and before are from update_docker.
         now=$(image_id "$image" || true)
         if [[ -z $now ]]; then PULL_RESULT[$image]=failed; continue; fi
         PULL_RESULT[$image]=current
-        group=" "
+        group=" " changed=0
         for name in $STACK_SERVICES; do
-            [[ ${WAS_REF[$name]:-} == "$image" && ${WAS_IMAGE[$name]} != "$now" &&
-               " ${STACK_LEASED:-} " != *" $name "* && $(docker_state "$name") == running ]] || continue
-            group+="$name "
+            [[ ${WAS_REF[$name]:-} == "$image" && ${WAS_IMAGE[$name]} != "$now" && $(docker_state "$name") == running ]] || continue
+            # A leased service takes this tag on its next start, even though we cannot start it here.
+            changed=1
+            [[ " ${STACK_LEASED:-} " == *" $name "* ]] || group+="$name "
         done
-        [[ $group != " " ]] || continue
-        if (( ! backed )); then
+        if (( changed && ! backed )); then
             if ! backup_first; then
                 if [[ -n ${before[$image]} && ${before[$image]} != "$now" && $image != *@* ]]; then
                     docker tag "${before[$image]}" "$image" || echo "kiwi-stack: could not put $image back. Make a backup before starting it." >&2
@@ -2384,13 +2396,14 @@ update_docker_tight() { # IMAGE...: service and before are from update_docker.
             fi
             backed=1
         fi
+        [[ $group != " " ]] || continue
         # A service sharing a network needs the new namespace. Ordinary
         # depends_on services can wait for their own image.
         group=$(with_what_needs "$group" network)
         DOCKER_BATCH=()
         for name in $STACK_SERVICES; do
-            [[ $group == *" $name "* && " ${STACK_LEASED:-} " != *" $name "* && $(docker_state "$name") == running ]] || continue
-            DOCKER_BATCH+=("$name")
+            [[ $group == *" $name "* && " ${STACK_LEASED:-} " != *" $name "* ]] || continue
+            case $(docker_state "$name") in running|paused|restarting) DOCKER_BATCH+=("$name") ;; esac
         done
         (( ${#DOCKER_BATCH[@]} )) || continue
         for name in "${DOCKER_BATCH[@]}"; do

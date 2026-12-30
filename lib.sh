@@ -2386,7 +2386,7 @@ ks_stack_note_pending() {
 ks_stack_hold() { # SERVICE...
     [[ ${KS_HOLD_RESTARTS:-0} == 1 ]] && (( $# )) || return 1
     if ! { printf '%s\n' "$@" "${KS_KEPT_DUE[@]}" | sort -u > "$KS_PENDING.tmp" && ks_replace "$KS_PENDING.tmp" "$KS_PENDING"; }; then
-        [[ ${KS_STACK_RUNTIME:-} != docker ]] || ks_die "The restarts could not be saved in $KS_PENDING. Check the disk and apply again."
+        ks_die "The restarts could not be saved in $KS_PENDING. Check the disk and apply again."
     fi
     KS_HELD=1
     if [[ ${KS_STACK_RUNTIME:-} == docker ]]; then
@@ -2437,8 +2437,8 @@ ks_stack_restart_due() {        # what changed now, and what an earlier run did 
     return 0
 }
 
-ks_docker_changed_services() {  # docker: the containers that mount a file that changed, by what they were made with
-    # (another setting, image, port or environment file is compose's: it makes that container anew. One that lives in
+ks_docker_changed_services() {  # docker: the containers that mount or read a file that changed
+    # (another setting, image or port is compose's: it makes that container anew. One that lives in
     # another's network is named for its own part of the file too: compose's hash of it cannot be asked for beforehand
     # (ks_docker_made_anew), and a master's names lead away before its Pi-hole goes)
     local svc src p hit files
@@ -2449,11 +2449,22 @@ ks_docker_changed_services() {  # docker: the containers that mount a file that 
         if [[ -n ${KS_BEFORE_PARTS[$svc]:-} && $p != "${KS_BEFORE_PARTS[$svc]}" ]] &&
            { [[ ${KS_HOLD_RESTARTS:-0} == 1 ]] || grep -Eq "^    network_mode: [\"']?service:" <<<"$p"; }; then hit=1; fi
         while IFS= read -r src; do
-            [[ $src == /* ]] || continue
+            [[ -n $src ]] || continue
+            [[ $src == /* ]] || src=$KS_STACK_DIR/${src#./}
             for p in "${files[@]}"; do
                 [[ $p == "$src" || $p == "$src"/* ]] && { hit=1; break 2; }
             done
-        done < <(docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$svc" 2>/dev/null || true)
+        done < <(
+            docker inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$svc" 2>/dev/null || true
+            # Compose reads these files before creating the container. Docker never sees their paths.
+            [[ $p != *"    env_file:"* ]] || awk '
+                /^    [^ -]/ { env = /^    env_file:/ }
+                env && (/^    env_file:/ || /^ +- /) {
+                    sub(/^    env_file: *|^ +- +/, ""); sub(/^\[/, ""); sub(/\]$/, "")
+                    n = split($0, paths, /, */)
+                    for (i = 1; i <= n; i++) { gsub(/^["\047]|["\047]$/, "", paths[i]); print paths[i] }
+                }' <<<"$p"
+        )
         (( ! hit )) || echo "$svc"
     done
     return 0
@@ -4216,6 +4227,11 @@ ks_stack_names() { # before|after
     return 0
 }
 
+ks_docker_profile() { # PROFILE SERVICE...
+    local flags=()
+    if [[ ${KS_HOLD_RESTARTS:-0} == 1 || ${KS_HELD:-0} == 1 || -n ${KS_IMAGES_WAITING[*]} ]]; then flags+=(--no-recreate); fi
+    docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile "$1" up --no-start "${flags[@]}" "${@:2}" >/dev/null 2>&1
+}
 KS_LEASED_BEFORE=''        # the parts that ran by a permission before this apply (ks_stack_unpack reads stack.env)
 ks_stack_leased() {  # WHOLE CHANGED...   the parts of this machine that have a standby: they run by their permission
     # docker gets their containers made with what this apply changed (a profile no `up` starts);
@@ -4234,9 +4250,7 @@ ks_stack_leased() {  # WHOLE CHANGED...   the parts of this machine that have a 
     done
     (( again )) || return 0
     if [[ $KS_STACK_RUNTIME == docker ]]; then
-        local flags=()
-        (( ! ${KS_HELD:-0} )) || flags+=(--no-recreate)
-        docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile kiwi-leased up --no-start "${flags[@]}" "${KS_STACK_LEASED[@]}" >/dev/null 2>&1 \
+        ks_docker_profile kiwi-leased "${KS_STACK_LEASED[@]}" \
             || ks_warn "the parts that run by a permission could not be made (${KS_STACK_LEASED[*]})"
     fi
     if [[ -x $lease ]]; then
@@ -4263,9 +4277,7 @@ ks_stack_ready() {   # the parts kept ready for another machine: made here, not 
         fi
     done
     if [[ $KS_STACK_RUNTIME == docker ]]; then
-        local flags=()
-        (( ! ${KS_HELD:-0} )) || flags+=(--no-recreate)
-        docker compose --file "$KS_STACK_DIR/docker-compose.yml" --profile kiwi-ready up --no-start "${flags[@]}" "${KS_STACK_READY[@]}" >/dev/null 2>&1 \
+        ks_docker_profile kiwi-ready "${KS_STACK_READY[@]}" \
             || ks_warn "the parts kept ready here could not be made (${KS_STACK_READY[*]}): a switch makes them then"
     fi
     ks_say "kept ready for another machine, not started: ${KS_STACK_READY[*]}"
@@ -5193,9 +5205,10 @@ ks_docker_made_anew() { # SERVICE: will `compose up` make this container anew? (
     ks_docker_newer_image "$1"
 }
 ks_docker_newer_image() { # SERVICE: does the name of its image stand for another one than it runs?
-    local has want
+    local has want image
     read -r has want < <(docker inspect -f '{{.Image}} {{.Config.Image}}' "$1" 2>/dev/null) || return 1
-    want=$(docker image inspect -f '{{.Id}}' "$want" 2>/dev/null) || return 1
+    image=$(ks_app_unit here docker "$KS_STACK_DIR" "$1" | ks_unit_image)
+    want=$(docker image inspect -f '{{.Id}}' "${image:-$want}" 2>/dev/null) || return 1
     [[ $want != "$has" ]]
 }
 ks_docker_restart() { # SERVICE: docker's restart starts one that is stopped, too: not one whose app a restore has taken down (backup.sh,
@@ -5211,7 +5224,8 @@ ks_docker_restart() { # SERVICE: docker's restart starts one that is stopped, to
 ks_docker_up() { # KS_TOUCHED names what changed, unless the whole stack has to start
     KS_DOCKER_WHOLE=0
     local s id net run due=() first=() then=() gone=" " failed=0 left=''
-    declare -A was=()
+    declare -A was=() network=()
+    local keep_network=" "
     KS_TOUCHED=()
     mapfile -t due < <(ks_stack_restart_due)
     local hold=0
@@ -5225,11 +5239,20 @@ ks_docker_up() { # KS_TOUCHED names what changed, unless the whole stack has to 
     if [[ ${KS_HOLD_RESTARTS:-0} == 1 && ${1:-} != held ]]; then hold=1; fi
     for s in "${KS_STACK_SERVICES[@]}"; do
         read -r id net run < <(ks_docker_look "$s"); was[$s]=$id
+        # The running containers can still share a network that the new Compose file no longer names.
+        if [[ -n $KS_DOCKER_KEEP && $id != - ]]; then
+            if [[ $net == container:* ]]; then network[$s]=${net#container:}; else network[$s]=$id; fi
+            [[ " $KS_DOCKER_KEEP " != *" $s "* ]] || keep_network+="${network[$s]} "
+        fi
         # Also catch a newer image under the same name and settings from an interrupted apply.
         (( hold )) && [[ $id != - && " ${due[*]} ${KS_KEPT[*]} " != *" $s "* ]] || continue
         if [[ $net == container:* ]]; then ks_docker_newer_image "$s" || continue
         else ks_docker_made_anew "$s" || continue; fi
         due+=("$s")
+    done
+    for s in "${!network[@]}"; do
+        [[ $keep_network == *" ${network[$s]} "* && " $KS_DOCKER_KEEP " != *" $s "* ]] || continue
+        KS_DOCKER_KEEP+=" $s"
     done
     if (( hold )); then
         if [[ -e $(ks_pending_whole) ]]; then
@@ -5237,7 +5260,8 @@ ks_docker_up() { # KS_TOUCHED names what changed, unless the whole stack has to 
             KS_HELD=1 KS_WAIT_NETWORK=1
             ks_say "The network change and new services will wait for the update window."
         fi
-        if (( ${#due[@]} )); then ks_stack_hold "${due[@]}"; fi
+        if (( ${#due[@]} )); then ks_stack_hold "${due[@]}"
+        elif [[ -s $KS_PENDING || -n ${KS_KEPT_DUE[*]} || -n $KS_DOCKER_KEEP ]]; then KS_HELD=1; fi
         if [[ ! -e $(ks_pending_whole) ]]; then
             KS_DOCKER_NO_RECREATE=1 /usr/local/bin/kiwi-stack up ||
                 ks_or_missing "Docker could not start the new services. Check kiwi-stack status and apply again."
@@ -5264,6 +5288,7 @@ ks_docker_up() { # KS_TOUCHED names what changed, unless the whole stack has to 
         read -r id net run < <(ks_docker_look "$s")
         if [[ $id != "${was[$s]}" ]]; then KS_TOUCHED+=("$s")
         elif [[ $run == true && " ${due[*]} " == *" $s "* ]]; then
+            if [[ " $KS_DOCKER_KEEP " == *" $s "* ]]; then KS_KEPT_DUE+=("$s"); continue; fi
             if [[ $net == container:* ]]; then then+=("$s"); else first+=("$s"); gone+="$id "; fi
         fi
     done
