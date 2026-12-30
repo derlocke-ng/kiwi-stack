@@ -53,6 +53,24 @@ ks_stack_apply() {
         self.command(self.cli, "apply", self.d, check=True)
         self.assertEqual(self.calls.read_text().splitlines(), ["proxy", "trust", "apply"])
 
+    def test_settings_of_ipv6_on_a_kernel_without_it(self):
+        """`docker` and `podman` create no container that names a setting the kernel does not have."""
+        yml = 'services:\n  km-vpn:\n    sysctls:\n      - net.ipv4.ip_forward=1\n      - net.ipv6.conf.all.forwarding=1\n    environment:\n      - A=net.ipv6.x\n'
+        unit = "[Container]\nSysctl=net.ipv4.ip_forward=1\nSysctl=net.ipv6.conf.all.disable_ipv6=0\n\n[Service]\nRestart=always\n\n"
+        plain = "[Container]\nImage=x\n"
+        (self.d / "yml").write_text(yml)
+        (self.d / "unit").write_text(unit)
+        (self.d / "plain").write_text(plain)
+        script = """. "$KIWI_STACK_LIB"; declare -A KS_FILES; KS_STACK_QUADLETS=(km-vpn.container km-x.container)
+KS_FILES[stack/docker-compose.yml]=$(base64 -w0 < yml); KS_FILES[quadlet/km-vpn.container]=$(base64 -w0 < unit); KS_FILES[quadlet/km-x.container]=$(base64 -w0 < plain)
+set -e; KS_IPV6_SETTINGS=$1 ks_without_ipv6
+for k in stack/docker-compose.yml quadlet/km-vpn.container quadlet/km-x.container; do ks_content "$k"; echo "--"; done"""
+        for there, want in ((str(self.d), yml + "--\n" + unit + "--\n" + plain + "--\n"), (str(self.d / "none"), "".join(
+                line for line in (yml + "--\n" + unit + "--\n" + plain + "--\n").splitlines(True)
+                if "=net.ipv6" not in line.replace("A=net", "") and "- net.ipv6" not in line))):
+            got = self.command("bash", "-c", script, "test", there)
+            self.assertEqual((got.returncode, got.stdout), (0, want), got.stderr)
+
     def test_manual_apply(self):
         # A sibling holds the lock. Having the same file open does not make it ours.
         with self.lock.open("a") as other, subprocess.Popen(

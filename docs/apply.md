@@ -55,9 +55,12 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    apply fetches missing images. With `KS_STACK_AUTO_UPDATE=off` it asks for
    every image. If it gets an image an update [went back](usage.md#when-a-new-image-does-not-work)
    from, it tries to put the old tag back. If a pull fails after retries,
-   the apply uses a local copy where it can. With podman it can also use an
-   earlier image from the same repository. After checking the images, it
-   opens the stack's ports in firewalld or [ufw](#ufw) if active.
+   the apply uses a local copy where it can. Both runtimes can use an
+   earlier image from the same repository. Docker gives it the requested
+   tag only if all services that need it already use the same image.
+   The services using that earlier image wait for a successful pull.
+   After checking the images, the apply opens the stack's ports in
+   firewalld or [ufw](#ufw) if active.
    On a first apply it starts the stack. On a machine whose stack already runs under podman,
    it starts what is new and restarts only the containers whose files changed,
    and with automatic updates off also those that run an earlier image than
@@ -65,8 +68,9 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    With docker it does the same: `docker compose up` replaces the containers
    whose settings or image changed, and a container that mounts a changed file
    restarts. The reverse proxy reloads for a new configuration or certificate.
-   The whole stack stops and starts when one of its networks changed,
-   or when `docker compose up` fails without a missing image. The bundle
+   Unless [restarts are held](#restarts-that-wait), the whole stack stops
+   and starts when one of its networks changed or when `docker compose up`
+   fails without a missing image. The bundle
    can ask for timers for a daily restart of the VPN client
    and a weekly update.
    A host unit with `Needed=yes` in an `[X-Kiwi]` section (systemd passes over it) has to start: when it did not, the
@@ -175,15 +179,22 @@ whole stack started anew.
 
 ## Restarts that wait
 
-With `KS_HOLD_RESTARTS=1` in its environment, an apply on a running podman stack writes the files and
-starts what is new. The services whose restarts wait are listed in
-`/etc/kiwi-server/restart-pending` and keep running as they were, and the parts' own scripts on
-the machine wait with them, except those that start before the stack
-(`Before=kiwi-stack.service`): these start at once when they changed. `kiwi-stack held` restarts
-what waits later. kiwi-server uses this for a
-change that reached the machine as an effect of something elsewhere: its agent runs
-`kiwi-stack held` in the machine's update window. Docker, a start of the whole stack and an
-apply without the variable do the work at once.
+With `KS_HOLD_RESTARTS=1`, an apply writes the files and lists the services
+that need a restart in `/etc/kiwi-server/restart-pending`. On a running
+stack these services keep running as they were. Their host units wait too,
+except those that start before the stack (`Before=kiwi-stack.service`).
+Those start at once when they change.
+
+Podman starts what is new. Docker starts new services without replacing
+running containers. If a Docker network changes, new services also wait
+until `kiwi-stack held` restarts the stack to create the network. A proxy
+can still reload its configuration and certificates while restarts wait.
+
+The kiwi-server agent runs `kiwi-stack held` in the machine's update window.
+Run it yourself to apply the changes now. On Docker, a failed backup or a
+pending image pull keeps all restarts waiting. Apply again to fetch missing
+images. A first start, a stopped stack and an apply without the variable
+do the work at once.
 
 ## An app that waits for its backup
 

@@ -410,6 +410,14 @@ if (STACK_SERVICES="kn-up kn-tang-home"; verify >/dev/null 2>&1); then echo "a T
 # as `kiwi-stack verify` runs it: set -e alive (inside `x || y` bash switches it off, and the bug hid)
 set +e; (set -e; verify >/dev/null); rc=$?; set -e
 (( rc == 0 )) || { echo "verify failed ($rc) with a container asleep (its inspect fails)"; exit 1; }
+(
+    STACK_RUNTIME=docker STACK_SERVICES="kn-up kn-game-a missing"
+    docker() { [[ $1 == inspect && $4 != missing ]] || return 1; echo 172.18.0.4; }
+    ip() { [[ $devname != gone ]] || return 1; echo "$4 dev $devname"; }
+    for devname in br-123 docker0 lo gone; do [[ -z $(misrouted 2>&1) ]]; done
+    devname=eth0
+    [[ $(misrouted 2>&1) == *"kn-up"*"172.18.0.4 through eth0."* ]]
+)
 # a restore from the backup stops apps while an apply looks: looked at again when it is done, and then judged
 (
     eval "$(sed -n "/^restoring() {/,/^}/p;/^restored_since() {/,/^}/p;/^verify_settled() {/,/^}/p" kiwi-stack)"
@@ -547,6 +555,49 @@ grep -q "^  ghcr.io:" "$out" && grep -q "^  cache.a.home:" "$out"
 KS_ROLE_REGISTRY_MIRRORS=([docker.io]="ghcr.io/o/mirror"); ks_local_cache
 (( KS_RELOAD_DUE ))
 ! grep -q ExecStartPre "$out" && [[ ! -e $KS_UNIT_DIR/apt-daily.service.d/60-kiwi-cache.conf ]]
+# Docker accepts the HTTPS spelling too. Refresh it before system updates.
+rm() { :; }
+: > "$out"; KS_STACK_RUNTIME=docker
+KS_ROLE_REGISTRY_MIRRORS=([docker.io]="https://cache.a.home/")
+ks_local_cache
+grep -qx "# docker.io cache.a.home" "$out"
+grep -qx "ExecStartPre=-/usr/local/bin/kiwi-stack cache-near" "$out"
+'
+# Docker can reclaim unused images, but must never take down the running container for room.
+KS_TMP=$tmp bash -c '
+set -euo pipefail
+. ./lib.sh
+d=$KS_TMP/docker-room; mkdir "$d"
+KS_STACK_RUNTIME=docker KS_STACK_DIR=$d KS_PENDING=$d/restart-pending KS_STACK_SERVICES=(kn-a kn-b)
+KS_STACK_IMAGES=(db:2)
+printf "services:\n  kn-a:\n    image: db:2\n  kn-b:\n    image: db:2\n" > "$d/docker-compose.yml"
+df() { [[ ${!#} == "$d" && $percent != unknown ]] || return 1; if [[ $* == *avail* ]]; then echo "${free_bytes:-10000}"; else echo "${percent}%"; fi; }
+/usr/local/bin/kiwi-stack() { echo "$*" >> "$d/actions"; }
+docker() {
+    case "$1 $2" in
+        "info --format") [[ $3 == "{{.DockerRootDir}}" ]] && echo "$d" ;;
+        "manifest inspect") [[ ! -e $d/offline ]] ;;
+        "container inspect") if [[ $4 != *Config.Image* ]]; then echo sha256:aaa
+            elif [[ ${!#} == kn-a ]]; then echo "sha256:aaa db:1"; else echo "sha256:${other:-aaa} ${second:-db:1}"; fi ;;
+        "image inspect") [[ $* == *Size* ]] || return 1; echo "${image_size:-100000000}" ;;
+        *) echo "$*" >> "$d/actions" ;;
+    esac
+}
+percent=unknown; ks_stack_make_room db:2; [[ ! -s $d/actions ]]
+percent=84; ks_stack_make_room db:2; [[ ! -s $d/actions ]]
+percent=85
+free_bytes=unknown ks_stack_make_room db:2; [[ ! -s $d/actions ]]
+image_size=unknown ks_stack_make_room db:2; [[ ! -s $d/actions ]]
+free_bytes=400000000 ks_stack_make_room db:2; [[ ! -s $d/actions ]]
+free_bytes=0 ks_stack_make_room db:2; grep -qx "old-images room" "$d/actions"
+: > "$d/actions"; touch "$d/offline"; ks_stack_make_room db:2 2>"$d/warn"
+grep -q "kn-a keeps its current image." "$d/warn"
+if other=bbb ks_earlier_image db:2 || second=else:1 ks_earlier_image db:2 || ks_earlier_image db@sha256:aaa; then exit 1; fi
+if (ks_replace() { return 1; }; ks_earlier_image db:2) 2>/dev/null; then exit 1; fi
+[[ ! -s $d/actions ]]
+ks_earlier_image db:2 2>"$d/warn"
+[[ $(cat "$d/actions") == "tag sha256:aaa db:2" ]]
+grep -qx db:2 "$d/pull-pending"
 '
 # a nearly full disk: what the pull goes through (VPN, names) or the way in keeps its image; another one makes room
 KS_TMP=$tmp bash -c '
@@ -2115,6 +2166,20 @@ mesh_route
 # `kiwi-stack mesh-route`: the unit of the container the mesh goes through runs it after each start
 # (kiwi-modules 0.159.0), in both runtimes a verb
 [[ $(grep -c '^        mesh-route) mesh_route ;;$' kiwi-stack) == 2 ]] || { echo "mesh-route is not a verb of both runtimes"; exit 1; }
+# Docker has its own bridge rules. A mesh route alone is no reason to trust
+# another source or change how the host filters bridged traffic.
+bash -euo pipefail -c '
+. ./lib.sh
+KS_STACK_RUNTIME=docker KS_STACK_MESH_SUBNET=10.8.0.0/16 KS_STACK_MESH_VIA=172.18.0.4
+systemctl() { return 0; }
+ks_stack_subnets() { echo 172.18.0.0/16; }
+ks_fw_list() { :; }
+firewall-cmd() { echo "$*"; }
+modprobe() { echo "$*"; }
+sysctl() { echo "$*"; }
+ks_write() { cat; }
+[[ -z $(ks_firewall_trust_stack; ks_firewall_trust_mesh) ]]
+'
 # the verbs that run without lib.sh (address, standalone) call no function only lib.sh has (address called
 # ks_replace and failed from 0.9.9 on: the research of 13 Dec 2026)
 block=$(sed -n '/^if \[\[ ${1:-} == address \]\]; then/,/^fi$/p' kiwi-stack)
@@ -3045,7 +3110,7 @@ export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^[rs][ey][a-z]*_file() {/,/^}/p; /^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
-eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker.*() {/,/^}/p" kiwi-stack)"
 /usr/local/bin/kiwi-stack() { :; }
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^}/p; /^UPDATE_USAGE=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
@@ -3291,6 +3356,22 @@ update 2>&1; echo "kn-vpn runs $(runs kn-vpn), kn-dl runs $(runs kn-dl), exit $U
 echo "-- a check that runs every 5 minutes (Tang): asked once at once (podman), not waited for"
 STACK_SERVICES=kn-tang; rm -rf "$F/c"/*; image t1 lazy; echo "0 300000000000 3" > "$F/cfg/t1"; here tang:1 t1; create kn-tang tang:1
 KS_HEALTH_WAIT=60 verify 2>&1; echo "waited $(slept)s"
+if [[ $STACK_RUNTIME == docker ]]; then
+    # Docker's own state still says starting after a successful check.
+    (
+        docker() {
+            if [[ $1 == container && $4 == *Healthcheck.Test* ]]; then
+                printf '%s\0' 0 CMD-SHELL /bin/sh -c 'check || exit 1'; echo
+            else fake docker "$@"; fi
+        }
+        timeout() {
+            [[ $* == "-k 1 30 docker exec kn-tang-1 /bin/sh -c check || exit 1" && $# == 9 ]] || return 1
+            echo checked >> "$F/probes"
+        }
+        KS_HEALTH_WAIT=60 verify >/dev/null
+        [[ $(cat "$F/probes") == checked && $(slept) == 0 ]]
+    )
+fi
 if [[ $STACK_RUNTIME == podman ]]; then     # the first ask came before the program listened: asked again in its start period
     image t2 shy; echo "60000000000 300000000000 3" > "$F/cfg/t2"; here tang:1 t2
     for since in 0 3600; do
@@ -3321,6 +3402,21 @@ if [[ $STACK_RUNTIME == docker ]]; then
     [[ $(runs kn-db) == d3 && ${PULL_RESULT[db:1]} == new ]]
     update >/dev/null; expect pull "nothing changed"
     image d3 dead; registry db:1 d1; update >/dev/null; expect pull "a stopped container"
+    # On a tight disk, judge the image before cleanup. A bad image stays held next time.
+    tight() { :; }; leans() { return 1; }
+    image d3 healthy; image d4 unhealthy; registry db:1 d4; label kn-db
+    old_images() { TIDIED=1; echo "clean ${JUDGED[kn-db]:-0}" >> "$F/log"; }
+    compose() {
+        if [[ $1 == config ]]; then echo db:1; return 0; fi
+        docker compose --file "$STACK_DIR/docker-compose.yml" "$@"
+    }
+    update > "$F/out"
+    grep -q ' pull kn-db$' "$F/log"
+    [[ $(runs kn-db) == d3 && ${PULL_RESULT[db:1]} == back ]]
+    [[ $(grep "^clean " "$F/log" | paste -sd, ) == "clean 0,clean 1,clean 1" ]]
+    expect "pull backup up up" "reverted on a tight disk"
+    update >/dev/null; expect pull "held on a tight disk"
+    [[ $(runs kn-db) == d3 && ${PULL_RESULT[db:1]} == held ]]
     exit 0
 fi
 echo "-- an apply gave a unit another name of the image its container runs, and restarted nothing: the update asks by the unit's name"
@@ -4212,6 +4308,12 @@ echo kn-pihole > $d/anew; PI=2; apply "a setting of the Pi-hole alone, which liv
 NEWER=kn-pihole:1 apply "a newer image of the Pi-hole alone" true
 echo "== the same setting, and the apply was cut off before its up"; ks_stack_remember; PI=3; compose 2; ks_stack_compare; ks_stack_note_pending; apply "the next one" true; rm $d/anew
 touch $d/refuse; apply "compose fails" true; rm $d/refuse
+held_files() { echo 3 > $d/web/f; }
+KS_HOLD_RESTARTS=1 NEWER=kn-pihole:1 apply "a held image and a file" held_files
+echo "waiting: $(paste -sd, "$KS_PENDING")"
+KS_HOLD_RESTARTS=1 apply "still held" true
+echo "waiting: $(paste -sd, "$KS_PENDING")"
+apply "release" true
 net="networks:\n  a: 2\n"; apply "a network" compose 2; apply "and the apply after one that was cut off there" true
 rm $d/etc/whole-pending; touch $d/off; apply "a stack that does not run" true
 ' 2>&1)
@@ -4260,6 +4362,20 @@ touched: kn-pihole
 == compose fails
 warn: docker compose up did not end well: the whole stack stops and starts
 the whole stack
+== a held image and a file
+up
+touched: none
+waiting: kn-pihole,kn-web
+== still held
+up
+touched: none
+waiting: kn-pihole,kn-web
+== release
+leave: kn-pihole
+up, left
+restart: kn-web
+restart: kn-pihole
+touched: kn-web kn-pihole
 == a network
 the whole stack
 == and the apply after one that was cut off there
