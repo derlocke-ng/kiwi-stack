@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0 — The stack's bridge can have IPv6
+
+- **The stack's bridge can have IPv6.** When a bundle asks for it, the whole stack restarts once, at the apply or in the update window. A power cut in between is finished at the next start; when the change cannot be done, the stack starts on IPv4 and says so.
+- **Containers of others stay:** one that is not of this stack is named, never stopped. ufw follows the new bridge.
+- **The host keeps its own IPv6 route** while Docker forwards IPv6. A kernel without IPv6 uses the same bundle on IPv4.
+- An apply that is refused no longer changes the host's network settings first.
+
 ## 0.14.0 — Docker does what Podman does
 
 - With held restarts (`KS_HOLD_RESTARTS=1`) Docker waits for the machine's update window too: a running container is not replaced by the apply, `kiwi-stack held` does it. Services that share a network wait together. One backup is made before the first change.
