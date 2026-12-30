@@ -16,7 +16,8 @@ case ${1:-} in
     uninstall)
         rm -f "$PREFIX/bin/kiwi-stack"
         rm -rf "$PREFIX/lib/kiwi-stack"
-        echo ":: removed kiwi-stack (the stack on this machine, /etc/kiwi-server/stack.env and the units, stays)"
+        if [[ ${2:-} == --purge ]]; then echo "The --purge option has no effect."; fi
+        echo "The kiwi-stack command and library were removed. The containers, units and /etc/kiwi-server/stack.env remain."
         ;;
     *) echo "usage: $0 install|update|uninstall" >&2; exit 1 ;;
 esac

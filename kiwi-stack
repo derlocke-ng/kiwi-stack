@@ -250,6 +250,7 @@ if [[ ${1:-} == address ]]; then
             for d in "$@"; do printf 'DNS=%s\n' "$d"; done
         } > "$file.new"
     fi
+    tries=20
     if [[ $by == nm ]]; then
         nmcli connection up "$con" ifname "$ifc" >/dev/null 2>&1 || true      # (whether it works is looked at below)
     else
@@ -259,12 +260,12 @@ if [[ ${1:-} == address ]]; then
         sync -- "$file.new" 2>/dev/null || true
         mv -f -- "$file.new" "$file"
         sync -- "${file%/*}" 2>/dev/null || true
-        networkctl reload
-        networkctl reconfigure "$ifc"
+        # If networkd rejects the change, put the previous file back immediately.
+        networkctl reload && networkctl reconfigure "$ifc" || tries=0
     fi
     # it works when the card has the address and the router is there (seen on the wire: some do not answer pings)
     ip neigh del "$gw" dev "$ifc" 2>/dev/null || true
-    for _ in $(seq 1 20); do
+    for (( i=0; i<tries; i++ )); do
         if mine; then
             ping -c 1 -W 1 "$gw" >/dev/null 2>&1 || true
             if ip neigh show "$gw" dev "$ifc" 2>/dev/null | grep lladdr >/dev/null; then
@@ -286,8 +287,14 @@ if [[ ${1:-} == address ]]; then
         nmcli connection up "$was" ifname "$ifc" >/dev/null 2>&1 || true
     else
         if [[ -n $old ]]; then printf '%s\n' "$old" > "$file"; else rm -f "$file"; fi
-        networkctl reload
-        networkctl reconfigure "$ifc"
+        if ! networkctl reload || ! networkctl reconfigure "$ifc"; then
+            echo "kiwi-stack: The previous settings are back on disk, but networkd could not apply them to $ifc." >&2
+            exit 4
+        fi
+        if (( ! tries )); then
+            echo "kiwi-stack: Networkd could not apply $want to $ifc. The previous settings are back." >&2
+            exit 4
+        fi
     fi
     echo "kiwi-stack: $want did not work on $ifc (the router $gw was not there): what it had before is back" >&2
     exit 4
@@ -2221,10 +2228,6 @@ update_one_by_one() {   # [went-back]   (remember_images first)
 # restarted; each of those is checked before the old copies go (check_updated)
 update_podman() {
     local rc=0 m=() out n unit image state
-    if [[ ${STACK_AUTO_UPDATE:-registry} != registry ]]; then
-        echo "auto_update is off: images change with an apply"; rm -f "$POSTPONED" "$NOT_UPDATED"
-        return 0
-    fi
     remember_images
     went_back_tidy
     if tight; then old_images quiet || true; update_one_by_one; return 0; fi

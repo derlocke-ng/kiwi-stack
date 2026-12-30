@@ -787,14 +787,53 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
             ks_stack_names_live a.container; grep -qx $'fd00::1\tone' hosts
         ''')
 
-    def test_proxy_workers(self):
+    def test_ready_and_lease(self):
+        calls = self.home / 'calls'
+        self.stub('systemctl', 'echo "$*" >> calls; [[ $1 != start || ! -e fail ]]')
+        self.stub('docker', 'echo "${*:4}" >> calls; [[ $* != *" up "* || ! -e fail ]]')
         for runtime in ('docker', 'podman'):
-            self.stack(runtime, 'STACK_READY=spare\n')
-            self.stub(runtime, '[[ $* != *" sh -c "* ]] || echo 123')
+            self.stack(runtime, 'STACK_READY="kn-spare kn-spare-db"\nSTACK_LEASED="kn-app kn-app-db"\n')
+            for verb, name, profile in [('ready', 'kn-spare', 'kiwi-ready'), ('lease', 'kn-app', 'kiwi-leased')]:
+                with self.subTest(runtime=runtime, verb=verb):
+                    calls.write_text('')
+                    self.shell(f'./kiwi-stack {verb} start unknown', 1)
+                    self.shell(f'./kiwi-stack {verb} start {name}-db unknown')
+                    self.shell(f'./kiwi-stack {verb} stop')
+                    if runtime == 'podman':
+                        expected = ['daemon-reload'] if verb == 'ready' else []
+                        expected += [f'start {name}-db.service', f'stop {name}.service', f'stop {name}-db.service']
+                    else:
+                        expected = [f'--profile {profile} up --detach {name}-db', f'--profile {profile} stop {name} {name}-db']
+                    self.assertEqual(calls.read_text().splitlines(), expected)
+                    self.shell(f'touch fail; ./kiwi-stack {verb} start', 1)
+                    (self.home / 'fail').unlink()
+
+    def test_proxy_workers(self):
+        conf = self.home / 'kn-nginx/nginx.conf'
+        conf.parent.mkdir()
+        conf.with_name('nginx-ready.conf').write_text('new\n')
+        for runtime in ('docker', 'podman'):
+            self.stack(runtime, 'STACK_READY=spare\nSTACK_LEASED=app\n')
+            self.stub(runtime, '''
+                case "$*" in
+                    "exec kn-nginx sh -c "*) cat worker ;;
+                    "exec kn-nginx nginx -t") cat kn-nginx/nginx.conf >> checked; [[ $MODE != refuse ]] ;;
+                    "exec kn-nginx nginx -s reload") echo reload >> checked; if [[ $MODE == take ]]; then echo 456 > worker; fi ;;
+                esac
+            ''')
             self.stub('systemctl', ':')
-            self.shell('mkdir -p kn-nginx; echo old > kn-nginx/nginx.conf; echo new > kn-nginx/nginx-ready.conf; '
-                       'KS_PROXY_WAIT=0 ./kiwi-stack ready start')
-            self.assertEqual((self.home / 'kn-nginx/nginx.conf').read_text(), 'old\n')
+            for mode in ('take', 'refuse', 'unchanged'):
+                with self.subTest(runtime=runtime, mode=mode):
+                    conf.write_text('old\n')
+                    inode = conf.stat().st_ino
+                    self.env.update(MODE=mode, KS_PROXY_WAIT='0' if mode == 'unchanged' else '1')
+                    self.shell('echo 123 > worker; : > checked; ./kiwi-stack lease start')
+                    self.assertEqual(conf.read_text(), 'old\n')
+                    result = self.shell('./kiwi-stack ready start')
+                    self.assertIn('proxy answers' if mode == 'take' else 'proxy did not take', result)
+                    self.assertEqual((self.home / 'checked').read_text(), 'new\n' if mode == 'refuse' else 'new\nreload\n')
+                    self.assertEqual(conf.read_text(), 'new\n' if mode == 'take' else 'old\n')
+                    self.assertEqual(conf.stat().st_ino, inode)
 
     def test_firewalls(self):
         self.shell('''. ./lib.sh
@@ -894,6 +933,66 @@ else touch updated; fi""")
             ks_time_servers
             grep -q 50-kiwi.conf synced
         ''')
+
+    def test_clock_wait_at_boot(self):
+        waiter = 'systemd-time-wait-sync'
+        binary = '/usr/lib/systemd/' + waiter
+        lib = self.home / 'lib.sh'
+        lib.write_text(lib.read_text().replace(binary, str(self.home / waiter)))
+        self.stub('systemctl', '''
+            case "$*" in
+                "is-enabled -q chronyd.service"|"cat chrony-wait.service"|"is-enabled -q systemd-time-wait-sync.service")
+                    [[ -e chrony ]] ;;
+                is-enabled*|is-active*|cat*) exit 1 ;;
+                *) echo "$*" >> calls ;;
+            esac
+        ''')
+        setup = '. ./lib.sh; chown() { :; }; '
+        calls = self.home / 'calls'
+        self.shell(setup + 'KS_STACK_MODULES=(mesh); ks_time_sync_at_boot')
+        self.assertFalse(calls.exists())
+        self.stub(waiter, 'exit 1')
+        self.stub('chronyc', 'exit 1')
+        self.shell(setup + 'KS_STACK_MODULES=(dns); ks_time_sync_at_boot')
+        self.assertFalse(calls.exists())
+
+        def check_wait(unit, command):
+            drop = self.home / 'etc/systemd/system' / (unit + '.d/90-kiwi.conf')
+            lines = drop.read_text().splitlines()
+            self.assertIn('TimeoutStartSec=120', lines)
+            self.assertIn('ExecStart=', lines)
+            start = next(line for line in lines if line.startswith('ExecStart=/'))
+            self.assertIn(command, start)
+            # A timeout must leave the unit successful so the tunnel can still start.
+            self.assertIn('going on', self.shell(start.split('=', 1)[1]))
+            self.assertIn('enable -q ' + unit, calls.read_text().splitlines())
+            self.assertIn('reset-failed ' + unit, calls.read_text().splitlines())
+
+        self.shell(setup + 'KS_STACK_VPN_CONTAINER=kn-vpn; ks_time_sync_at_boot')
+        check_wait(waiter + '.service', f'timeout 90 {self.home / waiter}')
+        self.shell(setup + ': > calls; touch chrony; KS_STACK_MODULES=(mesh); ks_time_sync_at_boot')
+        check_wait('chrony-wait.service', 'chronyc -h 127.0.0.1,::1 waitsync 30 0.1 0.0 3')
+        self.assertIn('disable -q systemd-time-wait-sync.service', calls.read_text().splitlines())
+
+    def test_timesyncd_servers(self):
+        self.stub('systemctl', '''
+            case "$*" in
+                "cat systemd-timesyncd.service") ;;
+                restart*) echo "$*" >> calls ;;
+                *) exit 1 ;;
+            esac
+        ''')
+        (self.home / 'etc/os-release').write_text('ID=debian\n')
+        drop = self.home / 'etc/systemd/timesyncd.conf.d/50-kiwi.conf'
+        setup = '. ./lib.sh; chown() { :; }; '
+        self.shell(setup + 'KS_STACK_NTP=(10.8.0.1 10.8.0.2); ks_time_servers; ks_time_servers')
+        self.assertEqual(drop.read_text().splitlines()[-2:], [
+            '[Time]', 'NTP=10.8.0.1 10.8.0.2 0.debian.pool.ntp.org 1.debian.pool.ntp.org'])
+        restart = 'restart systemd-timesyncd.service\n'
+        self.assertEqual((self.home / 'calls').read_text(), restart)
+        self.shell(setup + 'KS_STACK_NTP=(); ks_time_servers; ks_time_servers')
+        self.assertFalse(drop.exists())
+        self.assertEqual((self.home / 'calls').read_text(), restart * 2)
 
     def test_stack_env(self):
         self.shell(r'''. ./lib.sh
