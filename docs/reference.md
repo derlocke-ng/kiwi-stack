@@ -79,6 +79,7 @@ last written (Unix time). `?` for `BYTES` means the size is unknown. `-` in plac
 | `/etc/kiwi-server/wireguard/`, `/usr/local/lib/kiwi-stack/wg-key.sh`, `kiwi-wg-key.service`, `kiwi-wg-key.timer` | The WireGuard keys made on this machine (`KEY.key`, mode `0600`), the configs of a tunnel whose new key is not proven yet (`trial/`), and what looks after them. |
 | `/etc/containers/systemd/` | The unit files of the containers on podman. Each begins with the line `# kiwi-server stack` and has the mode `0600`. |
 | `/etc/sysctl.d/90-kiwi-stack.conf` | The kernel settings. It begins with the same line. |
+| `/etc/sysctl.d/60-kiwi-stack-ra-INTERFACE.conf` | The host keeps accepting router advertisements on this interface when a container runtime turns on IPv6 forwarding. |
 | `/etc/modules-load.d/kiwi-MODULE.conf` | A kernel module to load at boot. |
 | `kiwi-stack.service`, `kiwi-stack.target` | The service runs `start` and `stop`. The target groups the podman units. Host units and the target go in `/etc/systemd/system/`. |
 | `kiwi-stack-vpn-restart.timer`, `kiwi-stack-vpn-restart.service` | The daily VPN restart, when set and there is a VPN client. |
@@ -114,7 +115,7 @@ machine applied by hand end up the same.
 | `/etc/kiwi-server/restart-pending`, `/etc/kiwi-server/units-pending` | Services due to restart and a mark for host units still to run. The mark says `held` when they wait for the update window. |
 | `/etc/kiwi-server/names-pending`, `/etc/kiwi-server/images-pending` | Containers still to get new names or have a change of image name checked. |
 | `/etc/kiwi-server/reload-pending`, `/etc/kiwi-server/nginx.conf-before` | A proxy still to reload and the configuration to put back if it refuses the new one. |
-| `/etc/kiwi-server/whole-pending` | A change of docker network needs a restart of the whole stack. |
+| `/etc/kiwi-server/whole-pending` | The whole stack needs a restart for a Docker network change or a change to IPv6 on the Podman bridge. For an IPv6 change, this private file includes the requested Compose file or quadlets so a start can finish an interrupted installation. |
 | `/etc/kiwi-server/backup-waits`, `/etc/kiwi-server/backup-pending` | Apps waiting for a backup (`APP SINCE WHY`) and backups due before held restarts (`APP CONTAINER...`). |
 | `/run/kiwi-apply.lock`, `/run/kiwi-stack/applied` | The lock shared with kiwi-server and the time an apply reached the end of the stack steps. |
 | `/run/kiwi-stack/update-postponed`, `/run/kiwi-stack/update-not-done` | When a registry did not answer and which images a one-at-a-time update missed. |

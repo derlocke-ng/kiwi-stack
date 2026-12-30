@@ -62,6 +62,7 @@ ks_stack_apply() {
         (self.d / "unit").write_text(unit)
         (self.d / "plain").write_text(plain)
         script = """. "$KIWI_STACK_LIB"; declare -A KS_FILES; KS_STACK_QUADLETS=(km-vpn.container km-x.container)
+KS_IPV6_DISABLE=$D/disable
 KS_FILES[stack/docker-compose.yml]=$(base64 -w0 < yml); KS_FILES[quadlet/km-vpn.container]=$(base64 -w0 < unit); KS_FILES[quadlet/km-x.container]=$(base64 -w0 < plain)
 set -e; KS_IPV6_SETTINGS=$1 ks_without_ipv6
 for k in stack/docker-compose.yml quadlet/km-vpn.container quadlet/km-x.container; do ks_content "$k"; echo "--"; done"""
@@ -70,6 +71,110 @@ for k in stack/docker-compose.yml quadlet/km-vpn.container quadlet/km-x.containe
                 if "=net.ipv6" not in line.replace("A=net", "") and "- net.ipv6" not in line))):
             got = self.command("bash", "-c", script, "test", there)
             self.assertEqual((got.returncode, got.stdout), (0, want), got.stderr)
+
+    def test_without_ipv6(self):
+        yml = """services:
+  vpn:
+    environment:
+      ipv6_address: "keep me"
+      URL: "http://[fd54::3]/"
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - "net.ipv6.conf.all.forwarding=1"
+    networks:
+      local:
+        ipv4_address: 172.31.9.2
+        ipv6_address: 'fd54::2'
+        aliases: [vpn]
+  proxy:
+    sysctls:
+    - net.ipv6.conf.default.disable_ipv6=0
+    - net.ipv4.ip_nonlocal_bind=1
+networks:
+  local:
+    name: knet
+    driver: bridge
+    enable_ipv6: true
+    driver_opts:
+      com.docker.network.enable_ipv6: "true"
+      com.docker.network.driver.mtu: "1376"
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.31.9.0/24
+          gateway: 172.31.9.1
+          ip_range: 172.31.9.128/25    # keep this
+        - subnet: "fd54::/64"
+          gateway: fd54::1
+          ip_range: fd54::8000/113
+  more:
+    external: true
+"""
+        network = """[Network]
+NetworkName=knet
+IPv6=true
+Subnet=172.31.9.0/24
+Subnet=fd54::/64
+Gateway=172.31.9.1
+Gateway=fd54::1
+IPRange=172.31.9.128/25
+IPRange=fd54::8000/113
+Options=mtu=1376
+"""
+        unit = """[Container]
+IP=172.31.9.2
+IP6=fd54::2
+Network=stack.network:ip=172.31.9.2,ip6=fd54::2,alias=vpn
+Sysctl=net.ipv6.conf.all.forwarding=1
+Environment="URL=http://[fd54::3]/"
+"""
+        raw = {'docker-compose.yml': yml, 'quadlets/stack.network': network, 'quadlets/app.container': unit}
+        (self.d / 'quadlets').mkdir()
+        for path, data in raw.items():
+            (self.d / path).write_text(data)
+        script = r'''. "$KIWI_STACK_LIB"
+            set -euo pipefail
+            KS_STACK_QUADLETS=(stack.network app.container)
+            if [[ $1 == embedded ]]; then
+                KS_FILES[stack/docker-compose.yml]=$(base64 -w0 < docker-compose.yml)
+                for q in "${KS_STACK_QUADLETS[@]}"; do KS_FILES[quadlet/$q]=$(base64 -w0 < "quadlets/$q"); done
+            else KS_BUNDLE_DIR=$D; fi
+            ks_without_ipv6
+            ks_without_ipv6
+            for key in stack/docker-compose.yml quadlet/stack.network quadlet/app.container; do ks_content "$key"; done'''
+        whole = yml + network + unit
+        four = ''.join(line for line in whole.splitlines(True) if not any(
+            key in line for key in ('net.ipv6.', "ipv6_address: '", '    enable_ipv6: true', 'IPv6=true',
+                                    'subnet: "fd54', 'gateway: fd54', 'ip_range: fd54', '=fd54::/64',
+                                    'Gateway=fd54', 'IPRange=fd54', 'IP6=')))
+        four = four.replace(',ip6=fd54::2', '').replace('"true"', '"false"')
+        for source in ('bundle', 'embedded'):
+            for state in ('missing', 'disabled', 'enabled'):
+                with self.subTest(source=source, state=state):
+                    (self.d / 'disable').write_text('1\n' if state == 'disabled' else '0\n')
+                    self.env.update(KS_IPV6_SETTINGS=str(self.d / 'absent' if state == 'missing' else self.d),
+                                    KS_IPV6_DISABLE=str(self.d / 'disable'))
+                    got = self.command('bash', '-c', script, 'test', source)
+                    self.assertEqual(got.returncode, 0, got.stderr)
+                    self.assertEqual(got.stdout, whole if state == 'enabled' else four)
+                    self.assertEqual(got.stderr.count('The stack will use IPv4 only.'), int(state != 'enabled'))
+                    self.assertEqual(raw, {path: (self.d / path).read_text() for path in raw})
+
+    def test_mixed_sysctls(self):
+        unit = """[Container]
+Sysctl=net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+Sysctl=net.ipv6.conf.all.disable_ipv6=0 net.ipv4.ip_nonlocal_bind=1
+Network=stack.network:ip6=fd54::2,alias=db
+"""
+        (self.d / 'quadlets').mkdir()
+        (self.d / 'quadlets/app.container').write_text(unit)
+        got = self.command('bash', '-c', r''' . "$KIWI_STACK_LIB"
+            KS_BUNDLE_DIR=$D KS_STACK_QUADLETS=(app.container)
+            KS_IPV6_SETTINGS=$D/none ks_without_ipv6
+            ks_content quadlet/app.container
+        ''')
+        self.assertEqual(got.stdout, '[Container]\nSysctl=net.ipv4.ip_forward=1\n'
+                                     'Sysctl=net.ipv4.ip_nonlocal_bind=1\nNetwork=stack.network:alias=db\n')
 
     def test_manual_apply(self):
         # A sibling holds the lock. Having the same file open does not make it ours.

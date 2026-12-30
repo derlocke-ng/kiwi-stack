@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/images.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/bridge-ipv6.sh tests/images.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh

@@ -5,6 +5,10 @@
 #   unshare -rn bash tests/ra-netns.sh        (or: sudo unshare -n bash tests/ra-netns.sh)
 # KS_LIB: another lib.sh to try. Needs ip, nft, nsenter, ping and python3.
 set -euo pipefail
+if [[ /proc/self/ns/net -ef /proc/1/ns/net ]]; then
+    echo "Run this test in its own network namespace. Use unshare -rn bash tests/ra-netns.sh." >&2
+    exit 1
+fi
 cd "$(dirname "$0")/.."
 lib=${KS_LIB:-$PWD/lib.sh}
 tmp=$(mktemp -d)
@@ -75,5 +79,12 @@ check "the named router's is" took 2001:db8:a:
 rule; again
 advertise $B 2001:db8:b::
 check "not set any more: the table and its unit are gone, every advertisement is taken" eval 'took 2001:db8:b: && ! nft list table inet kiwi_ra >/dev/null 2>&1 && [[ ! -e $tmp/ra.nft && ! -e $tmp/kiwi-ra.service ]]'
+# Only inside this test namespace. Reproduce the forwarding write that both runtimes make.
+# shellcheck disable=SC1090,SC2034
+( . "$lib"; KS_RA_SYSCTL_DIR=$tmp; ks_keep_ra )
+echo 1 > /proc/sys/net/ipv6/conf/all/forwarding
+check "The host keeps its advertised default route when forwarding starts." took 2001:db8:b:
+advertise $B 2001:db8:c::
+check "The host still learns an address and route while forwarding." took 2001:db8:c:
 echo "$fails wrong"
 [[ $fails == 0 ]]

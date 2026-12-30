@@ -86,6 +86,52 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    stack's own repositories that nothing needs any more, as
    [Using kiwi-stack](usage.md#old-images) describes.
 
+## The stack bridge
+
+Keep the previous bundle and an admin connection that does not use the
+stack VPN. When the bridge gains or loses IPv6, the stack stops while its
+runtime replaces the bridge and starts the containers again. An apply
+checks the live bridge too when the files request IPv6. Podman can keep
+an old IPv4 bridge with `network create --ignore`, and Compose can leave
+it in place even after the files changed.
+
+When the kernel lacks IPv6 support, the stack uses IPv4 only. The apply
+says so once and leaves the IPv6 pool, fixed IPv6 addresses and container
+IPv6 settings out of the installed files. The bundle stays intact.
+Applying it again with IPv6 available restores those settings.
+
+A held change waits for the update window while the machine runs.
+At boot or on `kiwi-stack start`, the stack retries a pending bridge
+change. If it fails, the stack tries IPv4 and keeps the change pending.
+If containers outside the stack use the bridge, kiwi-stack names them
+and leaves them alone. Move them off the bridge and apply again.
+During the wait the bridge keeps its firewall rules. On replacement,
+kiwi-stack uses the new Podman bridge to set the ufw rules.
+Check `journalctl -u kiwi-stack.service` if the change is still pending. To return to the previous network, apply its bundle again.
+Do not downgrade an app whose new version has already migrated its data.
+
+### The host's IPv6 route
+
+[Docker's bridge driver](https://github.com/moby/moby/blob/master/daemon/libnetwork/drivers/bridge/setup_ip_forwarding.go)
+can set both `net.ipv6.conf.default.forwarding` and
+`net.ipv6.conf.all.forwarding` to 1.
+[Podman's Netavark](https://github.com/containers/netavark/blob/main/src/network/bridge.rs)
+can set `all.forwarding` to 1 and turn off router advertisements on the
+bridge itself. Linux can then discard a host interface's advertised
+default route or let it expire.
+
+Before writing the incoming stack files that request IPv6, kiwi-stack checks
+`/proc/net/ipv6_route` for routes the kernel learned from advertisements.
+On each such interface with `accept_ra=1`, it sets `accept_ra=2` so
+the kernel keeps learning routes and addresses while forwarding.
+For example, on `eth0` it writes `/proc/sys/net/ipv6/conf/eth0/accept_ra`
+and saves the setting in `/etc/sysctl.d/60-kiwi-stack-ra-eth0.conf`
+for future boots. The runtime can leave forwarding on after the bridge
+goes away, so the setting stays in place. kiwi-stack leaves forwarding
+to the runtime and preserves interfaces with advertisements disabled.
+The existing `KS_STACK_RA` firewall rules still decide which routers
+the host trusts.
+
 ## ufw
 
 kiwi-stack leaves ufw off if you have it off. It leaves your defaults and
@@ -186,15 +232,17 @@ except those that start before the stack (`Before=kiwi-stack.service`).
 Those start at once when they change.
 
 Podman starts what is new. Docker starts new services without replacing
-running containers. If a Docker network changes, new services also wait
-until `kiwi-stack held` restarts the stack to create the network. A proxy
-can still reload its configuration and certificates while restarts wait.
+running containers. If a Docker network changes or the Podman bridge gains
+or loses IPv6, new services also wait until `kiwi-stack held` restarts
+the stack to create the network. A proxy can still reload its configuration
+and certificates while restarts wait.
 
 The kiwi-server agent runs `kiwi-stack held` in the machine's update window.
-Run it yourself to apply the changes now. On Docker, a failed backup or a
-pending image pull keeps all restarts waiting. Apply again to fetch missing
-images. A first start, a stopped stack and an apply without the variable
-do the work at once.
+Run it yourself to apply the changes now. A failed backup or a pending
+image pull keeps all restarts waiting on Docker. The same applies on
+Podman when the bridge needs to gain or lose IPv6. Apply again to fetch
+missing images. A first start, a stopped stack and an apply without the
+variable do the work at once.
 
 ## An app that waits for its backup
 
