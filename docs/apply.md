@@ -100,9 +100,14 @@ says so once and leaves the IPv6 pool, fixed IPv6 addresses and container
 IPv6 settings out of the installed files. The bundle stays intact.
 Applying it again with IPv6 available restores those settings.
 
-As with a subnet change, a failed start leaves the restart pending.
-Check `journalctl -u kiwi-stack.service` and apply again after fixing the
-problem. To return to the previous network, apply its bundle again.
+A held change waits for the update window while the machine runs.
+At boot or on `kiwi-stack start`, the stack retries a pending bridge
+change. If it fails, the stack tries IPv4 and keeps the change pending.
+If containers outside the stack use the bridge, kiwi-stack names them
+and leaves them alone. Move them off the bridge and apply again.
+During the wait the bridge keeps its firewall rules. On replacement,
+kiwi-stack uses the new Podman bridge to set the ufw rules.
+Check `journalctl -u kiwi-stack.service` if the change is still pending. To return to the previous network, apply its bundle again.
 Do not downgrade an app whose new version has already migrated its data.
 
 ### The host's IPv6 route
@@ -115,7 +120,7 @@ can set `all.forwarding` to 1 and turn off router advertisements on the
 bridge itself. Linux can then discard a host interface's advertised
 default route or let it expire.
 
-Before the runtime creates the bridge, kiwi-stack checks
+Before writing the incoming stack files that request IPv6, kiwi-stack checks
 `/proc/net/ipv6_route` for routes the kernel learned from advertisements.
 On each such interface with `accept_ra=1`, it sets `accept_ra=2` so
 the kernel keeps learning routes and addresses while forwarding.

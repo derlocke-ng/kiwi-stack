@@ -115,7 +115,7 @@ machine applied by hand end up the same.
 | `/etc/kiwi-server/restart-pending`, `/etc/kiwi-server/units-pending` | Services due to restart and a mark for host units still to run. The mark says `held` when they wait for the update window. |
 | `/etc/kiwi-server/names-pending`, `/etc/kiwi-server/images-pending` | Containers still to get new names or have a change of image name checked. |
 | `/etc/kiwi-server/reload-pending`, `/etc/kiwi-server/nginx.conf-before` | A proxy still to reload and the configuration to put back if it refuses the new one. |
-| `/etc/kiwi-server/whole-pending` | The whole stack needs a restart for a Docker network change or a change to IPv6 on the Podman bridge. |
+| `/etc/kiwi-server/whole-pending` | The whole stack needs a restart for a Docker network change or a change to IPv6 on the Podman bridge. For an IPv6 change, this private file includes the requested Compose file or quadlets so a start can finish an interrupted installation. |
 | `/etc/kiwi-server/backup-waits`, `/etc/kiwi-server/backup-pending` | Apps waiting for a backup (`APP SINCE WHY`) and backups due before held restarts (`APP CONTAINER...`). |
 | `/run/kiwi-apply.lock`, `/run/kiwi-stack/applied` | The lock shared with kiwi-server and the time an apply reached the end of the stack steps. |
 | `/run/kiwi-stack/update-postponed`, `/run/kiwi-stack/update-not-done` | When a registry did not answer and which images a one-at-a-time update missed. |

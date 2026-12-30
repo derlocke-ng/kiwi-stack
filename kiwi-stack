@@ -484,6 +484,7 @@ up_all() { in_turn up_all_now; }
 up_all_now() { # docker: every service of the stack, but those, those whose own check says no, and what needs one of them
     local s no away=" " anew=" " stay=" " all=() rest=() leased=() remove=() rc=0 tries=0 said='' end=$((SECONDS + 660))
     local options=(--remove-orphans)
+    [[ ${KS_BRIDGE_STARTING:-} != fallback ]] || options=()  # A container outside the stack may hold the bridge.
     wait_for_stack_disks                # (before the look at what may start: a disk that comes between the two is waited for)
     disks_look
     no=" $(checked_no | tr '\n' ' ') "
@@ -2029,7 +2030,7 @@ held() {
     if [[ $STACK_RUNTIME == docker || -s $whole ]]; then
         [[ -z $NOT_NOW ]] || return 1      # compose could start the app whose backup failed
         if [[ -e $whole ]]; then
-            KS_STACK_RUNTIME=$STACK_RUNTIME KS_STACK_DIR=$STACK_DIR ks_restart_whole && rm -f "$f" "$whole" "$backups" "$(ks_pending_units)"
+            KS_STACK_RUNTIME=$STACK_RUNTIME KS_STACK_DIR=$STACK_DIR ks_restart_whole held && ks_whole_done "$backups" "$(ks_pending_units)"
             return
         fi
         # As on apply: compose replaces what changed, then only those still running with old files need a restart.
@@ -2573,6 +2574,33 @@ update_verb() {   # [--go-back NAME | --forget NAME]
         (( UPDATE_RC )) || old_images quiet || true
     } 8>&-
 }
+# A pending start runs inside kiwi-stack.service too. Never queue a stop of that same service.
+bridge_start() {
+    local whole=$1 first cli=$0
+    [[ $cli == /* ]] || cli=$OLDPWD/$cli
+    # shellcheck disable=SC1090
+    . "${KIWI_STACK_LIB:-/usr/local/lib/kiwi-stack/lib.sh}"
+    # shellcheck disable=SC2034
+    KS_STACK_RUNTIME=$STACK_RUNTIME KS_STACK_DIR=$STACK_DIR
+    read -r first _ < "$whole" || return 1
+    if [[ $STACK_RUNTIME == docker && $first != docker || $STACK_RUNTIME == podman && $first != *.network ]]; then
+        ks_warn "The pending bridge does not match this stack. Check $whole and apply again."
+        KS_BRIDGE_STARTING=1 "$cli" start
+        return
+    fi
+    if ( ks_replace_bridge start ) && KS_BRIDGE_STARTING=1 "$cli" start && ks_bridge_ready "$whole"; then
+        ks_whole_done "$(ks_pending_units)"
+        return
+    fi
+    ks_warn "The bridge change is still pending. The stack will try IPv4. Check the network and apply again."
+    ks_bridge_files fallback || return 1
+    KS_BRIDGE_STARTING=fallback "$cli" start
+}
+if [[ ${1:-} == start && ${KS_BRIDGE_STARTING:-0} == 0 ]]; then
+    pending=${KS_PENDING:-/etc/kiwi-server/restart-pending}
+    whole=${KS_PENDING_WHOLE:-${pending%/*}/whole-pending}
+    if [[ -s $whole ]]; then bridge_start "$whole"; exit; fi
+fi
 # A direct stop leaves the systemd oneshot active. Its timers must still respect that stop.
 case ${1:-} in
     stop) mkdir -p /run/kiwi-stack && touch /run/kiwi-stack/stopped ;;

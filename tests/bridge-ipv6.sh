@@ -75,6 +75,7 @@ mkdir -p "$work/bundle/quadlets" "$work/stack"
 : > "$work/stack/docker-compose.yml"
 # Keep the drill's settings and installed quadlets separate from any other units.
 sed -e "s|/etc/containers/systemd|$quad|g" -e "s|/etc/kiwi-server|$work/etc|g" \
+    -e "s|systemctl stop kiwi-stack.target|systemctl stop $app.service|g" \
     -e "s|/run/kiwi-stack|$work/run|g" -e 's|/usr/local/bin/kiwi-stack|drill_cli|g' "$here/lib.sh" > "$work/lib.sh"
 . "$work/lib.sh"
 KS_RA_SYSCTL_DIR=$work/sysctl.d
@@ -83,7 +84,7 @@ KS_STACK_PREFIX=$net KS_STACK_USER=root KS_VERSION=1 KS_STACK_MODULES=(app) KS_S
 KS_STACK_FILES=(docker-compose.yml:0600) KS_STACK_QUADLETS=() KS_STACK_DIRS=() KS_STACK_UNITS=()
 KS_STACK_IMAGES=("$img") KS_STACK_VPN_CONTAINER='' KS_STACK_MESH_SUBNET='' KS_STACK_MESH_VIA=''
 KS_STACK_LEASED=() KS_STACK_READY=()
-if [[ $rt == podman ]]; then KS_STACK_QUADLETS=("$net.network" "$app.container"); fi
+if [[ $rt == podman ]]; then KS_STACK_FILES=(); KS_STACK_QUADLETS=("$net.network" "$app.container"); fi
 compose() { docker compose --ansi never --file "$KS_STACK_DIR/docker-compose.yml" "$@"; }
 cleanup() {
     set +e
@@ -125,6 +126,7 @@ services:
     container_name: $app
     image: $img
     command: [sleep, "9999"]
+    stop_grace_period: 1s
     networks:
       local:
         ipv4_address: 172.31.96.2
@@ -140,7 +142,7 @@ networks:
           gateway: 172.31.96.1
 YML
     printf '[Network]\nNetworkName=%s\nSubnet=172.31.96.0/24\nGateway=172.31.96.1\n' "$net" > "$work/bundle/quadlets/$net.network"
-    printf '[Container]\nContainerName=%s\nImage=%s\nExec=sleep 9999\nNetwork=%s.network\nIP=172.31.96.2\n' \
+    printf '[Container]\nContainerName=%s\nImage=%s\nExec=sleep 9999\nStopTimeout=1\nNetwork=%s.network\nIP=172.31.96.2\n' \
         "$app" "$img" "$net" > "$work/bundle/quadlets/$app.container"
     if [[ $1 == true ]]; then
         sed -i '/^    driver: bridge/a\    enable_ipv6: true
@@ -204,4 +206,74 @@ KS_IPV6_SETTINGS=$work/missing apply
 check false
 [[ $(now) == "$after_apply" ]] || fail "The IPv4 fallback restarted a working stack."
 [[ $(sha256sum "$work/bundle/docker-compose.yml" "$work/bundle/quadlets/"*) == "$before" ]] || fail "The bundle changed."
+# The first durable decision is whole-pending. Record the writes of an uncut replacement and
+# replay each prefix in its own session. The subshells in a pipeline must die with the apply.
+cut_step() {
+    echo "$*" >> "$work/steps"
+    if [[ $(wc -l < "$work/steps") == "$cut" ]]; then kill -KILL -- "-$$"; fi
+}
+cut_apply() {
+    local cut=$1 rc=0
+    : > "$work/steps"
+    {
+        echo 'set -euo pipefail'
+        declare -p "${!KS_@}" work rt net app quad cut
+        declare -f
+        for f in ks_replace ks_whole_done systemctl; do
+            declare -f "$f" | sed "1s/^$f/real_$f/"
+        done
+        cat <<'SH'
+ks_replace() { real_ks_replace "$@" || return 1; cut_step "${2##*/}"; }
+ks_whole_done() { real_ks_whole_done "$@" || return 1; cut_step cleared; }
+systemctl() {
+    real_systemctl "$@" || return 1
+    case $1 in stop|restart|daemon-reload) cut_step "$*" ;; esac
+}
+podman() {
+    command podman "$@" || return 1
+    if [[ $1 == network && $2 == rm ]]; then cut_step removed; fi
+}
+ks_stack_parts
+SH
+    } > "$work/apply"
+    setsid --wait bash "$work/apply" || rc=$?
+    if (( cut )); then
+        [[ $rc == 137 && $(wc -l < "$work/steps") == "$cut" ]] || fail "The apply did not die at step $cut."
+    else (( ! rc )) || fail "The uncut apply failed."; fi
+}
+cuts() {
+    local dual way n file
+    # The single app stands in for kiwi-stack.target. Use the installed files and the real CLI.
+    sed -e "s|/etc/containers/systemd|$quad|g" -e "s|/etc/kiwi-server|$work/etc|g" \
+        -e "s|/run/kiwi-stack|$work/run|g" -e "s|kiwi-stack.target|$app.service|g" "$here/kiwi-stack" > "$work/kiwi-stack"
+    chmod 0755 "$work/kiwi-stack"
+    for dual in true false; do
+        render "$dual"
+        cut_apply 0
+        check "$dual"
+        cp "$work/steps" "$work/$dual"
+    done
+    cmp "$work/true" "$work/false" || fail "The two directions have different writes."
+    for ((n=1; n<=$(wc -l < "$work/true"); n++)); do
+        for way in start apply; do
+            for dual in true false; do
+                render "$dual"
+                echo "Cut $n after $(sed -n "${n}p" "$work/true"). Recover with $way on $rt for IPv6=$dual."
+                cut_apply "$n"
+                if [[ $way == start ]]; then
+                    KIWI_STACK_LIB=$work/lib.sh KS_RA_SYSCTL_DIR=$work/sysctl.d "$work/kiwi-stack" start
+                    touch "$work/active"
+                else apply; fi
+                check "$dual"
+                expiry >/dev/null
+                if [[ $rt == docker ]]; then cmp "$work/bundle/docker-compose.yml" "$KS_STACK_DIR/docker-compose.yml"
+                else
+                    for file in "${KS_STACK_QUADLETS[@]}"; do cmp "$work/bundle/quadlets/$file" "$quad/$file"; done
+                fi
+                [[ ! -e $(ks_pending_whole) && ! -e $KS_PENDING ]] || fail "A restart is still pending."
+            done
+        done
+    done
+}
+cuts
 echo "The bridge and container passed the IPv6 checks on $rt."
