@@ -4773,7 +4773,7 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
     # (crumble, 19 Nov 2026: 55 MB free) the pull fails. An ordinary app can stop for the pull
     # if its image stays under another name or the new one fits once the old one goes.
     (( $# )) || return 0
-    local root use names id name img want free size old prefix=${KS_STACK_PREFIX:-} manifest need kept
+    local root use names id name img want free size old prefix=${KS_STACK_PREFIX:-} manifest need kept rc
     case $KS_STACK_RUNTIME in
         docker) root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null) || return 0
                 [[ $root == /* ]] || return 0 ;;
@@ -4846,7 +4846,10 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
         podman rm -f "$name" >/dev/null 2>&1 || true
         podman rmi "$id" >/dev/null 2>&1 || true
         # Asked here already: the ordinary pull must not turn a success into a failure if the registry goes away.
-        if podman pull -q "$want" >/dev/null 2>&1 </dev/null; then KS_PULL_RESULT[$want]=new; continue; fi
+        ks_pull_mark "$want"
+        rc=0; podman pull -q "$want" >/dev/null 2>&1 </dev/null || rc=1
+        ks_pulled "$rc" "$want" || rc=1
+        if (( ! rc )); then KS_PULL_RESULT[$want]=new; continue; fi
         # back to the one it had: still here where another container uses it, else from the registry
         if podman tag "$id" "$want" >/dev/null 2>&1; then
             ks_warn "cannot pull $want: $name runs on its earlier image again"
@@ -4962,8 +4965,142 @@ ks_or_missing() { # MESSAGE   — a step failed: with an image that could not be
     ks_die "$1"
 }
 
+# ---- a pull, and the power ----------------------------------------------------------------
+# Podman and Docker list a new image before its files are on the disk. When the power went within the next half a minute, its
+# name led to an image with empty files: its container never started again, and a pull took the layers for present (seen on
+# both, kiwi-server's backlog 798). So each pull is written down first, on the disk: "NAME OLD-ID BOOT PID" (none: no
+# image had the name). The line goes when what came is on the disk, too, and no container starts on it before that. A line of
+# an earlier boot is a pull the power cut short: what came goes, and the name leads to the image it had. No Internet is
+# needed for that, no container is touched, and nothing has to be guessed about an image. "NAME OLD-ID - - again": nothing
+# had come but maybe layers (ks_pull_over).
+KS_PULLS=${KS_PULLS:-$KS_STATE_DIR/image-pulls}
+KS_PULLS_SAID=${KS_PULLS_SAID:-/run/kiwi-stack/images-said}     # (kiwi-stack status)
+KS_BOOT_ID=${KS_BOOT_ID:-/proc/sys/kernel/random/boot_id}
+KS_PROC=${KS_PROC:-/proc}
+ks_pulls_alone() { # COMMAND...: a start and an apply may both be at it when a machine comes up
+    mkdir -p "${KS_PULLS%/*}" "${KS_PULLS_SAID%/*}" || return 1
+    command -v flock >/dev/null 2>&1 || { "$@"; return; }
+    { flock -w 120 6 && "$@" 6>&-; } 6>"$KS_PULLS_SAID.lock"
+}
+ks_pulls_write() { # IMAGE...: the lines without theirs, and with those on stdin
+    local tmp; tmp=$(ks_beside "$KS_PULLS")
+    { cat; [[ ! -s $KS_PULLS ]] || awk -v w=" $* " '!index(w, " " $1 " ")' "$KS_PULLS"; } > "$tmp" && ks_replace "$tmp" "$KS_PULLS"
+}
+# done with these. On a full disk all lines go rather than one stays: a container runs on that image from now on, for days
+# maybe, and a start after that must not take it away
+ks_pulls_done() { ks_pulls_write "$@" || rm -f -- "$KS_PULLS" "$(ks_beside "$KS_PULLS")"; }
+ks_name_id() { # IMAGE: the ID its name leads to, also when the image is too damaged to be read
+    local id name=$1; id=$(ks_image_id "$KS_STACK_RUNTIME" "$1")
+    [[ ${1##*/} == *:* ]] || name+=:latest        # (without a tag it lists every tag of that repository)
+    [[ -n $id ]] || id=$("$KS_STACK_RUNTIME" images -q --no-trunc "$name" 2>/dev/null </dev/null | head -n 1) || true
+    echo "${id#sha256:}"
+}
+ks_pull_mark() { ks_pulls_alone ks_pull_mark_now "$@" || ks_warn "could not write down that $* is pulled: a power cut now may leave it damaged"; }
+ks_pull_mark_now() { # IMAGE...: before their pull
+    local img id again
+    ks_pulls_back_now
+    again=$(awk '$5 {print " again"; exit}' "$KS_PULLS" 2>/dev/null) || true       # (images share layers: any pull until then)
+    for img; do
+        id=$(ks_name_id "$img")
+        echo "$img ${id:-none} $(cat "$KS_BOOT_ID") $$$again"
+    done | ks_pulls_write "$@"
+}
+ks_pulled() { # RC IMAGE...: after their pull (RC: how it ended), before anything starts. 1: what came must not be used
+    local rc=$1 img old _ again id brought='' lines='' out=0; shift
+    [[ -s $KS_PULLS ]] || return 0
+    while read -r img old _ _ again; do
+        [[ " $* " == *" $img "* ]] || continue
+        id=$(ks_name_id "$img")
+        if [[ $id == "${old/#none/}" ]]; then
+            [[ -z $again ]] || (( ! rc )) || lines+="$img $old - - again"$'\n'
+        elif [[ -z $again ]] || ks_pull_over "$img" "$old" "$id"; then brought=1       # (only another image has to be written)
+        else out=1; lines+="$img $old - - again"$'\n'; fi
+    done < "$KS_PULLS"
+    [[ -z $brought ]] || ks_images_to_disk
+    printf '%s' "$lines" | ks_pulls_alone ks_pulls_done "$@" || true
+    return "$out"
+}
+# Podman, and Docker's older store, list the layers of a pull before the image: after a cut they can lie there with empty files,
+# and the next pull takes them for present. They go with the image that is made of them, so the first pull after such a cut is
+# done twice: what came goes, without force, and is pulled again. Meanwhile the name leads to the image from before
+ks_pull_over() { # IMAGE OLD-ID NEW-ID
+    local said='' run=$KS_STACK_RUNTIME own=0
+    ks_say "$1: the power cut its last pull short. It is pulled twice, for whole files"
+    if [[ $2 != none ]]; then "$run" tag "$2" "$1" >/dev/null 2>&1 </dev/null || return 1
+    elif [[ $run == docker ]]; then own=1                                              # (it has no untag)
+    else podman untag "$3" "$1" >/dev/null 2>&1 </dev/null || return 1; fi
+    if (( $("$run" images --no-trunc --format '{{.ID}} {{.Tag}}' </dev/null 2>/dev/null | grep -c "^sha256:$3 [^<]") > own )); then said="it has another name, too"
+    elif said=$("$run" rmi "$3" 2>&1 >/dev/null </dev/null); then "$run" pull -q "$1" >/dev/null </dev/null; return; fi
+    ks_warn "$1: the new image may be damaged and is not used. It could not be removed: $(tail -n 1 <<<"$said")"
+    return 1
+}
+ks_images_to_disk() { # each file system the images are on, once
+    local at dev seen=" " roots
+    if [[ $KS_STACK_RUNTIME == podman ]]; then roots=$(timeout 60 podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) || roots=/var/lib/containers/storage
+    else roots="$(timeout 60 docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker) /var/lib/containerd"; fi
+    for at in $roots; do
+        dev=$(stat -c %d -- "$at" 2>/dev/null) && [[ $seen != *" $dev "* ]] || continue
+        seen+="$dev "
+        ks_sync "$at" -f || ks_warn "the new images could not be written to the disk"
+    done
+}
+# Docker's containerd store holds the layers of a pull by a lease, for 8 hours. After a cut in the middle of a pull they are
+# not whole, and the next pull took them for present. A lease with an end (a container's has none) from before this boot is
+# a pull that died with the power: it goes, and containerd clears its layers at once (--sync). In doubt, a clock that was
+# set since the boot say, it stays: made before both beginnings of this boot, the one by today's clock and the one noted then
+ks_containerd_store() { [[ $KS_STACK_RUNTIME == docker && $(timeout 60 docker info --format '{{.DriverStatus}}' 2>/dev/null) == *io.containerd.snapshotter* ]]; }
+ks_leases_end() {
+    local begin noted id made labels said
+    ks_containerd_store || return 0
+    begin=$(awk '$1 == "btime" {print $2}' "$KS_PROC/stat" 2>/dev/null) && noted=$(TZ=UTC LC_ALL=C systemctl show -p KernelTimestamp --value 2>/dev/null) &&
+        [[ -n $begin && -n $noted ]] && noted=$(date -d "$noted" +%s 2>/dev/null) || { ks_warn "the pull that was cut short: no time of this boot, its layers stay"; return 0; }
+    (( noted >= begin )) || begin=$noted
+    said=$(timeout 60 ctr -n moby leases ls 2>&1) || { ks_warn "the pull that was cut short: containerd does not say what holds its layers: $(tail -n 1 <<<"$said")"; return 0; }
+    while read -r id made labels; do
+        [[ $labels == *containerd.io/gc.expire=* ]] && made=$(date -d "$made" +%s 2>/dev/null) && (( made < begin )) || continue
+        said=$(timeout 60 ctr -n moby leases rm --sync "$id" 2>&1 </dev/null) || ks_warn "the pull that was cut short: its layers stay: $(tail -n 1 <<<"$said")"
+    done <<<"$said"
+}
+ks_pulls_back() { [[ ! -s $KS_PULLS ]] || ks_pulls_alone ks_pulls_back_now || true; }     # before the first container of a start
+ks_pulls_back_now() {
+    local img old boot pid again id said here ended='' cut='' lines='' dealt=()
+    [[ -s $KS_PULLS ]] && timeout 60 "$KS_STACK_RUNTIME" info >/dev/null 2>&1 || return 0       # (it does not answer: the lines wait)
+    here=$(cat "$KS_BOOT_ID")
+    while read -r img old boot pid again; do
+        [[ $boot != - && ( $boot != "$here" || ! -d $KS_PROC/$pid ) ]] || continue         # (that pull is under way)
+        dealt+=("$img")
+        # its program was ended, and the power stayed: what came is whole. Its line must go before a container runs on it for
+        # days: the next start would take that image away
+        if [[ $boot != "$here" ]]; then cut=1; elif [[ -z $again ]]; then ended=1; continue; fi
+        id=$(ks_name_id "$img")
+        if [[ $id == "${old/#none/}" ]]; then         # (nothing came, or it went already)
+            ks_containerd_store || lines+="$img $old - - again"$'\n'
+            continue
+        fi
+        [[ $(ks_image_id "$KS_STACK_RUNTIME" "$old") == "$old" ]] || old=''
+        # first the new one goes, then the name comes back: a power cut in between finds the line again. Without force: a
+        # container that was made of it keeps it, and then it did run
+        if [[ -n $id ]] && ! said=$("$KS_STACK_RUNTIME" rmi "$img" 2>&1 >/dev/null </dev/null); then
+            said="$img: the power went while it was pulled, and it may be damaged. It could not be removed: $(tail -n 1 <<<"$said")"
+        elif [[ -n $old ]] && "$KS_STACK_RUNTIME" tag "$old" "$img" >/dev/null 2>&1; then
+            said="$img: the power went while it was pulled. It is the image from before again (${old:0:12}); the next update brings the new one"
+        else said="$img: the power went while it was pulled. What had come is removed, and it is pulled again"; fi
+        ks_warn "$said"; echo "$said" >> "$KS_PULLS_SAID"
+    done < "$KS_PULLS"
+    [[ -z $cut ]] || ks_leases_end
+    [[ -z $ended ]] || ks_images_to_disk
+    (( ! ${#dealt[@]} )) || printf '%s' "$lines" | ks_pulls_done "${dealt[@]}"
+}
+
 KS_ROOM_MADE=0           # an image found no room in this run, and the earlier images went
-ks_pull_image() { # IMAGE: three tries
+ks_pull_image() { # IMAGE
+    local rc=0
+    ks_pull_mark "$1"
+    ks_pull_tries "$1" || rc=1
+    ks_pulled "$rc" "$1" || { rc=1; KS_PULL_RESULT[$1]=failed; }
+    return "$rc"
+}
+ks_pull_tries() { # IMAGE: three tries
     local n ok said before
     before=$(ks_image_id "$KS_STACK_RUNTIME" "$1")
     for n in 1 2 3; do
@@ -4997,6 +5134,10 @@ ks_stack_pull() {
     local img want=()
     KS_PULL_MISSING=()
     [[ ${#KS_STACK_IMAGES[@]} -gt 0 ]] || return 0
+    # a name the stack no longer has is pulled by nobody any more: its line goes (ks_pull_over)
+    mapfile -t want < <(awk -v w=" ${KS_STACK_IMAGES[*]} " '$3 == "-" && !index(w, " " $1 " ") {print $1}' "$KS_PULLS" 2>/dev/null)
+    (( ! ${#want[@]} )) || ks_pulls_alone ks_pulls_write "${want[@]}" </dev/null || true
+    want=()
     for img in "${KS_STACK_IMAGES[@]}"; do
         if { [[ " ${KS_ASKED[*]} " == *" $img "* ]] || { [[ ${KS_STACK_AUTO_UPDATE:-registry} == registry ]] && ! ks_retry_image "$img"; }; } && ks_image_here "$img"; then
             KS_PULL_RESULT[$img]=${KS_PULL_RESULT[$img]:-here}

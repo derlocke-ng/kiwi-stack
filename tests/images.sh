@@ -187,6 +187,7 @@ waiting_images() {
                 [[ $3 == web:2 || -e $d/room || $3 == control:2 && -e $d/some ]] || { echo "no space left on device" >&2; return 125; }
                 echo new > "$d/$3" ;;
             "tag "*) echo "$2" > "$d/$3" ;;
+            "images -q") ;;                                                    # (which image has the name: none)
             *) echo "podman $*" >> "$d/actions" ;;
         esac
     }
