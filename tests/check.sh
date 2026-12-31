@@ -3,7 +3,7 @@
 # the CLI's argument handling, the library's pure functions.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/bridge-ipv6.sh tests/images.sh
+shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/bridge-ipv6.sh tests/images.sh tests/pull-power.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
 shellcheck -S warning tests/ra-netns.sh
@@ -13,10 +13,12 @@ trap 'rm -rf "$tmp"' EXIT
 # A missing stand-in, also in a child of timeout, must never reach the machine's containers.
 mkdir "$tmp/bin"
 for tool in podman docker systemctl systemd-run; do
-    printf '#!/bin/sh\necho "$0 $*" >> "%s"\nexit 127\n' "$tmp/unexpected" > "$tmp/bin/$tool"
+    # (info: where the images are, asked after a pull through timeout. No answer is allowed for)
+    printf '#!/bin/sh\n[ "$1" != info ] || exit 1\necho "$0 $*" >> "%s"\nexit 127\n' "$tmp/unexpected" > "$tmp/bin/$tool"
     chmod +x "$tmp/bin/$tool"
 done
 export PATH="$tmp/bin:$PATH"
+export KS_PULLS=$tmp/image-pulls KS_PULLS_SAID=$tmp/said/images-said       # (never the machine's own: tests/pull-power.sh)
 (cd tests && python3 -m unittest test_stack test_ufw test_usage test_go_back test_volumes)
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
@@ -468,6 +470,7 @@ if said=$(verify 2>&1); then echo "one this apply brought down must fail it"; ex
   said=$(verify 2>&1 || true); [[ $(grep -c waited <<<"$said") == 3 ]] || { echo "verify no longer asks again: $said"; exit 1; } ) || exit 1
 '
 bash tests/images.sh
+bash tests/pull-power.sh
 # a registry that does not answer: asked again, then postponed (exit 75, a mark); anything else still fails
 bash -c '
 set -euo pipefail
@@ -511,7 +514,8 @@ KS_WENT_BACK=$tmp/went-back-none KS_POSTPONED=$tmp/postponed-none bash -c '
 set -euo pipefail
 eval "$(sed -n "/^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^# The health checks of the containers/,/^# (the end of the health part)/p" kiwi-stack)"
-eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^pulls_end() {/,/^}/p; /^update_plan() {/p; /^pull_new() {/,/^}/p; /^pull_tries() {/,/^}/p; /^pulled_update() {/,/^}/p; /^update_one_by_one() {/,/^}/p" kiwi-stack)"
+pulls() { :; }
 STACK_RUNTIME=podman STACK_SERVICES="kn-tor kn-dns kn-ok"
 NOT_UPDATED='"$tmp"'/not-updated; again='"$tmp"'/again2; looked='"$tmp"'/looked
 systemd-run() { echo "$*" >> "$again"; }
@@ -846,6 +850,15 @@ STACK_UNITS="kn-backup.timer kn-mesh.service"
 systemctl() { if [[ $1 == show ]]; then if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; else echo shutdown.target; fi; else echo "$*"; fi; }
 host_units_stop; units_before')
 [[ $out == $'stop kn-backup.timer\nstop --no-block kn-mesh.service\nstart kn-mesh.service' ]]
+# the machine goes down: it waits for none of them (one that systemd stops after the network waits for this very stop)
+for state in stopping running degraded; do
+    out=$(bash -c "$(sed -n '/^before_stack() {/p; /^host_units_stop() {/,/^}/p' kiwi-stack)"'
+STACK_UNITS="kn-gateway.service kn-gateway-guard.service"
+systemctl() { case $1 in is-system-running) echo '$state'; [[ '$state' == running ]] ;; show) echo "network-pre.target kn-gateway.service" ;; *) echo "$*" ;; esac; }
+set -euo pipefail; host_units_stop')
+    [[ $state == stopping ]] && no=' --no-block' || no=''
+    [[ $out == "stop$no kn-gateway.service"$'\n'"stop$no kn-gateway-guard.service" ]] || { echo "the host units stop while the machine is $state: $out"; exit 1; }
+done
 [[ $(grep -c "units_before; \(systemctl start kiwi-stack.target\|up_all\)" kiwi-stack) == 4 ]]
 [[ $(grep -c "own_dns off; host_units_stop;" kiwi-stack) == 2 ]]
 [[ $(grep -c "wait_for_stack_disks; units_before; systemctl start kiwi-stack.target" kiwi-stack) == 2 && $(grep -c "leave || true; wait_for_disks; own_dns off; host_units_stop;" kiwi-stack) == 2 ]]
@@ -3114,8 +3127,11 @@ export KS_WENT_BACK=$F/went-back KS_POSTPONED=$F/postponed KS_NOT_UPDATED=$F/not
 . "$KS_DISKS_SH"
 eval "$(sed -n "/^compose() {/p; /^in_turn() {/,/^}/p; /^up_all() {/,/^}/p; /^checked_no() {/,/^}/p; /^compose_needs() {/p; /^compose_look() {/,/^}/p; /^kept_down() {/,/^}/p; /^KS_UPDATE_WAITS=/,/^# one image at a time/p" kiwi-stack)"
 eval "$(sed -n "/^[rs][ey][a-z]*_file() {/,/^}/p; /^docker_state() /p; /^# The health checks of the containers/,/^# (the end of the health part)/p; /^compose_look() {/,/^}/p; /^verify() {/,/^}/p" kiwi-stack)"
-eval "$(sed -n "/^update_plan() {/p; /^pull_new() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker.*() {/,/^}/p" kiwi-stack)"
+eval "$(sed -n "/^pulls_end() {/,/^}/p; /^update_plan() {/p; /^pull_new() {/,/^}/p; /^pull_tries() {/,/^}/p; /^pulled_update() {/,/^}/p; /^update_one_by_one() {/,/^}/p; /^update_podman() {/,/^}/p; /^rolled_back() {/,/^}/p; /^update_docker.*() {/,/^}/p" kiwi-stack)"
 /usr/local/bin/kiwi-stack() { :; }
+# (tests/pull-power.sh has the real ones; $F/refused: what came now must not be used, the name leads to the image from before)
+pulls() { echo "pulls $*" >> "$F/log"; [[ $1 != ks_pulled || ! -e $F/refused ]] || { here "$3" "$(cat "$F/refused")"; echo "warning: $3: it could not be removed" >&2; return 1; }; }
+pull_order() { sed -nE 's/^(pulls .*|podman pull .*)/\1/p; s/^(podman auto-update --format).*/\1/p; s/^docker compose .* (pull|up)( .*)?$/\1/p' "$F/log" | paste -sd'|'; }
 leave_first() { :; }; leans() { return 1; }         # (a master's word before it stops has a test of its own)
 eval "$(sed -n "/^APPLY_LOCK=/,/^}/p; /^UPDATE_USAGE=/,/^update_verb() {/p" kiwi-stack | sed '$d'; sed -n "/^update_verb() {/,/^}/p" kiwi-stack)"
 STACK_RUNTIME=${2:-podman} STACK_DIR=$F STACK_SERVICES="kn-web kn-db" KS_VERIFY_TRIES=0 KS_SLEEPING=$F/none
@@ -3201,7 +3217,7 @@ fake() {
             return "$n" ;;
         "auto-update --format")   # as podman: every new image pulled first, then the units restarted one by one; one that
             local -A had=()           # does not start gets the image it had, its name points there again: "rolled back"
-            for c in "$F"/c/*; do d=$(cat "$c/ref"); [[ -n ${had[$d]:-} ]] || had[$d]=$(tagged "$d"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
+            for c in "$F"/c/*; do d=$(cat "$c/ref"); [[ -n ${had[$d]:-} ]] || had[$d]=$(runs "${c##*/}"); here "$d" "$(cat "$F/remote/$(key "$d")")"; done
             for c in "$F"/c/*; do c=${c##*/}; d=$(cat "$F/c/$c/ref")
                 if [[ $(tagged "$d") == "$(runs "$c")" ]]; then echo "$c.service|$d|false"; continue; fi
                 if create "$c" "$d"; then echo "$c.service|$d|true"
@@ -3402,8 +3418,20 @@ if [[ $STACK_RUNTIME == docker ]]; then
     if (update >/dev/null); then echo "a failed backup must stop the update"; exit 1; fi
     expect "pull backup" "backup failed"; rm "$F/refuse"
     [[ $(tagged db:1) == d1 ]] || { echo "a later start would take the new image without a backup"; exit 1; }
-    here db:1 d3; update >/dev/null; expect "pull backup up" "already fetched, not running"
+    here db:1 d3; update >/dev/null
+    [[ $(pull_order) == "pulls ks_pull_mark db:1|pull|pulls ks_pulled 0 db:1|up" ]] || { echo "written down before the pull, on the disk before the start: $(pull_order)"; exit 1; }
+    expect "pull backup up" "already fetched, not running"
     [[ $(runs kn-db) == d3 && ${PULL_RESULT[db:1]} == new ]]
+    # what came must not be used (pulled twice after a power cut, and refused): the container stays, and it is tried again
+    registry db:1 d1; echo d3 > "$F/refused"; was=$(life kn-db); : > "$F/log"; update > "$F/out" 2>&1; rm "$F/refused"
+    [[ $(runs kn-db) == d3 && $(life kn-db) == "$was" && $(tagged db:1) == d3 && ${PULL_RESULT[db:1]} == failed ]] && grep -q "could not be removed" "$F/out" && grep -qx "not updated yet: db:1" "$F/out" ||
+        { echo "docker: what came must not be used: $(cat "$F/out")"; exit 1; }
+    expect pull "nothing restarts"
+    # it came, and the registry of another image has an error: what came is settled all the same, and nothing is started
+    docker() { fake docker "$@"; [[ "$1 ${4:-}" != "compose pull" ]] || { echo "manifest unknown" >&2; return 1; }; }
+    was=$(life kn-db); update > "$F/out" 2>&1; docker() { fake docker "$@"; }
+    [[ $(pull_order) == "pulls ks_pull_mark db:1|pull|pulls ks_pulled 1 db:1" && $(life kn-db) == "$was" ]] || { echo "docker: another image failed: $(pull_order), $(cat "$F/out")"; exit 1; }
+    UPDATE_RC=0; registry db:1 d3; here db:1 d3; : > "$F/log"
     update >/dev/null; expect pull "nothing changed"
     image d3 dead; registry db:1 d1; update >/dev/null; expect pull "a stopped container"
     # On a tight disk, judge the image before cleanup. A bad image stays held next time.
@@ -3442,6 +3470,15 @@ echo "-- one whose container has the name its unit names, and the registry does 
 unit kn-web web:1.5; here web:1.5 w14; registry web:1.5 w14; rm -f "$F/remote/$(key db:1)"
 update > "$F/out" 2>&1; grep -v '^Error' "$F/out" || true; echo "exit $UPDATE_RC"; registry db:1 d1
 rm -f "$F/quadlets"/*
+here web:1 w11; registry web:1 w12; create kn-web web:1; : > "$F/log"; update >/dev/null; slept >/dev/null
+[[ $(runs kn-web) == w12 && $(pull_order) == "pulls ks_pull_mark web:1|podman pull -q web:1|pulls ks_pulled 0 web:1|podman auto-update --format" ]] ||
+    { echo "pulled and on the disk before auto-update restarts it: $(pull_order)"; exit 1; }
+# one that is pulled twice after a power cut: never by auto-update, and it stays on its image when what came must not be used
+here web:1 w11; create kn-web web:1; echo "web:1 w11 - - again" > "$KS_PULLS"; echo w11 > "$F/refused"; was=$(life kn-web); : > "$F/log"; update > "$F/out" 2>&1
+[[ $(runs kn-web) == w11 && $(life kn-web) == "$was" && $(pull_order) == "pulls ks_pull_mark web:1|podman pull -q web:1|pulls ks_pulled 0 web:1" ]] &&
+    grep -q "could not be removed" "$F/out" && grep -q "web:1 not updated: its pull failed" "$F/out" || { echo "what came must not be used: $(pull_order)"; cat "$F/out"; exit 1; }
+rm "$F/refused"; : > "$F/log"; update >/dev/null; [[ $(runs kn-web) == w12 && $(pull_order) != *auto-update* ]] || { echo "pulled twice, and used: $(pull_order)"; exit 1; }
+rm "$KS_PULLS"; slept >/dev/null
 echo "-- a full disk, one image at a time: each is checked before its old copy goes"
 STACK_SERVICES="kn-web"; rm -rf "$F/c"/*; rm -f "$KS_WENT_BACK"; image w9 healthy; image w10 starting unhealthy
 here web:1 w9; registry web:1 w10; create kn-web web:1; label kn-web; tight() { return 0; }; : > "$F/log"

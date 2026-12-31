@@ -302,6 +302,44 @@ Known gaps:
   again. It pulls each newer image itself, compares it with the one that went
   back, and restarts only the containers that got another one.
 
+## A power cut during a pull
+
+Podman and Docker list a new image as present before its files are on the
+disk. If the power goes within about half a minute, the image can be there by
+its name with empty files. Its container then fails at every start.
+
+An apply and `kiwi-stack update` therefore write a line to
+`/var/lib/kiwi-server/image-pulls` before each pull. After the pull they write
+the images to the disk, remove the line, and only then start a container on the
+new image. A pull that brought nothing new is not written.
+
+If the power goes in between, the next start of the stack finds the line before
+it starts the first container:
+
+- It removes the image that came and gives the name back to the image from
+  before. This needs no Internet. The next update brings the new image.
+- Without an image from before, it removes the image, and the start pulls it
+  again.
+- With Docker's containerd store, it also ends the lease that the pull left
+  behind. Otherwise Docker would use the unfinished layers again for up to
+  8 hours. A lease stays if the clock was set since the start of the machine and
+  its age is not certain.
+- If the image had not come yet, Podman, and Docker without the containerd
+  store, may have kept unfinished layers of it.
+  The line then stays, marked `again`, and the next pull is done twice: what
+  comes first is removed and pulled once more. The name leads to the image from
+  before all the while. If that fails, the app keeps its image, as after any
+  failed pull. Images share layers, so other images are pulled twice as well,
+  until this one has come.
+
+Nothing is removed by force. An image that a container uses stays. One case
+stays open with Docker: if there was no image from before, and someone already
+runs a container on the new one by hand, the name stays on the new one.
+`kiwi-stack status` and the machine's log say what was done.
+
+An image that Podman or Docker pulls by itself, because it is missing when a
+container starts, has no such line.
+
 ## Old images
 
 An image stays on the machine under every name it was pulled by. A container
