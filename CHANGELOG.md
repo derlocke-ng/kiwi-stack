@@ -5,6 +5,7 @@
 - **A power cut during or right after a pull no longer leaves a machine without that container.** Podman and Docker listed the image as present with empty files, and a master stayed without its VPN server and DNS until a person came. Each pull is now written down first, and the image is written to the disk before a container starts on it. After a power cut in between, the next start goes back to the image from before, without the Internet. `kiwi-stack status` says so.
 - Layers of such a pull that Podman or Docker would take for present are not used again: with Docker's containerd store the start ends the lease that holds them, with Podman and Docker's older store the next pull is done twice.
 - The update on Podman pulls the new images first; `podman auto-update` then only restarts the containers.
+- **A restart of the machine no longer waits three minutes** for a unit that starts before the network, such as the guard of a gateway. While the machine goes down, `kiwi-stack stop` waits for none of the stack's own units: systemd stops them in its order.
 
 ## 0.15.1 — The network's names with both families
 

@@ -850,6 +850,15 @@ STACK_UNITS="kn-backup.timer kn-mesh.service"
 systemctl() { if [[ $1 == show ]]; then if [[ $5 == kn-mesh.service ]]; then echo "shutdown.target kiwi-stack.service"; else echo shutdown.target; fi; else echo "$*"; fi; }
 host_units_stop; units_before')
 [[ $out == $'stop kn-backup.timer\nstop --no-block kn-mesh.service\nstart kn-mesh.service' ]]
+# the machine goes down: it waits for none of them (one that systemd stops after the network waits for this very stop)
+for state in stopping running degraded; do
+    out=$(bash -c "$(sed -n '/^before_stack() {/p; /^host_units_stop() {/,/^}/p' kiwi-stack)"'
+STACK_UNITS="kn-gateway.service kn-gateway-guard.service"
+systemctl() { case $1 in is-system-running) echo '$state'; [[ '$state' == running ]] ;; show) echo "network-pre.target kn-gateway.service" ;; *) echo "$*" ;; esac; }
+set -euo pipefail; host_units_stop')
+    [[ $state == stopping ]] && no=' --no-block' || no=''
+    [[ $out == "stop$no kn-gateway.service"$'\n'"stop$no kn-gateway-guard.service" ]] || { echo "the host units stop while the machine is $state: $out"; exit 1; }
+done
 [[ $(grep -c "units_before; \(systemctl start kiwi-stack.target\|up_all\)" kiwi-stack) == 4 ]]
 [[ $(grep -c "own_dns off; host_units_stop;" kiwi-stack) == 2 ]]
 [[ $(grep -c "wait_for_stack_disks; units_before; systemctl start kiwi-stack.target" kiwi-stack) == 2 && $(grep -c "leave || true; wait_for_disks; own_dns off; host_units_stop;" kiwi-stack) == 2 ]]

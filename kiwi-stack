@@ -944,9 +944,12 @@ units_before() {
 # waited for in kiwi-stack.service's own stop, each waits for the other until systemd gives up, and every restart of the
 # machine took 90 seconds longer (kiwi2, 20 Dec 2026). So that one is asked for, and not waited for
 host_units_stop() {
-    local u
+    local u down=''
+    # The machine goes down: no waiting. A unit that starts before the network stops after it, and the network waits for this
+    # stop: it stood until TimeoutStopSec, 180 s (kn-gateway-guard, kn-wg-conntrack). systemd stops them all in its order then
+    [[ $(systemctl is-system-running 2>/dev/null) != stopping ]] || down=1
     for u in $STACK_UNITS; do
-        if before_stack "$u"; then
+        if [[ -n $down ]] || before_stack "$u"; then
             systemctl stop --no-block "$u" 2>/dev/null || true
         else
             systemctl stop "$u" 2>/dev/null || true
