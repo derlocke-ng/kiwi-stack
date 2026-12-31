@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.1 — No false error at an apply
 
 - An apply no longer prints `the role stopped during …, in ks_stack_pull` where no pull was cut short. The apply itself had gone on.
 
