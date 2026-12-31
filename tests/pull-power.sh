@@ -54,7 +54,7 @@ podman() { runtime "$@"; }; docker() { runtime "$@"; }; timeout() { shift; "$@";
 sync() { case "$1" in -f) for i in "$d"/images/*; do [[ ! -e $i || $(cat "$i") == dead ]] || echo whole > "$i"; done; step sync-images ;; *) command sync "$@" ;; esac; }
 ks_replace() { [[ ! -e $d/full ]] || return 1; command mv -f "$1" "$2"; step "lines: $(tr '\n' ';' < "$2" | sed "s/ $(cat "$KS_BOOT_ID") [0-9]*//g")"; }
 stat() { if [[ $1 == -c && $2 == %d ]]; then case ${*: -1} in "$d"*) echo 7 ;; *) echo "${OTHER:-7}" ;; esac; else command stat "$@"; fi; }
-known() { KS_STACK_IMAGES=("$@"); ks_stack_pull; }
+known() { KS_STACK_IMAGES=("$@"); trap 'echo "the role stopped: $BASH_COMMAND" >&2' ERR; set -E; ks_stack_pull; }       # (the trap of an apply)
 KS_STACK_RUNTIME=$1; shift
 "$@"
 R
@@ -171,6 +171,7 @@ for rt in podman docker; do
     # a name the stack no longer has: its line goes with the next apply
     lost old1; have b1 whole $B; go known $A $B; [[ $(line) == "$A old1 - - again" ]] || fail "the stack has the name"
     go known $B; (( rc == 0 )) && [[ -z $(line) ]] || fail "the stack no longer has the name"
+    rm "$d/state/image-pulls"; go known $B; (( rc == 0 )) && [[ $out != *"the role stopped"* ]] || fail "no pull was written down: nothing to say"
     # several of one pull: one came, the registry of the other has an error. The one that came is settled, the other's line stays
     lost old1; have old2 whole $B; echo "$B old2 - - again" >> "$d/state/image-pulls"; go ks_pull_mark $A $B; have new1 dead $A; go ks_pulled 1 $A $B
     (( rc == 0 )) && [[ $(at $A) == new1 && $(cat "$d/images/new1") == whole && $(at $B) == old2 && $(line) == "$B old2 - - again" ]] || fail "one came, the other did not"

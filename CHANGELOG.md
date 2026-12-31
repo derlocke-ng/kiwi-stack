@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- An apply no longer prints `the role stopped during …, in ks_stack_pull` where no pull was cut short. The apply itself had gone on.
+
 ## 0.16.0 — A power cut during a pull leaves no damaged app
 
 - **A power cut during or right after a pull no longer leaves a machine without that container.** Podman and Docker listed the image as present with empty files, and a master stayed without its VPN server and DNS until a person came. Each pull is now written down first, and the image is written to the disk before a container starts on it. After a power cut in between, the next start goes back to the image from before, without the Internet. `kiwi-stack status` says so.
