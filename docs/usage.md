@@ -402,14 +402,12 @@ available space or the image size, it waits for a pull to report a full
 disk before removing previous versions.
 
 On Podman an ordinary app can stop briefly if another name the stack needs keeps
-its image here. To remove the only copy, the sizes from the registry must
-show that the new image fits once the old one goes. Without those sizes or
-Python 3 to read them, the only copy stays. Before it goes, the apply writes
-a packed copy of it to `/var/lib/kiwi-server/image-copy`, if at least 200 MB
-stay free and the new image still fits. Without room for that copy, the old
-image goes only if a registry has it, by its digest. If the pull fails, the
-apply puts the old image back, from the registry or from the copy, and the
-next apply asks for the new one again. The copy is removed afterwards.
+its image here. To remove the only copy, the apply needs its digest and
+the sizes from the registry must show that the new image fits once the
+old one goes. Without those sizes or Python 3 to read them, the only copy
+stays. If the pull fails, the apply tries to put the old image back. If the
+registry stops answering right then, the app stays down until an apply reaches
+the registry again.
 
 `old-images` says what it removed, for example
 `old images removed: registry.example/app 2.1.0 2.2.0`, and then
