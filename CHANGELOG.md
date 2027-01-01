@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.3 — A power cut during an apply leaves no empty certificate store
 
 - **A power cut during an apply no longer leaves a machine that trusts no certificate.** Fedora CoreOS came back with every CA certificate empty and the note that the network's CA was in place, so no later apply repaired it and no image could be pulled. The system's store of certificates is written to the disk before the note now, and one that is missing or empty is made again by the next apply, also on Debian and Ubuntu.
 
