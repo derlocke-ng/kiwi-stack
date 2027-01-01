@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A power cut during an apply no longer leaves a machine that trusts no certificate.** Fedora CoreOS came back with every CA certificate empty and the note that the network's CA was in place, so no later apply repaired it and no image could be pulled. The system's store of certificates is written to the disk before the note now, and one that is missing or empty is made again by the next apply, also on Debian and Ubuntu.
+
 ## 0.16.2 — No damaged app after a power cut on a nearly full disk
 
 - Nearly full disk, Podman: an app's old image that comes back from the registry is written down before its pull, like every other image. After a power cut in the middle the app no longer starts on a damaged image.
