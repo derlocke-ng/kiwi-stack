@@ -2,9 +2,7 @@
 
 ## Unreleased
 
-- **Nearly full disk, Podman: an app keeps an image when the registry goes away in the middle of its update.** Its old image has to go before the new one fits. A packed copy of it stays on the disk until the new one is there, where the disk has room for that.
-- The same way, an image that no registry has can make room for the next one.
-- The old image that comes back from the registry is written down first, like every other pull: a power cut then leaves no damaged app.
+- Nearly full disk, Podman: an app's old image that comes back from the registry is written down before its pull, like every other image. After a power cut in the middle the app no longer starts on a damaged image.
 
 ## 0.16.1 — No false error at an apply
 

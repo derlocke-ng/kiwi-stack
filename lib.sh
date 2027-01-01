@@ -4702,14 +4702,8 @@ ks_same_repo() { # IMAGE IMAGE   — the same software, another tag or digest of
     [[ -n $a && $a == "$b" ]]
 }
 
-ks_pull_again() { # IMAGE   — the next apply asks for it although an image has its name
-    # A full disk or power cut must not leave the temporary tag looking like a successful pull.
-    local pending=${KS_PENDING%/*}/pull-pending
-    if grep -qsxF -- "$1" "$pending"; then return 0; fi
-    { if [[ -f $pending ]]; then cat -- "$pending" || return 1; fi; printf '%s\n' "$1"; } > "$pending.tmp" && ks_replace "$pending.tmp" "$pending"
-}
 ks_docker_earlier() { # IMAGE: every service that would use the tag must already have the same image.
-    local svc id ref have='' who=()
+    local svc id ref have='' who=() pending=${KS_PENDING%/*}/pull-pending
     [[ $1 != *@* && -z ${KS_CHANGE:-} ]] || return 1
     for svc in "${KS_STACK_SERVICES[@]}" "${KS_STACK_READY[@]}"; do
         [[ $(ks_app_unit here docker "$KS_STACK_DIR" "$svc" | ks_unit_image) == "$1" ]] || continue
@@ -4718,7 +4712,11 @@ ks_docker_earlier() { # IMAGE: every service that would use the tag must already
         have=$id; who+=("$svc")
     done
     [[ -n $have ]] && ! ks_image_here "$1" || return 1
-    ks_pull_again "$1" || return 1
+    # A full disk or power cut must not leave the temporary tag looking like a successful pull.
+    if ! grep -qsxF -- "$1" "$pending"; then
+        { if [[ -f $pending ]]; then cat -- "$pending" || return 1; fi; printf '%s\n' "$1"; } > "$pending.tmp" &&
+            ks_replace "$pending.tmp" "$pending" || return 1
+    fi
     docker tag "$have" "$1" >/dev/null 2>&1 || return 1
     ks_warn "Docker could not pull $1. These services will keep their earlier image until the next apply: ${who[*]}."
 }
@@ -4768,45 +4766,6 @@ else:
         manifest=$(podman manifest inspect "$ref@$bytes" 2>/dev/null </dev/null) || return 1
         arch=''
     done
-}
-
-# A packed copy of the image an app runs on, while that one goes to make room for the next: the registry can go away in the
-# middle, and then the app had no image at all. Only where the disk keeps 200 MB beside it, and never more than that allows.
-# "image-copy.name" says which name it is for: a copy a power cut left is used, or goes, with the next pull
-KS_COPY=${KS_COPY:-$KS_STATE_DIR/image-copy}
-ks_copy_make() { # ID NAME ROOM   — bytes the next image leaves for a copy
-    local room=$3 size free
-    rm -f -- "$KS_COPY" "$KS_COPY.name"
-    mkdir -p "${KS_COPY%/*}" && free=$(df --output=avail -B1 "${KS_COPY%/*}" 2>/dev/null | awk 'END {print $1}') && [[ $free =~ ^[1-9][0-9]{0,17}$ ]] || return 1
-    (( room <= free - 200000000 )) || room=$((free - 200000000))
-    (( room > 0 )) || return 1
-    if ( umask 077; set -o pipefail; podman save "$1" 2>/dev/null </dev/null | gzip -1 | head -c "$room" > "$KS_COPY" ) &&
-        size=$(stat -c %s -- "$KS_COPY") && (( size > 0 && size < room )) && gzip -t "$KS_COPY" 2>/dev/null &&
-        ks_sync "$KS_COPY" && echo "$2" > "$KS_COPY.name"; then return 0; fi
-    rm -f -- "$KS_COPY" "$KS_COPY.name"
-    return 1
-}
-ks_copy_load() { # — its ID
-    local said
-    said=$(gzip -dc "$KS_COPY" 2>/dev/null | podman load 2>/dev/null) || return 1
-    said=$(tail -n 1 <<<"$said"); said=${said##*[ :]}
-    [[ -n $said ]] && echo "$said"
-}
-ks_copy_back() { # — its name leads to the copied image again, unless an image has the name by now. 0: it does
-    local name id again='' rc=1
-    [[ -e $KS_COPY || -e $KS_COPY.name ]] || return 1
-    name=$(cat "$KS_COPY.name" 2>/dev/null) || name=''
-    ks_pulls_back                       # (what a power cut left under that name goes first, or the copy would go for it)
-    if [[ -n $name && $KS_STACK_RUNTIME == podman ]] && ! ks_image_here "$name"; then
-        ks_pull_mark "$name"            # (a power cut in the middle of it: as with a pull, and after one it is done twice)
-        again=$(awk -v n="$name" '$1 == n && $5 {print 1}' "$KS_PULLS" 2>/dev/null) || true
-        if id=$(ks_copy_load) && { [[ -z $again ]] || { podman rmi "$id" >/dev/null 2>&1 || true; id=$(ks_copy_load); }; } &&
-            ks_pull_again "$name" && podman tag "$id" "$name" >/dev/null 2>&1; then rc=0; ks_images_to_disk; fi
-        if (( rc )) || [[ -z $again ]]; then again=''; else again="$name $id - - again"$'\n'; fi
-        printf '%s' "$again" | ks_pulls_alone ks_pulls_done "$name" || true
-    fi
-    rm -f -- "$KS_COPY" "$KS_COPY.name"
-    return "$rc"
 }
 
 ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images this machine lacks
@@ -4872,13 +4831,12 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
             ks_warn "the disk is ${use}% full: $name keeps its image until there is room for $want"
             continue
         else
-            if [[ -z $need || -z $free || -z $size ]] || (( free + size < need )); then
-                ks_warn "$name keeps its image: there may not be room for $want even after removing it"
+            if [[ -z $old ]]; then      # (an image made here: no registry could give it back)
+                ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
                 continue
             fi
-            # (an image made here, or one that came back from its copy: no registry could give it back)
-            if ! ks_copy_make "$id" "$want" "$((free + size - need))" && [[ -z $old ]]; then
-                ks_warn "the disk is ${use}% full, and $name runs on an image no registry has: it keeps it, and $want has no room"
+            if [[ -z $need || -z $free || -z $size ]] || (( free + size < need )); then
+                ks_warn "$name keeps its image: there may not be room for $want even after removing it"
                 continue
             fi
         fi
@@ -4891,23 +4849,21 @@ ks_stack_make_room() { # WANT...   — on a nearly full disk, room for images th
         ks_pull_mark "$want"
         rc=0; podman pull -q "$want" >/dev/null 2>&1 </dev/null || rc=1
         ks_pulled "$rc" "$want" || rc=1
-        if (( ! rc )); then KS_PULL_RESULT[$want]=new; rm -f -- "$KS_COPY" "$KS_COPY.name"; continue; fi
-        # back to the one it had: still here where another container uses it, else from the registry, else from its copy
+        if (( ! rc )); then KS_PULL_RESULT[$want]=new; continue; fi
+        # back to the one it had: still here where another container uses it, else from the registry
         if podman tag "$id" "$want" >/dev/null 2>&1; then
             ks_warn "cannot pull $want: $name runs on its earlier image again"
-            rm -f -- "$KS_COPY" "$KS_COPY.name"
             continue
         fi
         # (room for it: the stack's own old images, which go while a container is not well on a disk this full)
         /usr/local/bin/kiwi-stack old-images quiet >/dev/null 2>&1 </dev/null || true
-        rc=1
-        if [[ -n $old ]]; then
-            ks_pull_mark "$old" "$want"
-            if podman pull -q "$old" >/dev/null 2>&1 </dev/null && podman tag "$old" "$want" >/dev/null 2>&1; then rc=0; fi
-            ks_pulled "$rc" "$old" "$want" || rc=1
+        # (written down like every other pull: after a power cut here no app starts on half an image)
+        ks_pull_mark "$old"
+        rc=0; podman pull -q "$old" >/dev/null 2>&1 </dev/null || rc=1
+        ks_pulled "$rc" "$old" || rc=1
+        if (( ! rc )) && podman tag "$old" "$want" >/dev/null 2>&1; then
+            ks_warn "cannot pull $want: $name runs on its earlier image again"
         fi
-        if (( ! rc )) || ks_copy_back; then ks_warn "cannot pull $want: $name runs on its earlier image again"; fi
-        rm -f -- "$KS_COPY" "$KS_COPY.name"
     done < <(if [[ $KS_STACK_RUNTIME == docker ]]; then
         for name in "${KS_STACK_SERVICES[@]}"; do
             id=$(docker container inspect -f '{{.Image}}' "$name" 2>/dev/null) && echo "$name $id"
@@ -5182,7 +5138,6 @@ ks_stack_pull() {
     local img want=()
     KS_PULL_MISSING=()
     [[ ${#KS_STACK_IMAGES[@]} -gt 0 ]] || return 0
-    ks_copy_back || true        # (one that a power cut left)
     # a name the stack no longer has is pulled by nobody any more: its line goes (ks_pull_over)
     [[ ! -s $KS_PULLS ]] || mapfile -t want < <(awk -v w=" ${KS_STACK_IMAGES[*]} " '$3 == "-" && !index(w, " " $1 " ") {print $1}' "$KS_PULLS" 2>/dev/null)
     (( ! ${#want[@]} )) || ks_pulls_alone ks_pulls_write "${want[@]}" </dev/null || true
