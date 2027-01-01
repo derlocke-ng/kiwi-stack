@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.2 — An app keeps an image on a nearly full disk
 
 - **Nearly full disk, Podman: an app keeps an image when the registry goes away in the middle of its update.** Its old image has to go before the new one fits. A packed copy of it stays on the disk until the new one is there, where the disk has room for that.
 - The same way, an image that no registry has can make room for the next one.
