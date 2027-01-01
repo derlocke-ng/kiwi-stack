@@ -6057,7 +6057,9 @@ ks_apply_bundle() { # DIR
 KS_CA_TRUST=${KS_CA_TRUST:-/etc/pki/ca-trust}
 KS_CA_BUNDLE=${KS_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
 ks_ca_whole() { # what programs read of the store is there and not empty (objsign-ca-bundle.pem may be)
-    [[ -d $KS_CA_TRUST/source/anchors ]] || { [[ -s $KS_CA_BUNDLE ]]; return; }
+    if [[ ! -d $KS_CA_TRUST/source/anchors ]]; then
+        if [[ -s $KS_CA_BUNDLE ]]; then return 0; else return 1; fi
+    fi
     [[ -s $KS_CA_TRUST/extracted/pem/tls-ca-bundle.pem ]] || return 1
     local empty
     empty=$(find "$KS_CA_TRUST/extracted" \( -name ca-bundle.trust.crt -o -path '*/directory-hash/*' \) -type f -size 0 -print -quit 2>/dev/null) || true
@@ -6084,8 +6086,12 @@ ks_trust_ca() { # install the fleet CA (KS_FILES[ca_cert]) into the system trust
     fi
     if (( ! wrote )) && [[ $(cat "$mark" 2>/dev/null || true) == "$sum" ]]; then held=1; fi
     if (( held )) && ks_ca_whole; then return 0; fi
-    "$make" >/dev/null 2>&1 || return 0
-    ks_sync "$store" -f || return 0
+    # (no mark while it is made: one that breaks off, or comes out empty, is made by the next apply)
+    rm -f "$mark"
+    if ! "$make" >/dev/null 2>&1 || ! ks_ca_whole || ! ks_sync "$store" -f; then
+        ks_warn "the system's CA certificates could not be made: tried again at the next apply"
+        return 0
+    fi
     printf '%s\n' "$sum" > "$mark.new" && ks_replace "$mark.new" "$mark"
     if (( held )); then ks_say "the system's CA certificates were missing or empty: made again"
     else ks_say "fleet CA trusted (kiwiCA)"; fi
@@ -6097,6 +6103,8 @@ ks_base() {
     fi
     timedatectl set-timezone "$KS_TIMEZONE" 2>/dev/null || true
     ks_apt_proxy quiet
+    # (made before: looked at first, for apt reaches no https source with an emptied store)
+    if [[ -e $KS_STATE_DIR/ca.trusted ]]; then ks_trust_ca; fi
     ks_apt_fresh
     ks_trust_ca
 }

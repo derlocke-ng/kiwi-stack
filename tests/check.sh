@@ -1550,7 +1550,7 @@ certs="openssl/ca-bundle.trust.crt pem/tls-ca-bundle.pem pem/directory-hash/One_
 sync() { [[ $* != *-f* ]] || echo "sync $* before the mark $(cat "$KS_STATE_DIR/ca.trusted" 2>/dev/null | cut -c1-4)" | sed "s|$R||g" >> "$log"; (( ! ${lost:-0} )) || { echo "sync: Input/output error"; return 1; }; }
 KS_WROTE_NEXT=1; ks_trust_ca; did; echo; KS_WROTE_NEXT=0; ks_trust_ca; echo "again: $(did)"
 rm "$KS_STATE_DIR/ca.trusted"; ks_trust_ca >/dev/null; echo "cut off before the trust store had it: $(did)"
-KS_FILES[ca_cert]=$(printf two | base64); rc=1; ks_trust_ca >/dev/null; echo "another CA, and the trust store fails: $(did)"
+KS_FILES[ca_cert]=$(printf two | base64); rc=1; ks_trust_ca >/dev/null 2>&1; echo "another CA, and the trust store fails: $(did) $(ls "$KS_STATE_DIR")"
 rc=0; ks_trust_ca >/dev/null; echo "the next apply: $(did)"; ks_trust_ca; echo "again: $(did)"
 : > "$KS_CA_BUNDLE"; ks_trust_ca; echo "its bundle empty after a power cut: $(did)"; ks_trust_ca; echo "again: $(did)"
 rm "$KS_CA_BUNDLE"; ks_trust_ca >/dev/null; echo "its bundle gone: $(did)"
@@ -1560,7 +1560,11 @@ KS_WROTE_NEXT=1; ks_trust_ca; did; echo; KS_WROTE_NEXT=0; ks_trust_ca; echo "aga
 for c in $certs; do : > "$KS_CA_TRUST/extracted/$c"; ks_trust_ca; echo "$c empty: $(did)"; done; ks_trust_ca; echo "again: $(did)"
 : > "$KS_CA_TRUST/extracted/pem/objsign-ca-bundle.pem"; ks_trust_ca; echo "one that may be empty: $(did)"
 rm "$KS_CA_TRUST/extracted/pem/tls-ca-bundle.pem"; ks_trust_ca >/dev/null; echo "the bundle gone: $(did)"
-rm "$KS_STATE_DIR/ca.trusted"; lost=1; ks_trust_ca 2>/dev/null; echo "not on the disk, no mark: $(did) $(ls "$KS_STATE_DIR")"' 2>&1) || { echo "an apply that changes nothing ended early:"; echo "$out"; exit 1; }
+rm "$KS_STATE_DIR/ca.trusted"; lost=1; ks_trust_ca 2>/dev/null; echo "not on the disk, no mark: $(did) $(ls "$KS_STATE_DIR")"
+lost=0; ks_trust_ca >/dev/null; did >/dev/null; : > "$KS_CA_TRUST/extracted/pem/tls-ca-bundle.pem"; lost=1; ks_trust_ca 2>&1; echo "emptied, made again and not on the disk, no mark: $(did) $(ls "$KS_STATE_DIR")"
+lost=0; fill() { :; }; : > "$KS_CA_TRUST/extracted/pem/tls-ca-bundle.pem"; ks_trust_ca 2>/dev/null; echo "made, and empty all the same, no mark: $(did) $(ls "$KS_STATE_DIR")"
+KS_HOSTNAME=pear KS_TIMEZONE=UTC; hostname() { echo pear; }; timedatectl() { :; }; ks_apt_proxy() { :; }; ks_apt_fresh() { echo "apt" >> "$log"; }; ks_trust_ca() { echo "the store" >> "$log"; }
+ks_base; echo "a new machine: $(did)"; : > "$KS_STATE_DIR/ca.trusted"; ks_base; echo "one that has the store, looked at before apt needs it: $(did)"' 2>&1) || { echo "an apply that changes nothing ended early:"; echo "$out"; exit 1; }
 [[ $out == "-- systemd-resolved
 say: systemd-resolved: the host resolves through this stack's Pi-hole at 172.128.0.2 while the stack runs
 write /etc/systemd/resolved.conf.d/90-kiwi-stack.conf 1;systemctl restart systemd-resolved;
@@ -1589,29 +1593,35 @@ say: fleet CA trusted
 trust store;sync -f -- /certs before the mark ;
 again: 
 cut off before the trust store had it: trust store;sync -f -- /certs before the mark ;
-another CA, and the trust store fails: trust store;
-the next apply: trust store;sync -f -- /certs before the mark 7692;
+another CA, and the trust store fails: trust store; 
+the next apply: trust store;sync -f -- /certs before the mark ;
 again: 
 say: the system's CA certificates were missing or empty: made again
-its bundle empty after a power cut: trust store;sync -f -- /certs before the mark 3fc4;
+its bundle empty after a power cut: trust store;sync -f -- /certs before the mark ;
 again: 
-its bundle gone: trust store;sync -f -- /certs before the mark 3fc4;
+its bundle gone: trust store;sync -f -- /certs before the mark ;
 -- the CA on Fedora
 say: fleet CA trusted
 trust store;sync -f -- /ca-trust/extracted before the mark ;
 again: 
 say: the system's CA certificates were missing or empty: made again
-openssl/ca-bundle.trust.crt empty: trust store;sync -f -- /ca-trust/extracted before the mark 3fc4;
+openssl/ca-bundle.trust.crt empty: trust store;sync -f -- /ca-trust/extracted before the mark ;
 say: the system's CA certificates were missing or empty: made again
-pem/tls-ca-bundle.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark 3fc4;
+pem/tls-ca-bundle.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark ;
 say: the system's CA certificates were missing or empty: made again
-pem/directory-hash/One_Root.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark 3fc4;
+pem/directory-hash/One_Root.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark ;
 say: the system's CA certificates were missing or empty: made again
-pem/directory-hash/Two_Root.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark 3fc4;
+pem/directory-hash/Two_Root.pem empty: trust store;sync -f -- /ca-trust/extracted before the mark ;
 again: 
 one that may be empty: 
-the bundle gone: trust store;sync -f -- /ca-trust/extracted before the mark 3fc4;
-not on the disk, no mark: trust store;sync -f -- /ca-trust/extracted before the mark ; " ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
+the bundle gone: trust store;sync -f -- /ca-trust/extracted before the mark ;
+not on the disk, no mark: trust store;sync -f -- /ca-trust/extracted before the mark ; 
+sync: Input/output error
+warning: the system's CA certificates could not be made: tried again at the next apply
+emptied, made again and not on the disk, no mark: trust store;sync -f -- /ca-trust/extracted before the mark ; 
+made, and empty all the same, no mark: trust store; 
+a new machine: apt;the store;
+one that has the store, looked at before apt needs it: the store;apt;the store;" ]] || { echo "an apply that changes nothing:"; echo "$out"; exit 1; }
 # systemd-networkd leaves the stack's routes and rules alone: where it runs, and on a machine installed over the VPN
 # before its first start too (kiwi-server's backlog 546: that start took the one-time tunnel's rule away, and the
 # control node lost the machine in the middle of its first apply). A machine with neither is not changed.
