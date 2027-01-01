@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.2 — No damaged app after a power cut on a nearly full disk
 
 - Nearly full disk, Podman: an app's old image that comes back from the registry is written down before its pull, like every other image. After a power cut in the middle the app no longer starts on a damaged image.
 
