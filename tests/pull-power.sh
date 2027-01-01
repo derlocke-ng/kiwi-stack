@@ -19,8 +19,16 @@ runtime() {
     local i
     case "$1 ${2:-}" in
         "info "*) [[ ! -e $d/silent ]] || return 1; if [[ $* == *DriverStatus* ]]; then cat "$d/driver"; else echo "$d/images"; fi ;;
-        "image inspect") i=${*: -1};  if [[ -e $d/tags/$(f "$i") ]]; then cat "$d/tags/$(f "$i")"; elif [[ -e $d/images/$i ]]; then echo "$i"; else return 1; fi | unread ;;
+        # (an app's image that makes room for the next one)
+        "image inspect") if [[ $* == *.Size* ]]; then echo 190000000; return; elif [[ $* == *RepoDigests* ]]; then cat "$d/digest" 2>/dev/null || true; return; fi
+            i=${*: -1};  if [[ -e $d/tags/$(f "$i") ]]; then cat "$d/tags/$(f "$i")"; elif [[ -e $d/images/$i ]]; then echo "$i"; else return 1; fi | unread ;;
+        "manifest inspect") [[ -e $d/registry/$(f "$3") ]] && echo '{"layers":[{"size":100000000}]}' ;;
+        "ps -a") for i in "$d"/containers/*; do [[ ! -e $i ]] || echo "${i##*/} $(cat "$i")"; done ;;
+        "rm -f") rm -f "$d/containers/$3"; step "rm $3" ;;
+        "save "*) [[ $(cat "$d/images/$2") == whole ]] && echo "$2" ;;
+        "load "*) read -r i || return 1; [[ -e $d/images/$i ]] || { if [[ -e $d/layers/$i ]]; then echo dead; else echo torn; fi > "$d/images/$i"; }; step "load $i"; echo "Loaded image: sha256:$i" ;;
         "pull "*)
+            if [[ -s $d/goes ]]; then rm -f "$d/registry/$(f "$(cat "$d/goes")")"; elif [[ -e $d/goes ]]; then rm -f "$d"/registry/*; fi
             i=$(cat "$d/registry/$(f "$3")" 2>/dev/null) || true
             [[ -n $i ]] || { step "pull $3 fails"; echo "Error: pinging container registry x: dial tcp: i/o timeout" >&2; return 125; }
             [[ -e $d/images/$i ]] || { if [[ -e $d/layers/$i ]]; then echo dead; else echo torn; fi > "$d/images/$i"; }
@@ -29,7 +37,7 @@ runtime() {
         "images --no-trunc") for i in "$d"/tags/*; do echo "sha256:$(cat "$i") 1"; done; for i in "$d"/images/*; do cat "$d"/tags/* | grep -qxF "${i##*/}" || echo "sha256:${i##*/} <none>"; done ;;
         "image exists") [[ -e $d/tags/$(f "$3") ]] ;;
         "untag "*) rm -f "$d/tags/$(f "$3")"; step "untag $3" ;;
-        "tag "*) [[ -e $d/images/$2 ]] || return 1; echo "$2" > "$d/tags/$(f "$3")"; step "tag $2 $3" ;;
+        "tag "*) i=$(cat "$d/tags/$(f "$2")" 2>/dev/null) || i=$2; [[ -e $d/images/$i ]] || return 1; echo "$i" > "$d/tags/$(f "$3")"; step "tag $2 $3" ;;
         "rmi "*)
             i=$(cat "$d/tags/$(f "$2")" 2>/dev/null) || { [[ -e $d/images/$2 ]] && i=$2; } || { echo "Error: $2: image not known" >&2; return 1; }
             if [[ $(cat "$d"/tags/* | grep -cxF "$i") -le 1 ]]; then
@@ -49,7 +57,11 @@ ctr() {
         *) echo "not expected: ctr $*" >&2; return 99 ;;
     esac
 }
-systemctl() { [[ $* == "show -p KernelTimestamp --value" ]] || return 99; date -d "@$(cat "$d/kernel")" '+%a %Y-%m-%d %H:%M:%S %Z'; }
+KS_COPY=$d/state/image-copy KS_PENDING=$d/state/restart-pending KS_QUADLET_DIR=$d/state KS_STACK_PREFIX=km
+df() { case "$*" in *avail*) printf 'Avail\n%s\n' "$(cat "$d/avail")" ;; *) printf 'Use%%\n 94%%\n' ;; esac; }
+/usr/local/bin/kiwi-stack() { :; }
+room() { KS_STACK_SERVICES=(km-app); KS_STACK_IMAGES=("$1"); ks_stack_make_room "$1"; }
+systemctl() { [[ $1 != stop ]] || { step "$*"; return; }; [[ $* == "show -p KernelTimestamp --value" ]] || return 99; date -d "@$(cat "$d/kernel")" '+%a %Y-%m-%d %H:%M:%S %Z'; }
 podman() { runtime "$@"; }; docker() { runtime "$@"; }; timeout() { shift; "$@"; }; sleep() { :; }
 sync() { case "$1" in -f) for i in "$d"/images/*; do [[ ! -e $i || $(cat "$i") == dead ]] || echo whole > "$i"; done; step sync-images ;; *) command sync "$@" ;; esac; }
 ks_replace() { [[ ! -e $d/full ]] || return 1; command mv -f "$1" "$2"; step "lines: $(tr '\n' ';' < "$2" | sed "s/ $(cat "$KS_BOOT_ID") [0-9]*//g")"; }
@@ -66,6 +78,46 @@ offers() { echo "$2" > "$d/registry/$(printf '%s' "$1" | tr '/:' '__')"; }
 go() { rc=0; out=$(bash "$d/rt" "$rt" "$@" 2>&1) || rc=$?; }
 boots() { local i; for i in "$d"/images/*; do [[ ! -e $i || $(cat "$i") != torn ]] || echo dead > "$i"; done; echo "boot-$((RANDOM + 2))" > "$d/boot"; rm -rf "${d:?}/run"; mkdir "$d/run"; }
 fail() { echo "$rt: $1"; echo "said: ${out:-}"; cat "$d/did" 2>/dev/null; head -v "$d"/tags/* "$d"/images/* 2>/dev/null; exit 1; }
+# podman, a nearly full disk: an app stops and its image goes, so that the next one fits. The registry goes away right then, or
+# the power does after any step: the app has an image all the same, the next one or its old one
+rt=podman N=docker.io/library/app:2 O=docker.io/library/app:1
+app() { fresh; rm -f "$d"/{goes,digest}; have old1 whole $O; echo old1 > "$d/containers/km-app"; offers $N new1; echo "${1:-250000000}" > "$d/avail"
+    printf '[Container]\nImage=%s\n' $N > "$d/state/km-app.container"; echo docker.io/library/app@sha256:0ld > "$d/digest"; }
+left() { local i n=0; for i in "$d"/state/image-copy*; do [[ ! -e $i ]] || n=$((n + 1)); done; echo $n; }
+app; go room $N; [[ $(at $N) == new1 && $(cat "$d/images/new1") == whole && $(left) == 0 && ! -e $d/images/old1 ]] || fail "room: the next one came"
+app; touch "$d/goes"; go room $N
+[[ $(at $N) == old1 && $(cat "$d/images/old1") == whole && $(left) == 0 && $(cat "$d/state/pull-pending") == "$N" && ! -s $d/state/image-pulls ]] || fail "room: the registry went away"
+[[ $out == *"runs on its earlier image again" ]] || fail "room: what is said"
+last=$(cat "$d/steps")
+cuts() { # here|away: the registry after the power cut. Both at the same time, each in a folder of its own
+    local net=$1 cut again case id; export d=$d/$1; mkdir -p "$d"; cp "${d%/*}/rt" "$d/rt"
+    for (( cut = 1; cut <= last; cut++ )); do for again in 0 1 2 3; do
+    app; touch "$d/goes"; CUT=$cut go room $N; boots; rm "$d/goes"; case="room: cut after step $cut and $again after it, registry $net"
+    [[ $net == here ]] && offers $N new1 || rm -f "$d"/registry/*
+    if (( again )); then echo 0 > "$d/steps"; CUT=$again go known $N; boots; fi
+    go ks_pulls_back; go known $N; id=$(at $N)
+    [[ $id != none || ( $net == away && -e $d/containers/km-app && $(cat "$d/images/old1") == whole ) ]] || fail "$case: no image"
+    [[ $id == none || $(cat "$d/images/$id") == whole ]] && [[ $(left) == 0 ]] || fail "$case: $id is torn"
+    [[ $net == away || $id == new1 ]] || fail "$case: the next one is not here"
+    done; done
+}
+# no room for a copy, and the registry has the old one still: its pull is written down like every other, so what a power cut
+# leaves of it goes, and no container starts on it
+olds() {
+    local cut id; export d=$d/olds; mkdir -p "$d"; cp "${d%/*}/rt" "$d/rt"
+    for (( cut = 0; cut <= 14; cut++ )); do
+        app 150000000; offers docker.io/library/app@sha256:0ld old1; echo $N > "$d/goes"; CUT=$cut go room $N; boots; rm "$d/goes" "$d"/registry/*
+        go ks_pulls_back; go known $N; id=$(at $N); case="room: the old one from the registry, cut after step $cut"
+        (( cut )) || [[ $id == old1 ]] || fail "$case: no image"
+        [[ $id == none || $(cat "$d/images/$id") == whole ]] || fail "$case: $id is torn"
+    done
+}
+( cuts here ) & one=$!; ( cuts away ) & two=$!; ( olds ) & three=$!; wait $one; wait $two; wait $three
+app 150000000; touch "$d/goes"; go room $N; [[ $(left) == 0 ]] && grep -q "stop km-app" "$d/did" || fail "room: none for a copy"
+# an image no registry has goes only with a copy of it
+app 150000000; rm "$d/digest"; go room $N; [[ $out == *"an image no registry has"* ]] && ! grep -qs "stop km-app" "$d/did" || fail "room: made here, and no copy"
+app; rm "$d/digest"; touch "$d/goes"; go room $N; [[ $(at $N) == old1 ]] || fail "room: made here, and a copy"
+rm -f "$d"/{goes,digest}
 A=ghcr.io/k/vpn:1 B=docker.io/library/app:1
 
 for rt in podman docker; do
