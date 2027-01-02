@@ -446,6 +446,24 @@ ks_stack_parts_ready
         self.assertEqual(result.returncode, 1)
         self.assertIn("gone", result.stdout)
 
+    def test_inner_twice(self):
+        # The table of the stack's network is set before anything starts, and once more when the networks are made.
+        for path in ('ks_stack_apply', 'ks_stack_parts'):
+            result = self.command('bash', '-c', '''set -euo pipefail
+. "$KIWI_STACK_LIB"
+KS_STACK=1 KS_STACK_USER=app KS_STACK_DIR=$D KS_STACK_PORTS=() KS_STACK_MODULES=(app) KS_STACK_RUNTIME=podman
+for f in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache \\
+    ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra \\
+    ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before ks_stack_pull ks_pull_waits \\
+    ks_stack_units ks_enable ks_say ks_podman_network_due; do eval "$f() { :; }"; done
+ks_podman_network_due() { return 1; }
+systemctl() { return 1; }
+ks_stack_unpack() { echo files; }; ks_firewall_inner() { echo "inner $*"; }
+ks_apply_whole() { echo start; }; ks_stack_verify() { exit 0; }
+"$1"
+''', 'test', path)
+            self.assertEqual((result.returncode, result.stdout.split("\n")), (0, ['files', 'inner ', 'start', 'inner settled', '']), result.stderr)
+
     def test_stopped(self):
         # Both Podman paths see the same three changes. Only the ordinary app starts.
         for path in ('ks_stack_apply', 'ks_stack_parts'):
@@ -455,7 +473,7 @@ KS_STACK=1 KS_STACK_USER=app KS_STACK_DIR=$D KS_STACK_PORTS=() KS_STACK_MODULES=
 KS_SLEEPING=$D KS_RINGS_STOPPED=$D
 touch idle home
 for f in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache \
-    ks_stack_unpack ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra \
+    ks_stack_unpack ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_inner ks_firewall_lan ks_firewall_ra \
     ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before ks_stack_pull ks_pull_waits \
     ks_stack_units ks_enable ks_stack_names_now ks_stack_images_now ks_stack_leave ks_say; do eval "$f() { :; }"; done
 "$D/kiwi-stack"() { :; }

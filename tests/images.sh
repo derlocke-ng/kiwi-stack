@@ -108,7 +108,7 @@ apply_images() {
     KS_STACK_RUNTIME=podman KS_STACK_AUTO_UPDATE=off KS_STACK_IMAGES=(a:1 b:1 c:1) KS_STACK_SERVICES=(a b c)
     KS_STATE_DIR=$d KS_STACK=1 KS_STACK_USER=app KS_STACK_MODULES=(app) KS_STACK_PORTS=() KS_STACK_URLS=() KS_STACK_DIR=$d KS_STACK_UNITS=()
     for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_unpack ks_stack_install_cli ks_cache_near \
-                ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before \
+                ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_inner ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_reload ks_stack_units_before \
                 ks_stack_units ks_enable ks_stack_verify ks_stack_stay ks_stack_ready ks_stack_leased ks_stack_units_after \
                 ks_stack_old_images ks_stack_leave ks_mesh_route_again sync sleep /usr/local/bin/kiwi-stack; do eval "$step() { :; }"; done
     systemctl() { if [[ $1 == restart ]]; then echo "$2" >> "$d/actions"; fi; }
@@ -188,6 +188,7 @@ waiting_images() {
                 echo new > "$d/$3" ;;
             "tag "*) echo "$2" > "$d/$3" ;;
             "images -q") ;;                                                    # (which image has the name: none)
+            "network ls") ;;                                                   # (held, when it is through: ks_firewall_inner)
             *) echo "podman $*" >> "$d/actions" ;;
         esac
     }

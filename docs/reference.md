@@ -131,6 +131,7 @@ machine applied by hand end up the same.
 |---|---|
 | `/etc/systemd/network/05-kiwi-lan.network`, `/etc/NetworkManager/system-connections/kiwi-static.nmconnection` | The networkd file or NetworkManager profile for a fixed address. |
 | `/etc/systemd/networkd.conf.d/50-kiwi-stack.conf` | Keeps networkd from dropping the stack's routes and rules. |
+| `/etc/kiwi-server/inner.nft`, `kiwi-inner.service` | The rules that close the stack's network to everyone outside the machine ([apply](apply.md#the-stacks-network)), with a `.loaded` checksum. |
 | `/etc/kiwi-server/lan.nft`, `/etc/kiwi-server/ra.nft`, `/usr/local/sbin/kiwi-vlans` | The rules for LAN groups and router advertisements (each with a `.loaded` checksum) and the script that sets up VLANs. |
 | `/etc/chrony.conf`, `/etc/chrony/chrony.conf`, `/etc/systemd/timesyncd.conf.d/50-kiwi.conf` | Time servers for the clock service in use. |
 | `/etc/hosts` | The bundle's names between two markers. When the machine asks DNS for network names, the block can hold just its own names and the control node's. A separate block lists caches on this LAN. |

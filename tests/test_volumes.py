@@ -110,7 +110,7 @@ networks:
 """
 VOLUMES = dict(paste="paste_data", db="db_data", cache="cache")
 STEPS = """ks_ensure_user ks_ensure_podman ks_add_to_group ks_app_tools ks_stack_host_prep ks_stack_hosts ks_local_cache ks_stack_install_cli ks_cache_near
-ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers
+ks_firewall_trust_stack ks_firewall_trust_mesh ks_firewall_inner ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers
 ks_stack_units_before ks_stack_firewall ks_stack_units ks_enable"""
 BUNDLE = """KS_VERSION=1 KS_ROLE=node KS_STACK_USER=root KS_STACK_PREFIX=kn KS_STACK_DIR=$T/Docker KS_STACK_SERVICES=(kn-paste kn-db) KS_STACK_READY=(kn-cache)
 KS_STACK_LEASED=() KS_STACK_MODULES=(paste docs) KS_STACK_FILES=(docker-compose.yml:0600 kiwi/backup.sh:0700) KS_STACK_LIVE=() KS_STACK_DIRS=() KS_STACK_UNITS=()
