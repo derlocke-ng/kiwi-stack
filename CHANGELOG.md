@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The stack's inner network is closed to the machine's LAN**, over IPv4 and IPv6, on Podman and Docker. The published ports, the machine's containers, the VPN and a gateway's LAN go on as before. The rules are the nftables table `kiwi_inner`, kept by `kiwi-inner.service`; where Docker runs on Debian, Ubuntu or Armbian, an apply installs `nftables` if it is missing. A virtual machine on the machine reaches a container through its published ports.
+
 ## 0.16.3 — A power cut during an apply leaves no empty certificate store
 
 - **A power cut during an apply no longer leaves a machine that trusts no certificate.** Fedora CoreOS came back with every CA certificate empty and the note that the network's CA was in place, so no later apply repaired it and no image could be pulled. The system's store of certificates is written to the disk before the note now, and one that is missing or empty is made again by the next apply, also on Debian and Ubuntu.

@@ -227,7 +227,7 @@ shift 4
 KS_STACK_PORTS=("$@")
 for step in ks_stack_snapshot ks_took ks_ensure_user ks_ensure_podman ks_ensure_docker ks_add_to_group ks_app_tools ks_stack_host_prep ks_stack_hosts \
             ks_local_cache ks_stack_unpack ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh \
-            ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
+            ks_firewall_inner ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers; do
     eval "$step() { :; }"
 done
 ks_reload() { : > reloaded; }

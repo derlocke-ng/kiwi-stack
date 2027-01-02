@@ -310,7 +310,7 @@ esac''')
         (bundle / 'quadlets').mkdir(parents=True, exist_ok=True)
         (bundle / 'quadlets/kn-app.container').write_text('[Container]\nImage=app:1\nNetwork=stack.network\nPublishPort=8080:80\n' + ('IP6=fd54::2\n' if dual and self.env.get('FIXED_IP') else ''))
         (bundle / 'quadlets/stack.network').write_text(
-            '[Network]\nNetworkName=knet\nSubnet=172.31.9.0/24\n' + ('IPv6=true\nSubnet=fd54::/64\n' if dual else ''))
+            '# kiwi-server stack\n[Network]\nNetworkName=knet\nSubnet=172.31.9.0/24\n' + ('IPv6=true\nSubnet=fd54::/64\n' if dual else ''))
         (bundle / 'docker-compose.yml').write_text(
             'services:\n  kn-app:\n    image: app:1\nnetworks:\n  other:\n    name: outside\n    external: true\n  local:\n    name: knet\n    driver: bridge\n' +
             ('    enable_ipv6: true\n' if dual else '') + '    driver_opts:\n      com.docker.network.enable_ipv6: "' +
@@ -370,6 +370,8 @@ esac''')
                 "compose "*" --profile "*" rm "*)
                     echo "$*" >> calls
                     sed -i "/^${!#}$/d" attached ;;
+                "network ls "*) echo knet; exit ;;
+                "network inspect --format "*.Subnet*) echo "knet knet-kn 172.31.9.0/24"; exit ;;
                 "network "*) echo "$*" >> calls; [[ ${!#} == knet ]] || exit 2 ;;
                 "inspect "*NetworkMode*) echo "abc bridge true" ;;
                 "image exists "*) exit 0 ;;
@@ -409,7 +411,7 @@ esac''')
                 ks_stack_ready ks_stack_leased ks_stack_units_after ks_stack_old_images ks_stack_backup_first ks_stack_preflight \
                 ks_retire_docker ks_resolved_restore ks_ensure_user ks_ensure_docker ks_add_to_group ks_ensure_podman ks_app_tools \
                 ks_stack_host_prep ks_local_cache ks_stack_install_cli ks_cache_near ks_firewall_trust_stack ks_firewall_trust_mesh \
-                ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_stack_pull ks_pull_waits \
+                ks_firewall_inner ks_firewall_lan ks_firewall_ra ks_vlans ks_time_service ks_time_sync_at_boot ks_time_servers ks_stack_pull ks_pull_waits \
                 ks_stack_units ks_enable; do eval "$f() {{ :; }}"; done
             if [[ -e rules ]]; then KS_STACK_PORTS=(8080/tcp); else ks_stack_firewall() {{ :; }}; fi
             if [[ -e missing ]]; then KS_PULL_MISSING=(app:1); fi
@@ -562,6 +564,8 @@ esac''')
 
     def test_bridge_profiles(self):
         self.env["FIXED_IP"] = "1"
+        self.stub('nft', 'exit 0')
+        inner = self.settings.parent / 'inner.nft'
         for runtime in ('docker', 'podman'):
             for action in ('held', 'start'):
                 with self.subTest(runtime=runtime, action=action):
@@ -575,17 +579,39 @@ esac''')
                     attached = self.home / 'attached'
                     owned = 'kn-ready\nkn-lease\n'
                     attached.write_text(owned + 'outsider\nkn-other\n')
+                    # (the subnet the network had before: it stays in the table for as long as the change waits)
+                    inner.write_text('    ip daddr 10.99.9.0/24 jump stack\n')
                     cmd = f'"$PWD/kiwi-stack" {action}'
                     said = self.shell(cmd, 1 if action == 'held' else 0)
                     self.assertIn('Move the remaining containers (outsider kn-other) off knet and apply again.', said)
                     self.assertEqual(attached.read_text(), owned + 'outsider\nkn-other\n')
                     self.assertNotRegex((self.home / 'calls').read_text(), 'network rm|down|stop kiwi-stack.service|orphans')
                     self.assertTrue((self.settings.parent / 'whole-pending').is_file())
+                    self.assertIn('10.99.9.0/24', inner.read_text())
                     attached.write_text(owned)
                     self.shell(cmd)
+                    self.assertRegex(inner.read_text(), r'ip6? daddr \S+ jump stack')
+                    self.assertNotIn('10.99.9.0/24', inner.read_text())
                     self.assertEqual(attached.read_text(), '')
                     self.assertEqual((self.home / 'live').read_text(), 'true\n')
                     self.assertFalse((self.settings.parent / 'whole-pending').exists())
+
+    def test_held_restarts_settle_the_table(self):
+        # Without a change of the network too: what the table of the stack's network had from before goes once nothing waits.
+        self.stub('nft', 'exit 0')
+        inner = self.settings.parent / 'inner.nft'
+        self.stub('docker', 'exit 0')         # (the made-up systemctl says that it runs beside podman)
+        for runtime in ('podman', 'docker'):
+            with self.subTest(runtime=runtime):
+                for path in ('live', 'active'):
+                    (self.home / path).unlink(missing_ok=True)
+                self.settings.unlink(missing_ok=True)
+                self.bridge(runtime, False)
+                inner.write_text('    ip daddr 10.99.9.0/24 jump stack\n')
+                (self.settings.parent / 'restart-pending').write_text('kn-app\n')
+                self.shell('./kiwi-stack held')
+                self.assertIn('ip daddr 172.31.9.0/24 jump stack', inner.read_text())
+                self.assertNotIn('10.99.9.0/24', inner.read_text())
 
     def test_podman_bridge_in_use(self):
         self.env["FIXED_IP"] = "1"
@@ -2036,6 +2062,224 @@ Volume=$PWD/stack/app:/etc/app:ro" > quadlets/web.container
                 [[ $(cat old) == old && $(cat old.loaded) == sum && ! -e old.new ]]
             done
         ''')
+
+    INNER = """
+        . ./lib.sh
+        trap 'echo "ERR trap: $BASH_COMMAND" | tee trap >&2; exit 9' ERR; set -E
+        KS_STACK=1 KS_STACK_RUNTIME=$RUNTIME KS_QUADLET_DIR=$PWD/quadlets KS_STACK_DIR=$PWD/stack KS_INNER_FILE=$PWD/rules/inner.nft KS_PENDING=$PWD/pending
+        KS_PODMAN_NETWORKS=$PWD/podman-networks KS_STACK_ENV=$PWD/stack.env KS_SYSTEMD_DIR=$PWD/units KS_SYS_NET=$PWD/net KS_RELOAD_MARK=$PWD/read KS_OS=debian
+        mkdir -p quadlets stack units net; : > log
+        ks_write() { cat > "$1.new"; cmp -s "$1.new" "$1" || { cat "$1.new" > "$1"; KS_RELOAD_DUE=1; }; rm "$1.new"; }
+        systemctl() {
+            case "$1" in
+                is-enabled|is-active) [[ ${*: -1} != docker.service ]] || { [[ -e docker-runs ]]; return; }; [[ -e $1 ]] ;;
+                enable) : > is-enabled ;;
+                start) : > is-active; echo "start ${*:2}" >> log ;;
+                disable) rm is-enabled is-active; echo "$*" >> log ;;
+                daemon-reload) echo reload >> log ;;
+            esac
+        }
+        ks_apt() { echo "apt $*" >> log; exit 1; }
+        nft() {
+            [[ ${1:-} != "${refuse:-}" ]] || return 1
+            case "$1 ${2:-}" in
+                "-s list") cat kernel 2>/dev/null ;;
+                "-f "*) echo load >> log; grep -v '^delete' "$2" > kernel ;;
+                "delete table") echo "$*" >> log; rm -f kernel ;;
+            esac
+        }
+        # the runtime: `live` has a line for each bridge network, as the format asks for it
+        runtime() {
+            [[ -e live ]] || return 1
+            case "$*" in
+                "network ls -q --filter driver=bridge") cut -d' ' -f1 live ;;
+                "network inspect --format "*) [[ "${*:5}" == "$(cut -d' ' -f1 live | xargs)" ]] && cat live ;;
+                *) return 1 ;;
+            esac
+        }
+        podman() { [[ "$*" != *--format* || $4 == *'or .NetworkInterface "-"'*.Subnets* ]] && runtime "$@"; }
+        docker() { [[ "$*" != *--format* || $4 == *bridge.name*.ID*.IPAM.Config* ]] && runtime "$@"; }
+        did() { tr '\\n' ';' < log; : > log; }
+        nets() { sed -n 's/^    ip6* daddr \\(.*\\) jump stack$/\\1/p' rules/inner.nft | xargs; }
+        own() { sed -n 's/^    iifname "\\(.*\\)" accept$/\\1/p' rules/inner.nft | xargs; }
+        one() { printf '%s\\n' '# kiwi-server stack - generated' '[Network]' "$@" > quadlets/stack.network; }
+        """
+
+    def inner(self, runtime, script):
+        self.env['RUNTIME'] = runtime
+        return self.shell(self.INNER + script)
+
+    def test_inner_podman(self):
+        self.inner('podman', """
+            one NetworkName=knet-node Subnet=198.18.1.0/24 Gateway=198.18.1.1
+            printf '%s\\n' '[Network]' NetworkName=mine Subnet=10.99.0.0/24 InterfaceName=apps0 > quadlets/mine.network       # a person's own
+            echo 'podman podman0 10.88.0.0/16' > live
+            ks_firewall_inner > said
+            [[ $(did) == 'load;reload;start kiwi-inner.service;' ]]; grep -q 'closed to the machine' said
+            [[ $(nets) == 198.18.1.0/24 && $(own) == 'podman* cni-podman* docker0 knet-*' ]]
+            # what claims to come from the stack and comes in from outside goes too, at the first hook, and the machine itself is not outside
+            [[ $(grep -c '^    ip saddr 198.18.1.0/24 jump claimed$' rules/inner.nft) == 1 && $(grep -c '^    iifname "lo" return$' rules/inner.nft) == 1 ]]
+            grep -A2 '^  chain loopback {$' rules/inner.nft | grep -qx '    iifname != "lo" ip daddr 127.0.0.0/8 counter drop'
+            for line in Before=network-pre.target After=nftables.service PartOf=nftables.service ReloadPropagatedFrom=nftables.service; do grep -qx "$line" units/kiwi-inner.service; done
+            [[ $(grep -c "^Exec.*= *.*nft -f $KS_INNER_FILE$" units/kiwi-inner.service) == 2 ]]
+            # the networks are made, a person's own too: what has only containers on it is the machine's own, and a LAN's bridge is not
+            printf '%s\\n' 'podman podman0 10.88.0.0/16' 'knet-node podman1 198.18.1.0/24' 'mine apps0 10.99.0.0/24' 'lan br-lan 192.168.1.0/24' 'vms br-vms 10.98.0.0/24' > live
+            mkdir -p net/{apps0/brif/veth3,br-lan/brif/{veth4,enp1s0},br-vms/brif/vnet0}
+            ks_firewall_inner settled > said; [[ $(did) == 'load;' && $(nets) == 198.18.1.0/24 && $(own) == 'podman* cni-podman* docker0 knet-* apps0' ]]
+            # the same again: nothing is loaded
+            ks_firewall_inner > said; ks_firewall_inner settled >> said; [[ -z $(did) && ! -s said ]]
+            # emptied by somebody: loaded again
+            echo 'table inet kiwi_inner {' > kernel; ks_firewall_inner > said; [[ $(did) == 'load;' ]]
+            # the network's IPv6 prefix comes with a later apply, and the bridge waits for the window with the subnet it had
+            one NetworkName=knet-node Subnet=198.18.7.0/24 Subnet=fd00:10:0:ffff::/64 IPv6=true
+            echo web > pending
+            for call in '' settled; do ks_firewall_inner $call > said; [[ $(nets) == '198.18.1.0/24 198.18.7.0/24 fd00:10:0:ffff::/64' ]]; done
+            [[ $(did) == 'load;' ]]
+            # the window made the new bridge
+            sed -i 's|198.18.1.0/24|198.18.7.0/24 fd00:10:0:ffff::/64|' live; rm pending
+            ks_firewall_inner settled > said; [[ $(did) == 'load;' && $(nets) == '198.18.7.0/24 fd00:10:0:ffff::/64' ]]
+            # a network of another name that waits, and a runtime that does not answer: what the rules had stays
+            one Subnet=198.18.8.0/24; echo web > pending
+            ks_firewall_inner settled > said; [[ $(nets) == '198.18.7.0/24 198.18.8.0/24 fd00:10:0:ffff::/64' ]]
+            rm pending; mv live away
+            ks_firewall_inner settled > said; [[ $(nets) == '198.18.7.0/24 198.18.8.0/24 fd00:10:0:ffff::/64' && $(own) == *' apps0' ]]
+            ks_firewall_inner settled 2>&1 >/dev/null | grep -q 'podman did not say which networks it has'; ks_firewall_inner 2> warning > said; [[ ! -s warning ]]
+            # (an empty note, as docker's network change leaves one: it waits too)
+            sed 's|^knet-node .*|x podman1 198.18.8.0/24|' away > live; : > whole-pending
+            ks_firewall_inner settled > said; [[ $(nets) == *198.18.7.0/24* ]]; rm whole-pending
+            # (podman names no interface: the first subnet stays a subnet)
+            one NetworkName=x; echo 'x - 198.18.8.0/24 198.18.11.0/24' > live
+            ks_firewall_inner settled > said; [[ $(nets) == '198.18.11.0/24 198.18.8.0/24' && $(own) == 'podman* cni-podman* docker0 knet-*' ]]
+            one Subnet=198.18.8.0/24
+            # (a quadlet without a name for its network: systemd-FILE)
+            sed 's|^knet-node.*|systemd-stack podman1 198.18.9.0/24|' away > live
+            ks_firewall_inner settled > said; [[ $(nets) == '198.18.8.0/24 198.18.9.0/24' ]]
+            # a person's own containers on an active docker
+            : > docker-runs; docker() { if [[ "$*" == "network ls "* ]]; then echo b; elif [[ "$*" == *bridge.name* ]]; then echo 'systemd-stack br-ba9876543210 172.22.0.0/16'; fi; }
+            ks_firewall_inner settled > said; [[ $(own) == *' br-ba9876543210' && $(nets) == '198.18.8.0/24 198.18.9.0/24' ]]; rm docker-runs
+            # the stack's own bridge counts whatever else is on it
+            one Subnet=198.18.8.0/24 InterfaceName=kiwi0; echo 'systemd-stack kiwi0 198.18.8.0/24' > live; mkdir -p net/kiwi0/brif/{veth5,vnet1}
+            ks_firewall_inner settled > said; [[ $(own) == 'podman* cni-podman* docker0 knet-* kiwi0' ]]
+            # what is no subnet is left out with a word, and the rest holds
+            one NetworkName=x Subnet=198.18.8.0/24 Subnet=dead/64
+            ks_firewall_inner settled 2> warning > said; grep -q 'subnet dead/64 .*skipped' warning; [[ $(nets) == 198.18.8.0/24 ]]
+            """)
+
+    def test_lan_own_networks(self):
+        # Of two real network files only a person's own gets the groups' rules for what is passed on; without one there is no chain.
+        self.inner('podman', """
+            one NetworkName=knet-node Subnet=198.18.1.0/24 Subnet=fd00:10:0:ffff::/64
+            KS_STACK_LAN_RULES=('192.168.88.0/24 tcp:443')
+            [[ $(ks_stack_subnets | xargs) == '198.18.1.0/24 fd00:10:0:ffff::/64' && -z $(ks_stack_subnets own) ]]
+            ks_lan_nft > lan; ! grep -q 'hook forward' lan
+            printf '%s\\n' '[Network]' NetworkName=mine Subnet=10.99.0.0/24 Subnet=fd00:99::/64 > quadlets/mine.network
+            [[ $(ks_stack_subnets own | xargs) == '10.99.0.0/24 fd00:99::/64' ]]
+            ks_lan_nft > lan; [[ $(grep 'jump groups' lan | xargs) == 'ct state new ct status and dnat == 0 ip daddr 10.99.0.0/24 jump groups' ]]
+            grep -qx '    ip saddr 198.18.1.0/24 accept' lan
+            """)
+
+    def test_inner_docker(self):
+        compose = """services:
+  web:
+    networks:
+      knet-node:
+        ipv4_address: 172.20.0.5
+networks:
+  knet-node:
+    name: knet-node
+    driver_opts:
+      com.docker.network.bridge.name: %s
+    ipam:
+      driver: default
+      config:
+      - subnet: '172.20.0.0/24'     # a comment
+        gateway: 172.20.0.1
+      - subnet: "fd00:10:0:ffff::/64"
+  second:
+    driver: bridge
+  theirs:
+    name: outside
+    external: true
+volumes:
+  data: {}
+"""
+        (self.home / 'stack').mkdir()
+        file = self.home / 'stack/docker-compose.yml'
+        file.write_text(compose % 'kiwi0')
+        # before the start the second network's subnet is not known to anybody; then docker says it, and the bridge it made for it
+        self.inner('docker', """
+            nameless=$(printf 'br-%s* ' 0 1 2 3 4 5 6 7 8 9 a b c d e f); nameless=${nameless% }       # (docker's own name for `second`, new each time)
+            echo 'bridge docker0 172.17.0.0/16' > live
+            ks_firewall_inner; [[ $(nets) == '172.20.0.0/24 fd00:10:0:ffff::/64' && $(own) == "podman* cni-podman* docker0 knet-* $nameless kiwi0" ]]
+            printf '%s\\n' 'bridge docker0 172.17.0.0/16' 'knet-node kiwi0 172.20.0.0/24 fd00:10:0:ffff::/64' 'stack_second br-0123456789ab 172.21.0.0/16' 'outside br-ba9876543210 172.22.0.0/16' > live
+            ks_firewall_inner settled
+            [[ $(nets) == '172.20.0.0/24 172.21.0.0/16 fd00:10:0:ffff::/64' && $(own) == "podman* cni-podman* docker0 knet-* br-0123456789ab br-ba9876543210 kiwi0 $nameless" ]]
+            # a person's own network on a podman beside it
+            podman() { if [[ "$*" == "network ls "* ]]; then echo p; else echo 'theirs pods0 10.99.0.0/24'; fi; }
+            mkdir podman-networks; ks_firewall_inner settled; [[ $(own) != *pods0* ]]; : > podman-networks/theirs.json
+            ks_firewall_inner settled; [[ $(own) == *pods0* && $(nets) != *10.99* ]]
+            """)
+        file.write_text(compose % "'bad name; drop'")
+        self.inner('docker', "echo 'bridge docker0 172.17.0.0/16' > live; ks_firewall_inner; [[ $(own) != *bad* ]]")
+
+    def test_inner_never_stops_the_stack(self):
+        self.inner('podman', """
+            one Subnet=198.18.1.0/24; echo 'podman podman0 10.88.0.0/16' > live
+            again() { unset KS_INNER_FAILED; rm -f said warning; ks_firewall_inner "$@" > said 2> warning; }
+            for refuse in -c -f; do
+                again; grep -q 'The next apply tries again' warning
+                [[ ! -s said && ! -e kernel && ! -e rules/inner.nft && ! -e rules/inner.nft.new && ! -e units/kiwi-inner.service ]]
+                ks_firewall_inner settled 2> warning; [[ ! -s warning ]]        # (said once)
+            done
+            refuse=; again; [[ -s said && ! -s warning && -e kernel ]]
+            # a disk that takes nothing: the rules that are there stay
+            cp rules/inner.nft before; one Subnet=198.18.2.0/24
+            sync() { echo 'sync: No space left on device' >&2; return 1; }
+            again; grep -q 'could not be written' warning; cmp before rules/inner.nft; [[ ! -e rules/inner.nft.new ]]
+            unset -f sync
+            eval "$(declare -f ks_replace | sed '1s/.*/replace_() /')"
+            ks_replace() { return 1; }
+            again; grep -q 'could not be written' warning; cmp before rules/inner.nft; [[ ! -e rules/inner.nft.new ]]
+            ks_replace() { replace_ "$@"; mkdir -p "$2.loaded"; }               # (the sum cannot be written: the next apply loads again)
+            again settled; [[ -s said && $(nets) == 198.18.2.0/24 ]]; rmdir rules/inner.nft.loaded
+            ks_replace() { replace_ "$@"; }
+            : > log; again; [[ $(did) == load\\;* ]]
+            # the unit cannot be written, systemd does not take it
+            rm units/*; eval "$(declare -f ks_write | sed '1s/.*/write_() /')"
+            ks_write() { return 1; }; again; grep -q 'kiwi-inner.service could not be set up' warning
+            ks_write() { write_ "$@"; }; eval "$(declare -f systemctl | sed '1s/.*/systemctl_() /')"
+            systemctl() { [[ $1 != daemon-reload ]] && systemctl_ "$@"; }; again; grep -q 'kiwi-inner.service could not be set up' warning
+            systemctl() { systemctl_ "$@"; }; again; [[ ! -s warning && -s units/kiwi-inner.service ]]
+            # a file that cannot be read: what the rules had stays
+            awk() { return 2; }; again settled; unset -f awk; grep -q 'could not be read' warning; [[ $(nets) == 198.18.2.0/24 ]]
+            # no nft, and the package cannot be installed: one plain warning, also after both calls of an apply
+            unset -f nft; : > log
+            command() { [[ "$*" != '-v nft' ]] && builtin command "$@"; }
+            again; ks_firewall_inner settled 2>> warning; [[ $(did) == 'apt nftables;' && $(wc -l < warning) == 1 && ! -s said ]]
+            grep -q 'no nft on this machine' warning
+            KS_STACK_ONLY=1 again; [[ -z $(did) ]]; grep -q 'no nft on this machine' warning
+            """)
+
+    def test_inner_goes_with_the_stack(self):
+        for runtime in ('podman', 'docker'):
+            self.inner(runtime, """
+                rm -rf rules is-*
+                if [[ $RUNTIME == podman ]]; then one Subnet=198.18.1.0/24
+                else printf 'networks:\\n  n:\\n    ipam:\\n      config:\\n      - subnet: 198.18.1.0/24\\n' > stack/docker-compose.yml; fi
+                printf 'STACK_DIR=%s\\nSTACK_RUNTIME=%s\\n' "$KS_STACK_DIR" "$RUNTIME" > stack.env
+                echo 'podman podman0 10.88.0.0/16' > live
+                ks_firewall_inner > said; [[ $(nets) == 198.18.1.0/24 ]]; : > log
+                KS_STACK=0 KS_MARKER=$PWD/done KS_VERSION=test KS_ROLE=empty KS_HOSTNAME=here KS_TARGET=here KS_STATE_DIR=$PWD KS_LOG=$PWD/role.log
+                unset KS_STACK_DIR KS_STACK_RUNTIME
+                for f in ks_log_open ks_seed_ours ks_silence ks_wait_dns ks_base ks_role_apply ks_post_script ks_stack_waits ks_drop_script ks_detect_os; do eval "$f() { :; }"; done
+                # a role without a stack, and the old one's files are still here with what runs from them: its network stays closed
+                (ks_role_locked --force) > said 2>&1; [[ -e rules/inner.nft && -e kernel && $(nets) == 198.18.1.0/24 ]]
+                rm -f quadlets/* stack/*; : > log
+                (ks_role_locked --force) > said 2>&1
+                [[ $(did) == 'delete table inet kiwi_inner;disable -q --now kiwi-inner.service;reload;' ]]
+                [[ ! -e kernel && -z $(ls rules; ls units) ]]
+                (ks_role_locked --force) > said 2>&1; [[ ! -s log ]]
+                """)
 
     def test_directory_permissions(self):
         self.shell('''. ./lib.sh

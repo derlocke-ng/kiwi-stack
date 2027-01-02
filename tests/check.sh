@@ -6,19 +6,21 @@ cd "$(dirname "$0")/.."
 shellcheck -S warning kiwi-stack install.sh tests/check.sh tests/lan-netns.sh tests/timer-systemd.sh tests/docker-only-changed.sh tests/bridge-ipv6.sh tests/images.sh tests/pull-power.sh
 shellcheck -S warning -s bash lib.sh
 bash -n kiwi-stack lib.sh install.sh
-shellcheck -S warning tests/ra-netns.sh
+shellcheck -S warning tests/ra-netns.sh tests/inner-netns.sh
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # A missing stand-in, also in a child of timeout, must never reach the machine's containers.
 mkdir "$tmp/bin"
 for tool in podman docker systemctl systemd-run; do
-    # (info: where the images are, asked after a pull through timeout. No answer is allowed for)
-    printf '#!/bin/sh\n[ "$1" != info ] || exit 1\necho "$0 $*" >> "%s"\nexit 127\n' "$tmp/unexpected" > "$tmp/bin/$tool"
+    # (info: where the images are, asked after a pull through timeout. network ls: which networks are there, asked once held restarts are
+    # through. No answer is allowed for)
+    printf '#!/bin/sh\ncase "$1 $2" in "info "*|"network ls") exit 1 ;; esac\necho "$0 $*" >> "%s"\nexit 127\n' "$tmp/unexpected" > "$tmp/bin/$tool"
     chmod +x "$tmp/bin/$tool"
 done
 export PATH="$tmp/bin:$PATH"
 export KS_PULLS=$tmp/image-pulls KS_PULLS_SAID=$tmp/said/images-said       # (never the machine's own: tests/pull-power.sh)
+export KS_INNER_FILE=$tmp/inner.nft          # (never the machine's own)
 (cd tests && python3 -m unittest test_stack test_ufw test_usage test_go_back test_volumes)
 export KS_STARTS_LOCK=$tmp/starts.lock       # (never the machine's own, which only root may write)
 # what looks at the disks and at what needs one, for each script below that starts or looks at the stack; no disk in the way there
@@ -691,6 +693,15 @@ if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v
     else echo "left out: tests/lan-netns.sh (no network namespace to be had here)"; fi
 else
     echo "left out: tests/lan-netns.sh (no nft, ip or nsenter here)"
+fi
+# the stack's own network on this kernel: what reaches a container with the table kiwi_inner and without it (tests/inner-netns.sh)
+if command -v nft >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 && command -v nsenter >/dev/null 2>&1; then
+    if [[ $EUID == 0 ]] && unshare -n ip link set lo up 2>/dev/null; then unshare -n bash tests/inner-netns.sh
+    elif sudo -n true 2>/dev/null; then sudo unshare -n bash tests/inner-netns.sh
+    elif unshare -rn ip link set lo up 2>/dev/null; then unshare -rn bash tests/inner-netns.sh
+    else echo "left out: tests/inner-netns.sh (no network namespace to be had here)"; fi
+else
+    echo "left out: tests/inner-netns.sh (no nft, ip or nsenter here)"
 fi
 # tagged interfaces: names that fit, a bad entry left out, the card of the default route when none is named
 bash -c '

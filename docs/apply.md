@@ -48,7 +48,8 @@ After reading the bundle it logs to `/var/log/kiwi-server-role.log`.
    and rendered files the bundle no longer has in this stack folder.
 6. **Itself.** It writes `/etc/kiwi-server/stack.env`, which the command
    reads later, then installs `kiwi-stack` and its library.
-7. **The network and clock.** It sets up LAN rules, router advertisement
+7. **The network and clock.** It closes [the stack's network](#the-stacks-network)
+   to the machine's LAN. It sets up LAN rules, router advertisement
    rules, VLANs and time servers as requested.
 8. **The start.** A host unit that says `Before=kiwi-stack.service` starts
    first when due. With `KS_STACK_AUTO_UPDATE=registry` (the default), the
@@ -131,6 +132,34 @@ goes away, so the setting stays in place. kiwi-stack leaves forwarding
 to the runtime and preserves interfaces with advertisements disabled.
 The existing `KS_STACK_RA` firewall rules still decide which routers
 the host trusts.
+
+### The stack's network
+
+A container is reached from outside the machine at the ports the stack
+publishes, over IPv4 and IPv6, and nowhere else. An apply loads the nftables
+table `kiwi_inner` for that before the stack starts, and `kiwi-inner.service`
+loads it at boot before the network is up, and again whenever
+`nftables.service` restarts or reloads. The table drops what comes in from
+outside with a container's address as its source, too, and what comes in for
+127.0.0.1: a port published only there is open to the machine itself.
+
+The machine's other container networks on Podman still reach the stack's
+containers. A network whose bridge has a name of its own, and one of a Docker
+beside Podman, counts from the next apply on. A virtual machine on the machine
+counts as outside, and so does a WireGuard tunnel or another VPN of your own
+on it: use the published ports from there. The table looks at the stack's own
+subnets only, so a network of your own, virtual machines and what a gateway
+passes on stay as they are. It does not depend on ufw, firewalld or the LAN
+groups.
+
+A machine whose own LAN has the subnet of a stack network stays reachable from
+that LAN while the network does not run.
+
+The table follows the subnets of the stack at each apply. While a change of the
+network waits for the update window, it has the old subnets and the new ones.
+If it cannot be loaded or the machine has no `nft`, the apply warns, the stack
+starts, and the next apply tries again. The table, its file and its unit go with
+an apply that finds no network of the stack any more.
 
 ## ufw
 
