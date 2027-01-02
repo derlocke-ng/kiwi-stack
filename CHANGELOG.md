@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.16.4 — The stack's inner network is closed to the machine's LAN
 
 - **The stack's inner network is closed to the machine's LAN**, over IPv4 and IPv6, on Podman and Docker. The published ports, the machine's containers, the VPN and a gateway's LAN go on as before. The rules are the nftables table `kiwi_inner`, kept by `kiwi-inner.service`; where Docker runs on Debian, Ubuntu or Armbian, an apply installs `nftables` if it is missing. A virtual machine on the machine reaches a container through its published ports.
 
