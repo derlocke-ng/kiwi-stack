@@ -1257,6 +1257,7 @@ ks_firewall_lan() { # the table kiwi_lan, kept across reboots by kiwi-lan.servic
 [Unit]
 Description=kiwi-server: what the groups of the home network may open here
 DefaultDependencies=no
+After=nftables.service
 Before=network-pre.target
 Wants=network-pre.target
 
@@ -1665,6 +1666,7 @@ ks_firewall_ra() { # the table kiwi_ra, kept across reboots by kiwi-ra.service; 
 [Unit]
 Description=kiwi-server: whose router advertisements this machine takes
 DefaultDependencies=no
+After=nftables.service
 Before=network-pre.target
 Wants=network-pre.target
 
